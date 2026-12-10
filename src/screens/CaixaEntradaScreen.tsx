@@ -1,0 +1,2667 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRightLeft,
+  CalendarClock,
+  Check,
+  CheckCheck,
+  CheckCircle2,
+  Download,
+  FileText,
+  Film,
+  Image as ImageIcon,
+  Info,
+  MessageSquareText,
+  Mic,
+  Paperclip,
+  Pause,
+  Play,
+  Phone,
+  Plus,
+  Search,
+  Send,
+  Tag,
+  User,
+  UserCheck,
+  X,
+  ZoomIn,
+} from 'lucide-react';
+import { useCrm } from '../context/CrmContext';
+import {
+  KITCHEN_IMG_URL,
+  NICHE_META,
+  SERVICE_VIDEO_THUMB_URL,
+} from '../data/seedData';
+import {
+  ChannelType,
+  ChatMessage,
+  DEFAULT_CLOSING_REASONS,
+} from '../types/crm';
+import {
+  computeFollowUpGroup,
+  downloadFile,
+  formatCurrentTime,
+  getInitials,
+  getLocalIsoDate,
+  getTimeWithOffset,
+  interpolateTemplate,
+  maskPhoneForRole,
+} from '../utils/crmHelpers';
+import { sendWhatsAppMessage } from '../services/whatsappApi';
+import { sendMetaMessage } from '../services/metaApi';
+
+const CHANNEL_BADGE_META: Record<
+  ChannelType,
+  { label: string; className: string }
+> = {
+  whatsapp: {
+    label: 'WhatsApp',
+    className: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  },
+  instagram: {
+    label: 'Instagram',
+    className: 'bg-pink-50 text-[#E1306C] border-pink-200',
+  },
+  facebook: {
+    label: 'Facebook',
+    className: 'bg-blue-50 text-[#1877F2] border-blue-200',
+  },
+};
+
+const getContactAvatarBg = (name: string): string => {
+  const map: Record<string, string> = {
+    'marcos pereira': '#059669',
+    'padaria pão dourado': '#B45309',
+    'ana ribeiro': '#2563EB',
+    'roberto alves': '#7C3AED',
+    'cond. jardim das flores': '#065F46',
+    'luiza martins': '#9D174D',
+  };
+  const key = name.trim().toLowerCase();
+  if (map[key]) return map[key];
+  const colors = ['#059669', '#B45309', '#2563EB', '#7C3AED', '#065F46', '#9D174D'];
+  let sum = 0;
+  for (let i = 0; i < name.length; i++) sum += name.charCodeAt(i);
+  return colors[sum % colors.length];
+};
+
+const getScreenshotTagBadgeClass = (tag: string): string => {
+  const lower = tag.toLowerCase();
+  if (lower.includes('orçamento') || lower.includes('orcamento')) {
+    return 'bg-[#FEF3C7] text-[#92400E]';
+  }
+  if (lower.includes('comercial')) {
+    return 'bg-[#EDE9FE] text-[#5B21B6]';
+  }
+  if (lower.includes('ativo') || lower.includes('concluido')) {
+    return 'bg-[#D1FAE5] text-[#065F46]';
+  }
+  if (lower.includes('inadimplente') || lower.includes('atrasado')) {
+    return 'bg-[#FFE4E6] text-[#9F1239]';
+  }
+  if (lower.includes('residencial')) {
+    return 'bg-[#E0F2FE] text-[#0369A1]';
+  }
+  return 'bg-slate-100 text-slate-700';
+};
+
+export const CaixaEntradaScreen: React.FC = () => {
+  const {
+    activeCompany,
+    activeUser,
+    selectedConversationId,
+    setSelectedConversationId,
+    draftInboxMessage,
+    setDraftInboxMessage,
+    updateActiveCompany,
+    addNotification,
+    scheduleFollowUpOnServer,
+    logAudit,
+    showToast,
+  } = useCrm();
+
+  const [searchTerm, setSearchTerm] = useState('');
+  const [filterTab, setFilterTab] = useState<
+    | 'todas'
+    | 'minhas'
+    | 'fila'
+    | 'ia'
+    | 'chatbot'
+    | 'grupos'
+    | 'nao_lidas'
+    | 'sem_resposta'
+    | 'fechadas'
+  >('todas');
+  const [channelFilter, setChannelFilter] = useState<'todos' | ChannelType>(
+    'todos'
+  );
+  const [messageInput, setMessageInput] = useState('');
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [transferSectorId, setTransferSectorId] = useState('');
+  const [transferAssigneeId, setTransferAssigneeId] = useState('');
+  const [transferNote, setTransferNote] = useState('');
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [showMobileDetails, setShowMobileDetails] = useState(false);
+  const [mobileView, setMobileView] = useState<'list' | 'chat'>('list');
+
+  // Closing reason modal states
+  const [closeModalOpen, setCloseModalOpen] = useState(false);
+  const [selectedCloseReasonId, setSelectedCloseReasonId] = useState('');
+  const [closeNote, setCloseNote] = useState('');
+  const [addingInlineReason, setAddingInlineReason] = useState(false);
+  const [inlineReasonLabel, setInlineReasonLabel] = useState('');
+  const [inlineReasonColor, setInlineReasonColor] = useState('#6D28D9');
+
+  // Interactive media playback states
+  const [playingMediaId, setPlayingMediaId] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<string | null>(null);
+  const [lightboxVideo, setLightboxVideo] = useState<{ url: string; title?: string } | null>(null);
+  const currentAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const handleTogglePlayAudio = (msgId: string, mediaUrl?: string) => {
+    if (playingMediaId === msgId) {
+      if (currentAudioRef.current) {
+        currentAudioRef.current.pause();
+        currentAudioRef.current = null;
+      }
+      setPlayingMediaId(null);
+      return;
+    }
+
+    if (currentAudioRef.current) {
+      currentAudioRef.current.pause();
+      currentAudioRef.current = null;
+    }
+
+    setPlayingMediaId(msgId);
+
+    if (mediaUrl) {
+      let finalPlayUrl = mediaUrl;
+      if (mediaUrl.startsWith('data:')) {
+        try {
+          const arr = mediaUrl.split(',');
+          const mimeMatch = arr[0].match(/:(.*?);/);
+          const mime = mimeMatch ? mimeMatch[1] : 'audio/ogg';
+          const bstr = atob(arr[1]);
+          let n = bstr.length;
+          const u8arr = new Uint8Array(n);
+          while (n--) {
+            u8arr[n] = bstr.charCodeAt(n);
+          }
+          const blob = new Blob([u8arr], { type: mime });
+          finalPlayUrl = URL.createObjectURL(blob);
+        } catch {}
+      }
+
+      const audio = new Audio(finalPlayUrl);
+      currentAudioRef.current = audio;
+      audio.onended = () => {
+        setPlayingMediaId(null);
+        currentAudioRef.current = null;
+      };
+      audio.onerror = () => {
+        playSynthesizedAudioPreview();
+      };
+      audio.play().catch(() => {
+        playSynthesizedAudioPreview();
+      });
+    } else {
+      playSynthesizedAudioPreview();
+    }
+  };
+
+  const playSynthesizedAudioPreview = () => {
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) {
+        setTimeout(() => setPlayingMediaId(null), 1500);
+        return;
+      }
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(440, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.3);
+      osc.frequency.exponentialRampToValueAtTime(550, ctx.currentTime + 0.6);
+      gain.gain.setValueAtTime(0.08, ctx.currentTime);
+      gain.gain.linearRampToValueAtTime(0.01, ctx.currentTime + 1.2);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 1.2);
+      setTimeout(() => {
+        setPlayingMediaId(null);
+        try { ctx.close(); } catch {}
+      }, 1500);
+    } catch {
+      setTimeout(() => setPlayingMediaId(null), 1500);
+    }
+  };
+
+  // Follow-up modal state
+  const [followupModalOpen, setFollowupModalOpen] = useState(false);
+  const [fuReason, setFuReason] = useState('');
+  const [fuDate, setFuDate] = useState(() => getLocalIsoDate());
+  const [fuTime, setFuTime] = useState(() => getTimeWithOffset(5));
+  const [fuAutoSend, setFuAutoSend] = useState(true);
+
+  // Contact notes draft
+  const [notesDraft, setNotesDraft] = useState('');
+  const [tagPickerOpen, setTagPickerOpen] = useState(false);
+
+  // Create Call modal state
+  const [createCallModalOpen, setCreateCallModalOpen] = useState(false);
+  const [newCallName, setNewCallName] = useState('');
+  const [newCallPhone, setNewCallPhone] = useState('');
+  const [newCallChannel, setNewCallChannel] = useState<ChannelType>('whatsapp');
+  const [newCallSectorId, setNewCallSectorId] = useState('');
+
+  // Active Call Modal State
+  const [activeCallModalOpen, setActiveCallModalOpen] = useState(false);
+  const [callTimerSeconds, setCallTimerSeconds] = useState(0);
+  const [dialFormat, setDialFormat] = useState<'ddd' | 'zero_ddd' | 'local' | 'e164'>(() => {
+    try {
+      const saved = localStorage.getItem('laema_dial_format');
+      if (saved === 'ddd' || saved === 'zero_ddd' || saved === 'local' || saved === 'e164') {
+        return saved;
+      }
+    } catch {}
+    return 'ddd';
+  });
+  const [customDialNumber, setCustomDialNumber] = useState('');
+
+  // Restore mandatory 9th digit on 12-digit Brazilian mobile numbers from WhatsApp JIDs and produce clean dialer strings
+  const buildDialFormats = (rawPhone: string) => {
+    let digits = (rawPhone || '').replace(/\D/g, '');
+    if (
+      digits.startsWith('55') &&
+      digits.length === 12 &&
+      /^[6-9]$/.test(digits[4])
+    ) {
+      digits = `${digits.slice(0, 4)}9${digits.slice(4)}`;
+    } else if (digits.length === 10 && /^[6-9]$/.test(digits[2])) {
+      digits = `55${digits.slice(0, 2)}9${digits.slice(2)}`;
+    } else if (digits.length === 11 && digits[2] === '9') {
+      digits = `55${digits}`;
+    } else if (digits.length === 10) {
+      digits = `55${digits}`;
+    }
+
+    const national = digits.startsWith('55') && digits.length >= 12 ? digits.slice(2) : digits;
+    const localNum = national.length >= 10 ? national.slice(2) : national;
+    const e164 = digits.startsWith('55') ? `+${digits}` : `+55${digits}`;
+
+    return {
+      ddd: national,
+      zero_ddd: national ? `0${national}` : '',
+      local: localNum,
+      e164,
+      whatsappDigits: digits.startsWith('55') ? digits : `55${national}`,
+    };
+  };
+
+  const triggerSystemTelDial = (dialStr: string) => {
+    const clean = dialStr.replace(/[^\d+*#]/g, '');
+    if (!clean) return;
+    try {
+      const link = document.createElement('a');
+      link.href = `tel:${clean}`;
+      link.target = '_top';
+      link.rel = 'noopener noreferrer';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } catch {
+      // Fallback handled by visible anchor button in modal
+    }
+  };
+
+  const handleOpenCallModal = () => {
+    if (!activeContact) return;
+    const formats = buildDialFormats(activeContact.phone);
+    const chosenNumber = formats[dialFormat] || formats.ddd;
+    setCustomDialNumber(chosenNumber);
+    setActiveCallModalOpen(true);
+    triggerSystemTelDial(chosenNumber);
+  };
+
+  const handleSelectDialFormat = (nextFmt: 'ddd' | 'zero_ddd' | 'local' | 'e164') => {
+    setDialFormat(nextFmt);
+    try {
+      localStorage.setItem('laema_dial_format', nextFmt);
+    } catch {}
+    if (activeContact) {
+      const formats = buildDialFormats(activeContact.phone);
+      setCustomDialNumber(formats[nextFmt] || formats.ddd);
+    }
+  };
+
+  useEffect(() => {
+    let interval: any;
+    if (activeCallModalOpen) {
+      interval = setInterval(() => {
+        setCallTimerSeconds((s) => s + 1);
+      }, 1000);
+    } else {
+      setCallTimerSeconds(0);
+    }
+    return () => clearInterval(interval);
+  }, [activeCallModalOpen]);
+
+  const handleEndCall = () => {
+    setActiveCallModalOpen(false);
+    if (activeConversation && activeContact) {
+      const mins = Math.floor(callTimerSeconds / 60);
+      const secs = callTimerSeconds % 60;
+      const durationStr = `${mins}m ${secs}s`;
+      const dialedDisplay = customDialNumber.trim() || activeContact.phone;
+      const sysMsg: ChatMessage = {
+        id: `sys-call-${Date.now()}`,
+        sender: 'system',
+        type: 'system',
+        text: `Ligação telefônica para ${activeContact.name} (${dialedDisplay}) · Duração: ${durationStr}`,
+        timestamp: formatCurrentTime(),
+      };
+      appendMessage(sysMsg, false);
+      showToast(`Chamada encerrada. Duração: ${durationStr}`, 'success');
+    }
+    setCallTimerSeconds(0);
+  };
+
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  const nicheMeta = NICHE_META[activeCompany.niche];
+
+  const resolveContact = (contactId: string) => {
+    const existing = activeCompany.contacts.find((c) => c.id === contactId);
+    if (existing) return existing;
+    let digits = (contactId || '').replace(/\D/g, '');
+    if (digits.length >= 8) {
+      const tail = digits.slice(-8);
+      const byPhone = activeCompany.contacts.find(
+        (c) => c.phone.replace(/\D/g, '').slice(-8) === tail
+      );
+      if (byPhone) return byPhone;
+    }
+    if (
+      digits.startsWith('55') &&
+      digits.length === 12 &&
+      /^[6-9]$/.test(digits[4])
+    ) {
+      digits = `${digits.slice(0, 4)}9${digits.slice(4)}`;
+    }
+    const formattedPhone =
+      digits.startsWith('55') && digits.length === 13
+        ? `+55 ${digits.slice(2, 4)} ${digits.slice(4, 9)}-${digits.slice(9)}`
+        : digits.startsWith('55') && digits.length === 12
+        ? `+55 ${digits.slice(2, 4)} ${digits.slice(4, 8)}-${digits.slice(8)}`
+        : digits
+        ? `+${digits}`
+        : 'Contato WhatsApp';
+    return {
+      id: contactId || 'ct-fallback',
+      name: formattedPhone,
+      phone: formattedPhone,
+      address: 'Contato via WhatsApp',
+      nicheValue: 'Atendimento WhatsApp',
+      propertyType: 'WhatsApp',
+      tags: ['WhatsApp'],
+      assigneeId: '',
+      notes: '',
+      whatsappJid: digits ? `${digits}@s.whatsapp.net` : undefined,
+      source: 'whatsapp' as const,
+      createdAt: 'Hoje',
+    };
+  };
+
+  // All attendants with Inbox access see all company conversations in TODAS; specific tabs (Minhas / Fila) filter by assignee/sector
+  const permittedConversations = useMemo(() => {
+    return activeCompany.conversations;
+  }, [activeCompany.conversations]);
+
+  const filteredConversations = useMemo(() => {
+    return permittedConversations.filter((conv) => {
+      const contact = resolveContact(conv.contactId);
+
+      const convChannel: ChannelType = conv.channel || contact.channel || 'whatsapp';
+      if (channelFilter !== 'todos' && convChannel !== channelFilter) {
+        return false;
+      }
+
+      // Tab Filtering Rules
+      if (filterTab === 'minhas') {
+        if (conv.assigneeId !== activeUser.id) return false;
+      } else if (filterTab === 'fila') {
+        // Fila: unassigned or assigned to current attendant or in attendant's sector
+        if (
+          conv.assigneeId &&
+          conv.assigneeId !== activeUser.id &&
+          !activeUser.sectorIds.includes(conv.sectorId)
+        ) {
+          return false;
+        }
+      } else if (filterTab === 'ia') {
+        // I.A: conversations handled by automated agent or tagged AI
+        const hasAiTag = contact.tags?.some((t) => t.toLowerCase().includes('ia') || t.toLowerCase().includes('bot'));
+        if (!hasAiTag && !conv.lastMessage.toLowerCase().includes('bot')) return false;
+      } else if (filterTab === 'chatbot') {
+        // Chatbot interactions
+        const isBot = contact.source === 'whatsapp' && conv.messages.some((m) => m.sender === 'system' || m.text.includes('*'));
+        if (!isBot) return false;
+      } else if (filterTab === 'grupos') {
+        // Grupos: contacts or JIDs containing group indicators
+        const isGroup = contact.name.toLowerCase().includes('grupo') || contact.phone.includes('g.us') || contact.address.toLowerCase().includes('grupo');
+        if (!isGroup) return false;
+      } else if (filterTab === 'nao_lidas') {
+        if (conv.unreadCount <= 0) return false;
+      } else if (filterTab === 'sem_resposta') {
+        if (!conv.unanswered || conv.status === 'finalizada') return false;
+      } else if (filterTab === 'fechadas') {
+        if (conv.status !== 'finalizada') return false;
+      } else {
+        // 'todas': hide finished unless explicitly selected
+        if (conv.status === 'finalizada' && conv.id !== selectedConversationId) return false;
+      }
+
+      if (searchTerm.trim()) {
+        const q = searchTerm.toLowerCase();
+        const match =
+          contact.name.toLowerCase().includes(q) ||
+          contact.phone.toLowerCase().includes(q) ||
+          conv.lastMessage.toLowerCase().includes(q);
+        if (!match) return false;
+      }
+      return true;
+    });
+  }, [
+    permittedConversations,
+    activeCompany.contacts,
+    channelFilter,
+    filterTab,
+    activeUser.id,
+    searchTerm,
+    selectedConversationId,
+  ]);
+
+  const activeConversation = useMemo(() => {
+    return (
+      permittedConversations.find((c) => c.id === selectedConversationId) ||
+      filteredConversations[0] ||
+      null
+    );
+  }, [permittedConversations, selectedConversationId, filteredConversations]);
+
+  const activeContact = useMemo(() => {
+    if (!activeConversation) return null;
+    return resolveContact(activeConversation.contactId);
+  }, [activeConversation, activeCompany.contacts]);
+
+  // Apply prefilled draft message from Follow-ups / Cobranças
+  useEffect(() => {
+    if (draftInboxMessage) {
+      setMessageInput(draftInboxMessage);
+      setDraftInboxMessage('');
+      setMobileView('chat');
+    }
+  }, [draftInboxMessage, setDraftInboxMessage]);
+
+  useEffect(() => {
+    if (activeContact) {
+      setNotesDraft(activeContact.notes || '');
+    }
+  }, [activeContact?.id]);
+
+  const handleCreateCall = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newCallName.trim() || !newCallPhone.trim()) return;
+
+    const contactName = newCallName.trim();
+    const contactPhone = newCallPhone.trim();
+    const existingContact = activeCompany.contacts.find(
+      (c) => c.phone.replace(/\D/g, '') === contactPhone.replace(/\D/g, '')
+    );
+    const contactId = existingContact ? existingContact.id : `ct-${Date.now()}`;
+    const foundConv = activeCompany.conversations.find((c) => c.contactId === contactId);
+    const convId = foundConv ? foundConv.id : `conv-${Date.now()}`;
+
+    updateActiveCompany((comp) => {
+      let nextContacts = [...comp.contacts];
+      if (!existingContact) {
+        nextContacts.unshift({
+          id: contactId,
+          name: contactName,
+          phone: contactPhone,
+          address: 'Não informado',
+          nicheValue: 'Chamada manual',
+          propertyType: 'Geral',
+          tags: ['Orçamento'],
+          assigneeId: activeUser.id,
+          notes: 'Criado via CRIAR CHAMADA',
+          createdAt: new Date().toLocaleDateString('pt-BR'),
+          channel: newCallChannel,
+        });
+      }
+
+      const existingConv = comp.conversations.find((c) => c.contactId === contactId);
+      let nextConversations = [...comp.conversations];
+      if (!existingConv) {
+        nextConversations.unshift({
+          id: convId,
+          contactId,
+          sectorId: newCallSectorId || comp.sectors[0]?.id || 'sec-comercial',
+          assigneeId: activeUser.id,
+          status: 'aberta',
+          unreadCount: 0,
+          unanswered: false,
+          lastMessage: 'Chamada iniciada manualmente',
+          lastMessageTime: 'Agora',
+          startedAt: 'Hoje',
+          durationMinutes: 0,
+          firstResponseMinutes: 0,
+          transfersCount: 0,
+          channel: newCallChannel,
+          messages: [
+            {
+              id: `m-${Date.now()}`,
+              sender: 'system',
+              type: 'system',
+              text: `Conversa/chamada iniciada manualmente por ${activeUser.name}`,
+              timestamp: 'Agora',
+            },
+          ],
+        });
+      }
+
+      return {
+        ...comp,
+        contacts: nextContacts,
+        conversations: nextConversations,
+      };
+    });
+
+    setSelectedConversationId(convId);
+    setCreateCallModalOpen(false);
+    setNewCallName('');
+    setNewCallPhone('');
+    setMobileView('chat');
+    showToast(`Chamada iniciada com ${contactName}.`, 'success');
+    logAudit(`Iniciou chamada manual para ${contactName}`, activeCompany.name);
+  };
+
+  useEffect(() => {
+    if (activeConversation) {
+      setTransferSectorId(activeConversation.sectorId);
+      setTransferAssigneeId(activeConversation.assigneeId);
+    }
+  }, [activeConversation?.id]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [activeConversation?.messages.length]);
+
+  const slashSuggestions = useMemo(() => {
+    if (!messageInput.startsWith('/')) return [];
+    const query = messageInput.toLowerCase();
+    return activeCompany.quickReplies.filter((qr) =>
+      qr.shortcut.toLowerCase().startsWith(query)
+    );
+  }, [messageInput, activeCompany.quickReplies]);
+
+  const handleSelectConversation = (convId: string) => {
+    setSelectedConversationId(convId);
+    setMobileView('chat');
+    setTransferOpen(false);
+    // Mark unread as read
+    updateActiveCompany((comp) => ({
+      ...comp,
+      conversations: comp.conversations.map((c) =>
+        c.id === convId ? { ...c, unreadCount: 0 } : c
+      ),
+    }));
+  };
+
+  const appendMessage = (msg: ChatMessage, isClient = false) => {
+    if (!activeConversation) return;
+    updateActiveCompany((comp) => ({
+      ...comp,
+      whatsapp: {
+        ...comp.whatsapp,
+        messagesToday: comp.whatsapp.messagesToday + 1,
+      },
+      conversations: comp.conversations.map((c) =>
+        c.id === activeConversation.id
+          ? {
+              ...c,
+              status: c.status === 'finalizada' ? 'aberta' : c.status,
+              unanswered: isClient,
+              unreadCount: 0,
+              lastMessage: msg.text || msg.fileName || 'Mídia enviada',
+              lastMessageTime: msg.timestamp,
+              messages: [...c.messages, msg],
+            }
+          : c
+      ),
+    }));
+  };
+
+  const isConversationClaimedByMe = Boolean(
+    activeConversation &&
+      activeConversation.assigneeId === activeUser.id &&
+      activeConversation.claimedByAssignee === true
+  );
+
+  const handleSendMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = messageInput.trim();
+    if (!text || !activeConversation) return;
+    if (!isConversationClaimedByMe) {
+      showToast('Clique em "Assumir conversa" para habilitar o envio de mensagens.', 'warning');
+      return;
+    }
+
+    // Resolve exact shortcut match automatically
+    const exactShortcut = activeCompany.quickReplies.find(
+      (q) => q.shortcut.toLowerCase() === text.toLowerCase()
+    );
+    const finalBody = exactShortcut ? exactShortcut.content : text;
+
+    const newMsg: ChatMessage = {
+      id: `msg-${Date.now()}`,
+      sender: 'agent',
+      senderName: activeUser.name,
+      type: 'text',
+      text: finalBody,
+      timestamp: formatCurrentTime(),
+      read: true,
+    };
+
+    appendMessage(newMsg, false);
+    setMessageInput('');
+
+    const activeChannel: ChannelType =
+      activeConversation.channel || activeContact?.channel || 'whatsapp';
+
+    if (
+      (activeChannel === 'instagram' || activeChannel === 'facebook') &&
+      activeContact?.externalRecipientId
+    ) {
+      const metaRes = await sendMetaMessage(
+        activeChannel,
+        activeContact.externalRecipientId,
+        finalBody
+      );
+      if (!metaRes.ok) {
+        showToast(
+          `Mensagem registrada no CRM, mas o ${
+            activeChannel === 'instagram' ? 'Instagram' : 'Facebook'
+          } retornou: ${metaRes.error || 'erro ao enviar'}`,
+          'warning'
+        );
+      }
+    } else if (
+      activeCompany.whatsapp.status === 'conectado' &&
+      activeContact?.phone
+    ) {
+      const result = await sendWhatsAppMessage(
+        activeContact.phone,
+        finalBody,
+        activeContact.whatsappJid
+      );
+      if (result.ok && result.jid && result.jid !== activeContact.whatsappJid) {
+        updateActiveCompany((comp) => ({
+          ...comp,
+          contacts: comp.contacts.map((c) =>
+            c.id === activeContact.id
+              ? {
+                  ...c,
+                  whatsappJid: result.jid,
+                  phone: result.phone || c.phone,
+                }
+              : c
+          ),
+        }));
+      } else if (!result.ok) {
+        showToast(
+          `Mensagem registrada no CRM, mas o WhatsApp retornou: ${
+            result.error || 'erro ao enviar'
+          }`,
+          'warning'
+        );
+      }
+    }
+  };
+
+  const handleRealFileSelected = (
+    kind: 'image' | 'video' | 'audio' | 'pdf',
+    file: File
+  ) => {
+    if (!activeConversation) return;
+    if (!isConversationClaimedByMe) {
+      showToast('Clique em "Assumir conversa" para enviar anexos.', 'warning');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const dataUrl = e.target?.result as string;
+      const now = formatCurrentTime();
+      let msg: ChatMessage;
+
+      if (kind === 'image') {
+        msg = {
+          id: `msg-${Date.now()}`,
+          sender: 'agent',
+          senderName: activeUser.name,
+          type: 'image',
+          text: file.name ? `[Imagem] ${file.name}` : 'Imagem enviada',
+          mediaUrl: dataUrl,
+          timestamp: now,
+          read: true,
+        };
+      } else if (kind === 'video') {
+        msg = {
+          id: `msg-${Date.now()}`,
+          sender: 'agent',
+          senderName: activeUser.name,
+          type: 'video',
+          text: file.name ? `[Vídeo] ${file.name}` : 'Vídeo enviado',
+          mediaUrl: dataUrl,
+          duration: '0:30',
+          timestamp: now,
+          read: true,
+        };
+      } else if (kind === 'audio') {
+        msg = {
+          id: `msg-${Date.now()}`,
+          sender: 'agent',
+          senderName: activeUser.name,
+          type: 'audio',
+          text: 'Áudio enviado',
+          mediaUrl: dataUrl,
+          duration: '0:15',
+          timestamp: now,
+          read: true,
+        };
+      } else {
+        msg = {
+          id: `msg-${Date.now()}`,
+          sender: 'agent',
+          senderName: activeUser.name,
+          type: 'pdf',
+          text: `[Arquivo] ${file.name}`,
+          mediaUrl: dataUrl,
+          fileName: file.name,
+          fileSize: `${Math.round(file.size / 1024)} KB`,
+          timestamp: now,
+          read: true,
+        };
+      }
+
+      appendMessage(msg, false);
+      showToast(`Arquivo "${file.name}" enviado com sucesso.`, 'success');
+    };
+    reader.onerror = () => {
+      showToast('Erro ao ler o arquivo selecionado.', 'warning');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleConfirmTransfer = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeConversation || !activeContact) return;
+    const targetAgent = activeCompany.users.find((u) => u.id === transferAssigneeId);
+    const resolvedSectorId =
+      targetAgent &&
+      targetAgent.role !== 'master' &&
+      targetAgent.sectorIds.length > 0 &&
+      !targetAgent.sectorIds.includes(transferSectorId)
+        ? targetAgent.sectorIds[0]
+        : transferSectorId || activeCompany.sectors[0]?.id || 'sec-fiscal';
+
+    const targetSector = activeCompany.sectors.find((s) => s.id === resolvedSectorId);
+    const agentLabel = targetAgent ? targetAgent.name : 'Qualquer do setor';
+
+    const sysMsg: ChatMessage = {
+      id: `sys-${Date.now()}`,
+      sender: 'system',
+      type: 'system',
+      text: `Conversa transferida por ${activeUser.name} para ${
+        targetSector?.name || 'Setor'
+      } (${agentLabel})${transferNote.trim() ? ` · Obs.: ${transferNote.trim()}` : ''}`,
+      timestamp: formatCurrentTime(),
+    };
+
+    const clientNoticeText = `Olá ${activeContact.name.split(' ')[0]}! Seu atendimento foi transferido para o departamento *${
+      targetSector?.name || 'Atendimento'
+    }* e agora será acompanhado por *${agentLabel}*. Um momento que já vamos falar com você!`;
+
+    const clientNoticeMsg: ChatMessage = {
+      id: `msg-${Date.now()}`,
+      sender: 'agent',
+      senderName: activeUser.name,
+      type: 'text',
+      text: clientNoticeText,
+      timestamp: formatCurrentTime(),
+      read: true,
+    };
+
+    updateActiveCompany((comp) => {
+      const hasContactInList = comp.contacts.some((ct) => ct.id === activeContact.id);
+      const nextContacts = hasContactInList
+        ? comp.contacts.map((ct) =>
+            ct.id === activeContact.id && transferAssigneeId
+              ? { ...ct, assigneeId: transferAssigneeId }
+              : ct
+          )
+        : [
+            {
+              ...activeContact,
+              assigneeId: transferAssigneeId || activeContact.assigneeId || '',
+            },
+            ...comp.contacts,
+          ];
+
+      return {
+        ...comp,
+        contacts: nextContacts,
+        pendingTransferAlert: {
+          userId: transferAssigneeId || '',
+          contactName: activeContact.name,
+          sectorName: targetSector?.name || 'Setor',
+          fromUser: activeUser.name,
+          conversationId: activeConversation.id,
+          timestamp: Date.now(),
+        },
+        conversations: comp.conversations.map((c) =>
+          c.id === activeConversation.id
+            ? {
+                ...c,
+                status: 'aberta',
+                unanswered: true,
+                unreadCount: Math.max(c.unreadCount || 0, 1),
+                sectorId: resolvedSectorId,
+                assigneeId: transferAssigneeId,
+                claimedByAssignee: false,
+                transfersCount: c.transfersCount + 1,
+                lastMessage: clientNoticeText,
+                lastMessageTime: formatCurrentTime(),
+                messages: [...c.messages, sysMsg, clientNoticeMsg],
+              }
+            : c
+        ),
+      };
+    });
+
+    // Dispatch real WhatsApp message to client if connected
+    void sendWhatsAppMessage(activeContact.phone, clientNoticeText);
+
+    addNotification({
+      type: 'transferencia',
+      title: `Conversa transferida para ${targetSector?.name || 'setor'}`,
+      description: `${activeContact.name} → ${agentLabel}${
+        transferNote.trim() ? ` (${transferNote.trim()})` : ''
+      }`,
+      time: 'agora',
+      targetSection: 'caixa',
+      targetId: activeConversation.id,
+    });
+    logAudit(
+      `Transferiu conversa para ${targetSector?.name || 'setor'} (${agentLabel})`,
+      activeContact.name
+    );
+    setTransferNote('');
+    setTransferOpen(false);
+    showToast(`Conversa transferida para ${targetSector?.name} (${agentLabel}).`, 'success');
+  };
+
+  const availableClosingReasons = useMemo(
+    () =>
+      Array.isArray(activeCompany.closingReasons) &&
+      activeCompany.closingReasons.length > 0
+        ? activeCompany.closingReasons
+        : DEFAULT_CLOSING_REASONS,
+    [activeCompany.closingReasons]
+  );
+
+  const handleToggleFinish = () => {
+    if (!activeConversation) return;
+    const isFinished = activeConversation.status === 'finalizada';
+    if (!isFinished) {
+      setSelectedCloseReasonId('');
+      setCloseNote('');
+      setAddingInlineReason(false);
+      setInlineReasonLabel('');
+      setCloseModalOpen(true);
+      return;
+    }
+
+    const sysMsg: ChatMessage = {
+      id: `sys-${Date.now()}`,
+      sender: 'system',
+      type: 'system',
+      text: `Conversa reaberta por ${activeUser.name}.`,
+      timestamp: formatCurrentTime(),
+    };
+    updateActiveCompany((comp) => ({
+      ...comp,
+      conversations: comp.conversations.map((c) =>
+        c.id === activeConversation.id
+          ? {
+              ...c,
+              status: 'aberta',
+              unanswered: false,
+              claimedByAssignee: false,
+              messages: [...c.messages, sysMsg],
+            }
+          : c
+      ),
+    }));
+    if (activeContact) {
+      logAudit('Reabriu atendimento', activeContact.name);
+    }
+    showToast('Conversa reaberta.', 'success');
+  };
+
+  const handleAddInlineClosingReason = () => {
+    const label = inlineReasonLabel.trim();
+    if (!label) return;
+    const newId = `cr-${Date.now()}`;
+    updateActiveCompany((comp) => {
+      const current =
+        Array.isArray(comp.closingReasons) && comp.closingReasons.length > 0
+          ? comp.closingReasons
+          : DEFAULT_CLOSING_REASONS;
+      return {
+        ...comp,
+        closingReasons: [
+          ...current,
+          { id: newId, label, color: inlineReasonColor },
+        ],
+      };
+    });
+    setSelectedCloseReasonId(newId);
+    setInlineReasonLabel('');
+    setAddingInlineReason(false);
+    showToast(`Motivo "${label}" adicionado e selecionado!`, 'success');
+  };
+
+  const handleConfirmFinishWithReason = () => {
+    if (!activeConversation) return;
+    const chosen = availableClosingReasons.find(
+      (r) => r.id === selectedCloseReasonId
+    );
+    if (!chosen) {
+      showToast('Selecione um motivo de fechamento para finalizar.', 'warning');
+      return;
+    }
+
+    const trimmedNote = closeNote.trim();
+    const closedAtTime = formatCurrentTime();
+    const sysMsg: ChatMessage = {
+      id: `sys-${Date.now()}`,
+      sender: 'system',
+      type: 'system',
+      text: `Atendimento finalizado por ${activeUser.name} · Motivo: ${chosen.label}${
+        trimmedNote ? ` (${trimmedNote})` : ''
+      }.`,
+      timestamp: closedAtTime,
+    };
+
+    updateActiveCompany((comp) => ({
+      ...comp,
+      conversations: comp.conversations.map((c) =>
+        c.id === activeConversation.id
+          ? {
+              ...c,
+              status: 'finalizada',
+              unanswered: false,
+              claimedByAssignee: false,
+              closingReason: chosen.label,
+              closingNote: trimmedNote || undefined,
+              closedAt: closedAtTime,
+              closedBy: activeUser.name,
+              messages: [...c.messages, sysMsg],
+            }
+          : c
+      ),
+    }));
+
+    if (activeContact) {
+      logAudit(
+        `Finalizou atendimento — Motivo: ${chosen.label}`,
+        activeContact.name
+      );
+    }
+
+    setCloseModalOpen(false);
+    setSelectedCloseReasonId('');
+    setCloseNote('');
+    showToast(`Atendimento finalizado (${chosen.label}).`, 'success');
+  };
+
+  const handleSaveNotes = () => {
+    if (!activeContact) return;
+    updateActiveCompany((comp) => ({
+      ...comp,
+      contacts: comp.contacts.map((c) =>
+        c.id === activeContact.id ? { ...c, notes: notesDraft } : c
+      ),
+    }));
+    showToast('Anotações internas salvas.', 'success');
+  };
+
+  const handleClaimConversation = () => {
+    if (!activeConversation || !activeContact) return;
+    if (isConversationClaimedByMe) {
+      showToast('Você já é o responsável por esta conversa.', 'info');
+      return;
+    }
+
+    const sysMsg: ChatMessage = {
+      id: `sys-${Date.now()}`,
+      sender: 'system',
+      type: 'system',
+      text: `Atendimento assumido por ${activeUser.name}.`,
+      timestamp: formatCurrentTime(),
+    };
+
+    updateActiveCompany((comp) => ({
+      ...comp,
+      conversations: comp.conversations.map((c) =>
+        c.id === activeConversation.id
+          ? {
+              ...c,
+              status: 'aberta',
+              assigneeId: activeUser.id,
+              claimedByAssignee: true,
+              messages: [...c.messages, sysMsg],
+            }
+          : c
+      ),
+    }));
+
+    logAudit(`Assumiu atendimento de ${activeContact.name}`, activeContact.name);
+    showToast(`Você assumiu a conversa com ${activeContact.name}.`, 'success');
+  };
+
+  const handleToggleTag = (tagName: string) => {
+    if (!activeContact) return;
+    const hasTag = activeContact.tags.includes(tagName);
+    const updatedTags = hasTag
+      ? activeContact.tags.filter((t) => t !== tagName)
+      : [...activeContact.tags, tagName];
+    updateActiveCompany((comp) => ({
+      ...comp,
+      contacts: comp.contacts.map((c) =>
+        c.id === activeContact.id ? { ...c, tags: updatedTags } : c
+      ),
+    }));
+  };
+
+  const handleCreateFollowup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeContact || !fuReason.trim()) return;
+    const group = computeFollowUpGroup(fuDate, fuTime);
+    const body = interpolateTemplate(activeCompany.settings.followupTemplate, {
+      nome: activeContact.name.split(' ')[0],
+      atendente: activeUser.name.split(' ')[0],
+    });
+    const newFu = {
+      id: `fu-${Date.now()}`,
+      contactId: activeContact.id,
+      contactName: activeContact.name,
+      reason: fuReason.trim(),
+      assigneeId: activeUser.id,
+      dueDate: fuDate,
+      dueTime: fuTime,
+      status: 'pendente' as const,
+      group,
+      autoSend: fuAutoSend,
+      customMessage: body,
+      autoSendStatus: fuAutoSend ? ('agendado' as const) : undefined,
+    };
+
+    updateActiveCompany((comp) => ({
+      ...comp,
+      followups: [newFu, ...comp.followups],
+    }));
+    setFuReason('');
+    setFollowupModalOpen(false);
+
+    if (fuAutoSend) {
+      const res = await scheduleFollowUpOnServer(newFu);
+      if (res.ok) {
+        showToast(
+          `Follow-up automático agendado para ${activeContact.name} às ${fuTime}.`,
+          'success'
+        );
+      } else {
+        showToast(
+          res.error || 'Follow-up salvo, mas houve erro ao agendar o envio automático.',
+          'warning'
+        );
+      }
+    } else {
+      showToast(`Follow-up agendado para ${activeContact.name}.`, 'success');
+    }
+  };
+
+  const activeSector = activeCompany.sectors.find(
+    (s) => s.id === activeConversation?.sectorId
+  );
+  const activeAssignee = activeCompany.users.find(
+    (u) => u.id === activeConversation?.assigneeId
+  );
+
+  const sectorAgents = activeCompany.users.filter((u) =>
+    u.sectorIds.includes(transferSectorId)
+  );
+
+  return (
+    <div className="flex gap-5 h-[calc(100vh-140px)] min-h-[620px]">
+      {/* COLUMN 1: Conversation List */}
+      <section
+        className={`${
+          mobileView === 'list' ? 'flex' : 'hidden'
+        } md:flex flex-col w-full md:w-[310px] lg:w-[320px] shrink-0 bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden`}
+      >
+        <div className="p-3.5 border-b border-slate-100/80 space-y-2">
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Buscar conversa"
+                className="w-full pl-8 pr-3 py-2 text-xs rounded-xl border border-slate-200 bg-white placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setNewCallSectorId(activeCompany.sectors[0]?.id || '');
+                setCreateCallModalOpen(true);
+              }}
+              className="px-2.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold whitespace-nowrap flex items-center gap-1 shadow-2xs transition-colors shrink-0"
+              title="Criar chamada"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Criar chamada</span>
+            </button>
+          </div>
+
+          {/* Inbox Filter Tabs */}
+          <div className="flex items-center gap-1 overflow-x-auto pt-1 pb-1 scrollbar-none text-[11px]">
+            {[
+              { id: 'todas', label: 'TODAS' },
+              { id: 'minhas', label: 'MEUS' },
+              { id: 'fila', label: 'FILA' },
+              { id: 'ia', label: 'I.A' },
+              { id: 'chatbot', label: 'CHATBOT' },
+              { id: 'grupos', label: 'GRUPOS' },
+              { id: 'nao_lidas', label: 'NÃO LIDAS' },
+              { id: 'sem_resposta', label: 'NÃO RESPONDIDAS' },
+              { id: 'fechadas', label: 'FECHADAS' },
+            ].map((tab) => {
+              const active = filterTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setFilterTab(tab.id as any)}
+                  className={`px-2.5 py-1.5 rounded-lg font-bold whitespace-nowrap transition-colors ${
+                    active
+                      ? 'bg-[#15803D] text-white shadow-2xs'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto py-2 space-y-1">
+          {filteredConversations.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500 space-y-1">
+              <p className="font-semibold text-slate-700">Nenhuma conversa ativa</p>
+              <p className="text-[11px] text-slate-400">
+                Aguardando novas mensagens no WhatsApp ou use o botão &ldquo;Criar chamada&rdquo;.
+              </p>
+            </div>
+          ) : (
+            filteredConversations.map((conv) => {
+              const contact = resolveContact(conv.contactId);
+              const isSelected = activeConversation?.id === conv.id;
+              const primaryTag = contact.tags[0];
+              const displayPhone = maskPhoneForRole(
+                contact.phone,
+                activeUser.role,
+                activeCompany.settings.lgpdMaskPhone
+              );
+
+              return (
+                <button
+                  key={conv.id}
+                  type="button"
+                  onClick={() => handleSelectConversation(conv.id)}
+                  className={`w-[calc(100%-16px)] mx-2 my-0.5 text-left p-3 rounded-xl transition-all flex items-start gap-3 ${
+                    isSelected
+                      ? 'bg-[#DCFCE7] shadow-2xs'
+                      : 'bg-transparent hover:bg-slate-50'
+                  }`}
+                >
+                  <div
+                    className="w-10 h-10 rounded-full font-bold text-xs flex items-center justify-center text-white shrink-0 shadow-2xs overflow-hidden"
+                    style={{ backgroundColor: contact.avatarUrl ? 'transparent' : getContactAvatarBg(contact.name) }}
+                  >
+                    {contact.avatarUrl ? (
+                      <img src={contact.avatarUrl} alt={contact.name} className="w-full h-full object-cover rounded-full" />
+                    ) : contact.name && !contact.name.startsWith('+') && !/^\d+$/.test(contact.name.replace(/\D/g, '')) ? (
+                      getInitials(contact.name)
+                    ) : (
+                      <User className="w-4 h-4 text-white" />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
+                        {contact.name}
+                      </span>
+                      <span className="text-[11px] text-slate-400 tabular-nums shrink-0 font-medium ml-auto">
+                        {conv.lastMessageTime}
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-500 tabular-nums mt-0.5 leading-tight">
+                      {displayPhone}
+                    </div>
+                    <div className="text-xs text-slate-600 truncate mt-1 leading-normal">
+                      {conv.lastMessage}
+                    </div>
+                    {primaryTag && (
+                      <span
+                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-full inline-block mt-1.5 ${getScreenshotTagBadgeClass(
+                          primaryTag
+                        )}`}
+                      >
+                        {primaryTag}
+                      </span>
+                    )}
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </section>
+
+        {/* COLUMN 2: Chat Thread matching screenshot */}
+        <section
+          className={`${
+            mobileView === 'chat' ? 'flex' : 'hidden'
+          } md:flex flex-col flex-1 min-w-0 bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden`}
+        >
+          {!activeConversation || !activeContact ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-slate-500">
+              <div className="w-12 h-12 rounded-full bg-slate-100 flex items-center justify-center text-slate-400 mb-3">
+                <MessageSquareText className="w-6 h-6" />
+              </div>
+              <p className="text-sm font-bold text-slate-800">
+                Caixa de entrada pronta para testes
+              </p>
+              <p className="text-xs text-slate-500 max-w-sm mt-1">
+                Tudo zerado! Assim que receber mensagens reais no WhatsApp ou iniciar uma chamada, as mensagens aparecerão aqui em tempo real.
+              </p>
+            </div>
+          ) : (
+            <>
+              {/* Chat Header matching Screenshot */}
+              <div className="bg-white border-b border-slate-100 px-5 py-3.5 flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setMobileView('list')}
+                    className="md:hidden p-1.5 -ml-1 rounded-lg text-slate-600 hover:bg-slate-100"
+                    aria-label="Voltar para conversas"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+                  <div className="min-w-0">
+                    <h2 className="text-sm sm:text-base font-bold text-slate-900 truncate">
+                      {activeContact.name} · {maskPhoneForRole(
+                        activeContact.phone,
+                        activeUser.role,
+                        activeCompany.settings.lgpdMaskPhone
+                      )}
+                    </h2>
+                    <div className="text-xs text-slate-500 truncate mt-0.5 flex items-center gap-1.5 flex-wrap">
+                      <span>Setor {activeSector?.name || 'Comercial'}</span>
+                      {activeConversation.status === 'finalizada' &&
+                        activeConversation.closingReason && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-semibold">
+                            <CheckCircle2 className="w-3 h-3" />
+                            {activeConversation.closingReason}
+                          </span>
+                        )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleClaimConversation}
+                      className={`border px-3.5 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                        isConversationClaimedByMe
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                          : 'border-emerald-300 bg-[#DCFCE7] hover:bg-emerald-200 text-emerald-900'
+                      }`}
+                      title="Assumir esta conversa"
+                    >
+                      <UserCheck className="w-3.5 h-3.5 text-emerald-700" />
+                      {isConversationClaimedByMe ? 'Atendido por mim' : 'Assumir conversa'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleOpenCallModal}
+                      className="border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 px-3.5 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5"
+                      title="Fazer ligação telefônica para o contato"
+                    >
+                      <Phone className="w-3.5 h-3.5 text-sky-600" />
+                      Ligar
+                    </button>
+                  <button
+                    type="button"
+                    onClick={() => setTransferOpen((v) => !v)}
+                    className="border border-amber-300 bg-[#FFFBEB] hover:bg-amber-100/70 text-amber-900 px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap"
+                  >
+                    Transferir conversa
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleFinish}
+                    className="border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap"
+                  >
+                    {activeConversation.status === 'finalizada'
+                      ? 'Reabrir'
+                      : 'Finalizar'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowMobileDetails((v) => !v)}
+                    className="xl:hidden p-2 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+                    aria-label="Dados do contato"
+                  >
+                    <Info className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+            {/* Yellow Transfer Banner */}
+            {transferOpen && (
+              <form
+                onSubmit={handleConfirmTransfer}
+                className="bg-amber-50 border-b border-amber-200 px-4 py-3 space-y-2.5 shrink-0"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-amber-950">
+                    Transferir conversa para outro setor ou atendente
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setTransferOpen(false)}
+                    className="text-amber-800 hover:text-amber-950"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <select
+                    value={transferSectorId}
+                    onChange={(e) => {
+                      setTransferSectorId(e.target.value);
+                      setTransferAssigneeId('');
+                    }}
+                    className="rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none"
+                  >
+                    {activeCompany.sectors.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        Setor: {s.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={transferAssigneeId}
+                    onChange={(e) => {
+                      const chosenId = e.target.value;
+                      setTransferAssigneeId(chosenId);
+                      if (chosenId) {
+                        const chosenUser = activeCompany.users.find((u) => u.id === chosenId);
+                        if (
+                          chosenUser &&
+                          chosenUser.role !== 'master' &&
+                          chosenUser.sectorIds.length > 0 &&
+                          !chosenUser.sectorIds.includes(transferSectorId)
+                        ) {
+                          setTransferSectorId(chosenUser.sectorIds[0]);
+                        }
+                      }
+                    }}
+                    className="rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none"
+                  >
+                    <option value="">Qualquer do setor (fila)</option>
+                    {activeCompany.users.map((u) => {
+                      const secNames = activeCompany.sectors
+                        .filter((s) => u.sectorIds.includes(s.id))
+                        .map((s) => s.name)
+                        .join(', ');
+                      return (
+                        <option key={u.id} value={u.id}>
+                          {u.name} {secNames ? `(${secNames})` : ''}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  <input
+                    type="text"
+                    value={transferNote}
+                    onChange={(e) => setTransferNote(e.target.value)}
+                    placeholder="Observação interna..."
+                    className="rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none"
+                  />
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setTransferOpen(false)}
+                    className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-medium text-amber-950 hover:bg-amber-100/50"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold"
+                  >
+                    Confirmar transferência
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Messages Feed (Soft warm background matching screenshot) */}
+            <div className="flex-1 overflow-y-auto bg-[#FAF8F5] px-5 py-4 space-y-3">
+              {activeConversation.messages.map((msg) => {
+                if (msg.sender === 'system') {
+                  return (
+                    <div key={msg.id} className="flex justify-center my-2">
+                      <div className="bg-amber-50/95 border border-amber-200/80 text-amber-900 text-[11px] px-3 py-1.5 rounded-lg max-w-lg text-center shadow-2xs">
+                        {msg.text} · <span className="tabular-nums">{msg.timestamp}</span>
+                      </div>
+                    </div>
+                  );
+                }
+
+                const isAgent = msg.sender === 'agent';
+                const isPlaying = playingMediaId === msg.id;
+
+                const isImage = msg.type === 'image' || msg.text?.startsWith('[Imagem recebida]') || msg.text?.startsWith('[Imagem]');
+                const isVideo = msg.type === 'video' || msg.text?.startsWith('[Vídeo recebido]') || msg.text?.startsWith('[Vídeo]');
+                const isAudio = msg.type === 'audio' || msg.text?.startsWith('[Áudio recebido]') || msg.text?.startsWith('[Áudio]');
+                const isPdf = msg.type === 'pdf' || msg.text?.startsWith('[Arquivo]');
+
+                const isGenericPlaceholder =
+                  msg.text === '[Vídeo recebido]' ||
+                  msg.text === '[Imagem recebida]' ||
+                  msg.text === '[Áudio recebido]' ||
+                  msg.text === '[Arquivo recebido]';
+                const captionText = isGenericPlaceholder ? null : msg.text;
+
+                return (
+                  <div
+                    key={msg.id}
+                    className={`flex ${isAgent ? 'justify-end' : 'justify-start'}`}
+                  >
+                    <div
+                      className={`max-w-[85%] sm:max-w-[72%] rounded-2xl p-4 shadow-xs transition-all ${
+                        isAgent
+                          ? 'bg-[#DCFCE7] text-slate-900'
+                          : 'bg-white border border-slate-100/90 text-slate-900'
+                      }`}
+                    >
+                      {/* IMAGE MESSAGE */}
+                      {isImage && (
+                        <div className="mb-2">
+                          <button
+                            type="button"
+                            onClick={() => setLightboxImage(msg.mediaUrl || KITCHEN_IMG_URL)}
+                            className="rounded-xl overflow-hidden hover:opacity-95 transition-opacity max-w-full cursor-pointer text-left block group border border-amber-300/40"
+                            title="Clique para ampliar"
+                          >
+                            {msg.mediaUrl && !msg.mediaUrl.includes('whatsapp_kitchen') ? (
+                              <div className="relative">
+                                <img
+                                  src={msg.mediaUrl}
+                                  alt={msg.fileName || 'Imagem recebida'}
+                                  className="max-h-64 rounded-xl object-cover w-full shadow-2xs"
+                                />
+                                <div className="absolute inset-0 bg-black/25 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white text-xs font-semibold rounded-xl gap-1">
+                                  <ZoomIn className="w-4 h-4" /> Ampliar foto
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="bg-[#FEF08A] rounded-xl p-8 flex flex-col items-center justify-center text-amber-900 w-72 max-w-full text-center">
+                                <ImageIcon className="w-8 h-8 text-amber-800 mb-2 group-hover:scale-105 transition-transform" />
+                                <span className="text-xs font-semibold">
+                                  {msg.fileName || 'foto_armario.jpg'}
+                                </span>
+                                <span className="text-[10px] text-amber-800/80 mt-1 inline-flex items-center gap-1">
+                                  <ZoomIn className="w-3 h-3" /> Clique para ampliar
+                                </span>
+                              </div>
+                            )}
+                          </button>
+                        </div>
+                      )}
+
+                      {/* VIDEO MESSAGE */}
+                      {isVideo && (
+                        <div className="mb-2">
+                          <div
+                            onClick={() => {
+                              if (msg.mediaUrl) {
+                                setLightboxVideo({
+                                  url: msg.mediaUrl,
+                                  title: msg.fileName || 'Vídeo recebido',
+                                });
+                              } else {
+                                setLightboxVideo({
+                                  url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4',
+                                  title: msg.fileName || 'video_cozinha.mp4',
+                                });
+                              }
+                            }}
+                            className="bg-[#1E293B] rounded-xl text-white p-4 relative w-72 max-w-full h-44 flex flex-col justify-between overflow-hidden shadow-xs cursor-pointer group"
+                            title="Clique para assistir ao vídeo"
+                          >
+                            <div className="absolute inset-0 flex items-center justify-center">
+                              <div className="w-12 h-12 rounded-full bg-white text-slate-900 flex items-center justify-center shadow-lg group-hover:scale-110 transition-transform">
+                                <Play className="w-5 h-5 ml-0.5 fill-slate-900 text-slate-900" />
+                              </div>
+                            </div>
+                            <div className="z-10" />
+                            <div className="z-10 flex items-center justify-between text-xs text-slate-300">
+                              <span className="font-medium truncate">
+                                {msg.fileName || 'video_cozinha.mp4'}
+                              </span>
+                              <span className="tabular-nums font-semibold shrink-0">
+                                {msg.duration || '0:24'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* AUDIO MESSAGE */}
+                      {isAudio && (
+                        <div className="flex items-center gap-2.5 py-1 min-w-[220px]">
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePlayAudio(msg.id, msg.mediaUrl)}
+                            className="w-9 h-9 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0 hover:bg-emerald-700 shadow-2xs transition-transform active:scale-95"
+                            aria-label={isPlaying ? 'Pausar áudio' : 'Ouvir áudio'}
+                          >
+                            {isPlaying ? (
+                              <Pause className="w-4 h-4 fill-white" />
+                            ) : (
+                              <Play className="w-4 h-4 ml-0.5 fill-white" />
+                            )}
+                          </button>
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-end gap-[2px] h-6">
+                              {[35, 65, 90, 50, 80, 40, 75, 95, 55, 45, 85, 60, 40, 70, 50, 30].map(
+                                (h, idx) => (
+                                  <span
+                                    key={idx}
+                                    className={`w-1 rounded-full transition-all duration-150 ${
+                                      isPlaying && idx <= 10
+                                        ? 'bg-emerald-600 animate-pulse'
+                                        : isPlaying
+                                        ? 'bg-emerald-500'
+                                        : 'bg-slate-400/70'
+                                    }`}
+                                    style={{
+                                      height: isPlaying ? `${Math.max(25, (h * 1.1) % 100)}%` : `${h}%`,
+                                    }}
+                                  />
+                                )
+                              )}
+                            </div>
+                            <div className="text-[10px] text-slate-500 tabular-nums mt-0.5">
+                              {isPlaying ? 'Reproduzindo áudio...' : `${msg.duration || '0:24'} · Mensagem de voz`}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* PDF DOCUMENT */}
+                      {isPdf && (
+                        <div className="mb-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (msg.mediaUrl) {
+                                if (msg.mediaUrl.startsWith('data:')) {
+                                  try {
+                                    const arr = msg.mediaUrl.split(',');
+                                    const mimeMatch = arr[0].match(/:(.*?);/);
+                                    const mime = mimeMatch ? mimeMatch[1] : 'application/pdf';
+                                    const bstr = atob(arr[1]);
+                                    let n = bstr.length;
+                                    const u8arr = new Uint8Array(n);
+                                    while (n--) {
+                                      u8arr[n] = bstr.charCodeAt(n);
+                                    }
+                                    const blob = new Blob([u8arr], { type: mime });
+                                    const blobUrl = URL.createObjectURL(blob);
+                                    window.open(blobUrl, '_blank');
+                                  } catch {
+                                    window.open(msg.mediaUrl, '_blank');
+                                  }
+                                } else {
+                                  window.open(msg.mediaUrl, '_blank');
+                                }
+                              } else {
+                                showToast('Visualização do documento.', 'info');
+                              }
+                            }}
+                            className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white/70 hover:bg-white border border-emerald-200/80 shadow-2xs cursor-pointer text-left transition-colors"
+                            title="Clique para abrir documento"
+                          >
+                            <span className="px-1.5 py-0.5 rounded bg-red-600 text-white font-bold text-[10px] uppercase tracking-wider">
+                              PDF / Arq
+                            </span>
+                            <span className="text-xs font-semibold text-slate-800 truncate">
+                              {msg.fileName || msg.text?.replace('[Arquivo] ', '') || 'documento.pdf'}
+                            </span>
+                            <Download className="w-3.5 h-3.5 text-slate-400 ml-1" />
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Message text / Caption */}
+                      {captionText && (
+                        <p className="text-[13px] leading-relaxed whitespace-pre-wrap mt-1">
+                          {captionText}
+                        </p>
+                      )}
+
+                      <div className="text-[10px] text-slate-400 text-right mt-1.5 tabular-nums font-medium">
+                        {msg.timestamp}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+              <div ref={messagesEndRef} />
+            </div>
+
+            {/* Quick Replies Bar + Input Composer */}
+            <div className="bg-white border-t border-slate-200 px-3 pt-2 pb-3 space-y-2 shrink-0 relative">
+              {/* Slash Autocomplete Popover */}
+              {slashSuggestions.length > 0 && (
+                <div className="absolute bottom-full left-3 right-3 mb-1 bg-white border border-slate-200 rounded-[10px] shadow-lg overflow-hidden z-20">
+                  <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-100 text-[11px] font-semibold text-slate-500">
+                    Respostas rápidas disponíveis
+                  </div>
+                  {slashSuggestions.map((qr) => (
+                    <button
+                      key={qr.id}
+                      type="button"
+                      onClick={() => setMessageInput(qr.content)}
+                      className="w-full text-left px-3 py-2 hover:bg-purple-50 transition-colors border-b border-slate-100 last:border-b-0"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold text-[#6D28D9]">
+                          {qr.shortcut}
+                        </span>
+                        <span className="text-xs font-medium text-slate-700">
+                          {qr.title}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                        {qr.content}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Clickable Quick Reply Chips (Disabled until conversation is claimed) */}
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                <span className="text-[11px] text-slate-400 shrink-0">Rápidas:</span>
+                {activeCompany.quickReplies.map((qr) => (
+                  <button
+                    key={qr.id}
+                    type="button"
+                    disabled={!isConversationClaimedByMe}
+                    onClick={() => {
+                      if (!isConversationClaimedByMe) return;
+                      setMessageInput(qr.content);
+                    }}
+                    className={`px-2 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                      isConversationClaimedByMe
+                        ? 'bg-slate-100 hover:bg-purple-50 hover:text-[#6D28D9] text-slate-700'
+                        : 'bg-slate-100/70 text-slate-400 cursor-not-allowed opacity-60'
+                    }`}
+                  >
+                    {qr.shortcut}
+                  </button>
+                ))}
+              </div>
+
+              {/* Assumir conversa banner whenever the chat is not yet claimed by the logged-in user */}
+              {activeConversation && !isConversationClaimedByMe && (
+                <div
+                  className={`p-3 rounded-xl border flex items-center justify-between gap-3 text-xs ${
+                    activeConversation.assigneeId && activeConversation.assigneeId !== activeUser.id
+                      ? 'bg-amber-50 border-amber-200/80 text-amber-900'
+                      : 'bg-purple-50 border-purple-200/80 text-purple-950'
+                  }`}
+                >
+                  <div>
+                    {activeConversation.assigneeId && activeConversation.assigneeId !== activeUser.id ? (
+                      <>
+                        <span className="font-semibold">Conversa em atendimento por:</span>{' '}
+                        <span className="font-bold underline">
+                          {activeCompany.users.find((u) => u.id === activeConversation.assigneeId)?.name || 'Outro atendente'}
+                        </span>
+                        <p className="text-[11px] text-amber-800/90 mt-0.5">
+                          O chat está desabilitado. Clique em &ldquo;Assumir conversa&rdquo; para responder este cliente.
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <span className="font-semibold">Chat desabilitado até assumir o atendimento</span>
+                        <p className="text-[11px] text-purple-800/90 mt-0.5">
+                          Clique em &ldquo;Assumir conversa&rdquo; para liberar o campo de mensagens e responder este cliente.
+                        </p>
+                      </>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleClaimConversation}
+                    className={`px-3.5 py-2 rounded-lg text-white font-bold text-xs shadow-2xs whitespace-nowrap shrink-0 transition-colors ${
+                      activeConversation.assigneeId && activeConversation.assigneeId !== activeUser.id
+                        ? 'bg-amber-600 hover:bg-amber-700'
+                        : 'bg-[#6D28D9] hover:bg-[#5B21B6]'
+                    }`}
+                  >
+                    Assumir conversa
+                  </button>
+                </div>
+              )}
+
+              {/* Message Form (Always visible, disabled until user clicks Assumir conversa) */}
+              <form onSubmit={handleSendMessage} className="flex items-center gap-2">
+                <div className="relative">
+                  <button
+                    type="button"
+                    disabled={!isConversationClaimedByMe}
+                    onClick={() => {
+                      if (!isConversationClaimedByMe) return;
+                      setAttachMenuOpen((v) => !v);
+                    }}
+                    className={`p-2.5 rounded-lg border transition-colors ${
+                      isConversationClaimedByMe
+                        ? 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                        : 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed opacity-60'
+                    }`}
+                    aria-label="Anexar arquivo"
+                    title={
+                      isConversationClaimedByMe
+                        ? 'Anexar imagem, vídeo, áudio ou PDF'
+                        : 'Assuma a conversa para anexar arquivos'
+                    }
+                  >
+                    <Paperclip className="w-4 h-4" />
+                  </button>
+
+                  {/* Hidden File Inputs */}
+                  <input
+                    id="file-input-image"
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) handleRealFileSelected('image', file);
+                      e.target.value = '';
+                    }}
+                  />
+                  <input
+                    id="file-input-video"
+                    type="file"
+                    accept="video/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) handleRealFileSelected('video', file);
+                      e.target.value = '';
+                    }}
+                  />
+                  <input
+                    id="file-input-audio"
+                    type="file"
+                    accept="audio/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) handleRealFileSelected('audio', file);
+                      e.target.value = '';
+                    }}
+                  />
+                  <input
+                    id="file-input-pdf"
+                    type="file"
+                    accept=".pdf,.doc,.docx,.xls,.xlsx,.txt"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) handleRealFileSelected('pdf', file);
+                      e.target.value = '';
+                    }}
+                  />
+
+                  {attachMenuOpen && isConversationClaimedByMe && (
+                    <div className="absolute bottom-full left-0 mb-2 w-48 bg-white border border-slate-200 rounded-[10px] shadow-lg py-1 z-30">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          document.getElementById('file-input-image')?.click();
+                        }}
+                        className="w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2"
+                      >
+                        <ImageIcon className="w-4 h-4 text-sky-600" />
+                        Escolher imagem...
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          document.getElementById('file-input-video')?.click();
+                        }}
+                        className="w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2"
+                      >
+                        <Film className="w-4 h-4 text-purple-600" />
+                        Escolher vídeo...
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          document.getElementById('file-input-audio')?.click();
+                        }}
+                        className="w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2"
+                      >
+                        <Mic className="w-4 h-4 text-emerald-600" />
+                        Escolher áudio...
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          document.getElementById('file-input-pdf')?.click();
+                        }}
+                        className="w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2"
+                      >
+                        <FileText className="w-4 h-4 text-red-600" />
+                        Escolher documento...
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <input
+                  type="text"
+                  disabled={!isConversationClaimedByMe}
+                  value={messageInput}
+                  onChange={(e) => setMessageInput(e.target.value)}
+                  placeholder={
+                    isConversationClaimedByMe
+                      ? 'Digite uma mensagem ou / para respostas rápidas...'
+                      : 'Clique em "Assumir conversa" para habilitar o chat...'
+                  }
+                  className={`flex-1 rounded-lg border px-3.5 py-2 text-sm focus:outline-none ${
+                    isConversationClaimedByMe
+                      ? 'border-slate-300 text-slate-900 bg-white focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]'
+                      : 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                  }`}
+                />
+
+                <button
+                  type="submit"
+                  disabled={!isConversationClaimedByMe}
+                  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium transition-colors shrink-0 ${
+                    isConversationClaimedByMe
+                      ? 'bg-[#6D28D9] hover:bg-[#5B21B6] text-white'
+                      : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                  }`}
+                >
+                  <Send className="w-4 h-4" />
+                  <span className="hidden sm:inline">Enviar</span>
+                </button>
+              </form>
+            </div>
+          </>
+        )}
+      </section>
+
+      {/* COLUMN 3: Contact Details Sidebar matching Screenshot */}
+      {activeContact && activeConversation && (
+        <aside
+          className={`${
+            showMobileDetails
+              ? 'fixed inset-y-4 right-4 z-50 w-[320px] max-w-[90vw] bg-white rounded-2xl border border-slate-200 shadow-2xl flex flex-col p-5 overflow-y-auto space-y-4'
+              : 'hidden xl:flex flex-col w-[300px] lg:w-[320px] shrink-0 bg-white rounded-2xl border border-slate-200/80 shadow-xs p-5 overflow-y-auto space-y-4'
+          }`}
+        >
+          {/* Header */}
+          <div className="flex items-center justify-between">
+            <h3 className="font-bold text-base text-slate-900 tracking-tight">
+              Dados do contato
+            </h3>
+            {showMobileDetails && (
+              <button
+                type="button"
+                onClick={() => setShowMobileDetails(false)}
+                className="xl:hidden p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          {/* Contact Fields matching screenshot */}
+          <div className="space-y-2 text-xs leading-relaxed text-slate-700">
+            <div>
+              <span className="text-slate-600">Nome: </span>
+              <span className="font-bold text-slate-900">{activeContact.name}</span>
+            </div>
+            <div>
+              <span className="text-slate-600">Celular: </span>
+              <span className="font-semibold text-slate-900 tabular-nums">
+                {maskPhoneForRole(
+                  activeContact.phone,
+                  activeUser.role,
+                  activeCompany.settings.lgpdMaskPhone
+                )}
+              </span>
+            </div>
+            <div>
+              <span className="text-slate-600">Endereço da visita: </span>
+              <span className="text-slate-900 font-medium">{activeContact.address}</span>
+            </div>
+            <div>
+              <span className="text-slate-600">Tipo de imóvel: </span>
+              <span className="text-slate-900 font-medium">
+                {activeContact.propertyType || 'Casa'}
+              </span>
+            </div>
+          </div>
+
+          {/* Etiquetas */}
+          <div className="pt-1">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-xs font-semibold text-slate-600">Etiquetas</span>
+              <button
+                type="button"
+                onClick={() => setTagPickerOpen((v) => !v)}
+                className="text-[11px] font-medium text-[#6D28D9] hover:underline inline-flex items-center gap-0.5"
+              >
+                <Plus className="w-3 h-3" />
+                Editar
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {activeContact.tags.length === 0 ? (
+                <span className="text-xs text-slate-400">Sem etiquetas</span>
+              ) : (
+                activeContact.tags.map((tag) => (
+                  <span
+                    key={tag}
+                    className={`px-3 py-1 rounded-full text-xs font-semibold shadow-2xs ${getScreenshotTagBadgeClass(
+                      tag
+                    )}`}
+                  >
+                    {tag}
+                  </span>
+                ))
+              )}
+            </div>
+
+            {tagPickerOpen && (
+              <div className="mt-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                {activeCompany.tags.map((t) => {
+                  const checked = activeContact.tags.includes(t.name);
+                  return (
+                    <label
+                      key={t.id}
+                      className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer py-0.5"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => handleToggleTag(t.name)}
+                        className="rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                      />
+                      <span
+                        className="w-2 h-2 rounded-full"
+                        style={{ backgroundColor: t.color }}
+                      />
+                      <span>{t.name}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Setor e responsável */}
+          <div className="pt-1">
+            <div className="text-xs font-semibold text-slate-600 mb-1">
+              Setor e responsável
+            </div>
+            <div className="text-xs font-bold text-slate-900">
+              {activeSector?.name || 'Comercial'} · {activeAssignee?.name || 'Juliana Souza'}
+            </div>
+          </div>
+
+          {/* Anotações internas */}
+          <div className="pt-1">
+            <div className="text-xs font-semibold text-slate-600 mb-1.5">
+              Anotações internas
+            </div>
+            <textarea
+              rows={3}
+              value={notesDraft}
+              onChange={(e) => setNotesDraft(e.target.value)}
+              onBlur={handleSaveNotes}
+              placeholder="Observações visíveis apenas para a equipe..."
+              className="w-full rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-[#6D28D9] resize-none shadow-2xs"
+            />
+            {notesDraft !== (activeContact.notes || '') && (
+              <button
+                type="button"
+                onClick={handleSaveNotes}
+                className="mt-1 text-[11px] font-semibold text-[#6D28D9] hover:underline"
+              >
+                Salvar anotações
+              </button>
+            )}
+          </div>
+
+          {/* CTA Agendar Follow-up */}
+          <div className="pt-2 mt-auto">
+            <button
+              type="button"
+              onClick={() => {
+                setFuDate(getLocalIsoDate());
+                setFuTime(getTimeWithOffset(5));
+                setFuAutoSend(true);
+                setFollowupModalOpen(true);
+              }}
+              className="w-full py-2.5 px-4 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold transition-colors shadow-2xs text-center cursor-pointer"
+            >
+              Agendar follow-up
+            </button>
+          </div>
+        </aside>
+      )}
+
+      {/* Lightbox for Image Messages */}
+      {lightboxImage && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+          onClick={() => setLightboxImage(null)}
+        >
+          <div className="relative max-w-3xl max-h-[88vh]">
+            <button
+              type="button"
+              onClick={() => setLightboxImage(null)}
+              className="absolute -top-10 right-0 text-white hover:text-slate-300"
+            >
+              <X className="w-6 h-6" />
+            </button>
+            <img
+              src={lightboxImage}
+              alt="Visualização ampliada"
+              referrerPolicy="no-referrer"
+              className="max-h-[85vh] rounded-[12px] object-contain"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Lightbox for Video Messages */}
+      {lightboxVideo && (
+        <div
+          className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4"
+          onClick={() => setLightboxVideo(null)}
+        >
+          <div
+            className="relative max-w-2xl w-full bg-slate-900 rounded-2xl overflow-hidden shadow-2xl border border-slate-700"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 bg-slate-800 text-white flex items-center justify-between border-b border-slate-700">
+              <span className="text-sm font-semibold truncate">
+                {lightboxVideo.title || 'Vídeo recebido'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setLightboxVideo(null)}
+                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-700 transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-3 bg-black flex items-center justify-center">
+              <video
+                controls
+                autoPlay
+                src={lightboxVideo.url}
+                className="max-h-[75vh] w-full rounded-lg"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Agendar Follow-up */}
+      {followupModalOpen && activeContact && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-[12px] border border-slate-200 shadow-xl w-full max-w-md overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <h3 className="font-display font-bold text-base text-slate-900">
+                Agendar follow-up — {activeContact.name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setFollowupModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleCreateFollowup(e)} className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Motivo do retorno
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={fuReason}
+                  onChange={(e) => setFuReason(e.target.value)}
+                  placeholder="Ex.: Confirmar aprovação do orçamento enviado"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:border-[#6D28D9]"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Data
+                  </label>
+                  <input
+                    type="date"
+                    value={fuDate}
+                    onChange={(e) => setFuDate(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Horário
+                  </label>
+                  <input
+                    type="time"
+                    value={fuTime}
+                    onChange={(e) => setFuTime(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums"
+                  />
+                </div>
+              </div>
+              <label className="flex items-start gap-2.5 p-3 rounded-[10px] bg-emerald-50/70 border border-emerald-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={fuAutoSend}
+                  onChange={(e) => setFuAutoSend(e.target.checked)}
+                  className="mt-0.5 rounded border-emerald-400 text-emerald-600 focus:ring-emerald-500"
+                />
+                <div className="text-xs">
+                  <div className="font-semibold text-emerald-900">
+                    Enviar automaticamente no WhatsApp
+                  </div>
+                  <p className="text-[11px] text-emerald-800/80 mt-0.5">
+                    Usa o modelo de follow-up configurado e dispara no horário escolhido.
+                  </p>
+                </div>
+              </label>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setFollowupModalOpen(false)}
+                  className="px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-medium"
+                >
+                  Salvar follow-up
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Criar Chamada / Nova Conversa */}
+      {createCallModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-[12px] border border-slate-200 shadow-xl w-full max-w-md overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <h3 className="font-display font-bold text-base text-slate-900">
+                Criar Nova Chamada / Conversa
+              </h3>
+              <button
+                type="button"
+                onClick={() => setCreateCallModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateCall} className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Nome do cliente / contato
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newCallName}
+                  onChange={(e) => setNewCallName(e.target.value)}
+                  placeholder="Ex.: João Silva"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Telefone / WhatsApp
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newCallPhone}
+                  onChange={(e) => setNewCallPhone(e.target.value)}
+                  placeholder="(34) 99888-7766"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 tabular-nums"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Canal
+                  </label>
+                  <select
+                    value={newCallChannel}
+                    onChange={(e) => setNewCallChannel(e.target.value as ChannelType)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                  >
+                    <option value="whatsapp">WhatsApp</option>
+                    <option value="instagram">Instagram</option>
+                    <option value="facebook">Facebook</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Setor responsável
+                  </label>
+                  <select
+                    value={newCallSectorId}
+                    onChange={(e) => setNewCallSectorId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                  >
+                    {activeCompany.sectors.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setCreateCallModalOpen(false)}
+                  className="px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium"
+                >
+                  Iniciar Conversa
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Chamada Ativa / Softphone com Nono Dígito Automático */}
+      {activeCallModalOpen && activeContact && (() => {
+        const dialFormats = buildDialFormats(activeContact.phone);
+        const cleanHrefDigits = (customDialNumber || dialFormats.ddd).replace(/[^\d+*#]/g, '');
+        return (
+          <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+            <div className="bg-slate-900 text-white rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-4 border border-slate-800 animate-in fade-in zoom-in-95 duration-150">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-950 border border-sky-800 text-sky-300 text-xs font-mono font-bold tabular-nums">
+                  <span className="w-2 h-2 rounded-full bg-sky-400 animate-ping" />
+                  Em chamada · {String(Math.floor(callTimerSeconds / 60)).padStart(2, '0')}:{String(callTimerSeconds % 60).padStart(2, '0')}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveCallModalOpen(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                  title="Fechar sem registrar"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="text-center space-y-1">
+                <div className="w-14 h-14 rounded-full bg-sky-600/25 border border-sky-400/40 flex items-center justify-center mx-auto text-sky-400 mb-2">
+                  <Phone className="w-6 h-6" />
+                </div>
+                <h3 className="text-base font-bold text-white">{activeContact.name}</h3>
+                <p className="text-xs text-slate-400 tabular-nums">
+                  9º dígito corrigido automaticamente para operadoras do Brasil
+                </p>
+              </div>
+
+              {/* Format Switcher for Brazilian Carriers / PABX / Softphones */}
+              <div className="space-y-1.5 text-left">
+                <label className="block text-[11px] font-semibold text-slate-300">
+                  Formato de discagem (escolha o padrão da sua linha / PABX):
+                </label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      { id: 'ddd', label: 'DDD + Número', sample: dialFormats.ddd },
+                      { id: 'zero_ddd', label: '0 + DDD + Número', sample: dialFormats.zero_ddd },
+                      { id: 'local', label: 'Local (sem DDD)', sample: dialFormats.local },
+                      { id: 'e164', label: 'Internacional (+55)', sample: dialFormats.e164 },
+                    ] as const
+                  ).map((fmt) => (
+                    <button
+                      key={fmt.id}
+                      type="button"
+                      onClick={() => handleSelectDialFormat(fmt.id)}
+                      className={`px-2.5 py-2 rounded-lg border text-left transition-colors ${
+                        dialFormat === fmt.id
+                          ? 'border-sky-400 bg-sky-950/90 text-white'
+                          : 'border-slate-700 bg-slate-800/70 text-slate-300 hover:bg-slate-800'
+                      }`}
+                    >
+                      <div className="text-[11px] font-bold">{fmt.label}</div>
+                      <div className="text-[11px] text-sky-300 font-mono tabular-nums truncate">
+                        {fmt.sample}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Editable number to dial (allows adding PABX prefix or operator code like 015/021) */}
+              <div className="space-y-1.5 text-left">
+                <label className="block text-[11px] font-semibold text-slate-300">
+                  Número para discar (adicione prefixo do ramal se necessário):
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={customDialNumber}
+                    onChange={(e) => setCustomDialNumber(e.target.value)}
+                    className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono font-bold text-white tabular-nums focus:outline-none focus:border-sky-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(cleanHrefDigits);
+                      showToast(`Número ${cleanHrefDigits} copiado!`, 'info');
+                    }}
+                    className="px-3 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 shrink-0"
+                  >
+                    Copiar
+                  </button>
+                </div>
+              </div>
+
+              {/* Direct Action Buttons */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                <a
+                  href={`tel:${cleanHrefDigits}`}
+                  target="_top"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shadow-sm transition-colors"
+                >
+                  <Phone className="w-4 h-4" />
+                  Discar no Telefone / Ramal
+                </a>
+                <a
+                  href={`whatsapp://send?phone=${dialFormats.whatsappDigits}`}
+                  target="_top"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-sm transition-colors"
+                >
+                  <Phone className="w-4 h-4" />
+                  Chamar no WhatsApp App
+                </a>
+              </div>
+
+              <div className="pt-2 border-t border-slate-800 flex items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() => setActiveCallModalOpen(false)}
+                  className="px-3.5 py-2 rounded-xl border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleEndCall}
+                  className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-md transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                  Encerrar e registrar no histórico
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Modal: Motivo de Fechamento do Atendimento */}
+      {closeModalOpen && activeConversation && activeContact && (
+        <div
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-[1px] z-50 flex items-center justify-center p-4"
+          onClick={() => setCloseModalOpen(false)}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-lg overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="font-display font-bold text-base text-slate-900 flex items-center gap-2">
+                  <CheckCircle2 className="w-5 h-5 text-[#6D28D9] shrink-0" />
+                  Finalizar atendimento
+                </h3>
+                <p className="text-xs text-slate-500 truncate mt-0.5">
+                  {activeContact.name} · Setor {activeSector?.name || 'Comercial'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCloseModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+                aria-label="Fechar janela"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
+              <div>
+                <div className="flex items-center justify-between mb-2.5">
+                  <label className="text-xs font-bold text-slate-800">
+                    Clique no motivo de fechamento
+                  </label>
+                  {(activeUser.role === 'master' ||
+                    activeUser.role === 'administrativo') && (
+                    <button
+                      type="button"
+                      onClick={() => setAddingInlineReason((v) => !v)}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#6D28D9] hover:text-[#5B21B6]"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      {addingInlineReason ? 'Cancelar novo motivo' : 'Novo motivo'}
+                    </button>
+                  )}
+                </div>
+
+                {addingInlineReason && (
+                  <div className="mb-3 p-3 rounded-xl border border-purple-200 bg-purple-50/50 flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={inlineReasonLabel}
+                      onChange={(e) => setInlineReasonLabel(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddInlineClosingReason();
+                        }
+                      }}
+                      placeholder="Ex.: Guia DAS enviada / Reunião agendada"
+                      className="flex-1 min-w-[180px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-[#6D28D9]"
+                    />
+                    <input
+                      type="color"
+                      value={inlineReasonColor}
+                      onChange={(e) => setInlineReasonColor(e.target.value)}
+                      className="w-8 h-8 rounded-lg border border-slate-300 cursor-pointer bg-white"
+                      title="Cor do motivo"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddInlineClosingReason}
+                      className="px-3 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold"
+                    >
+                      Adicionar
+                    </button>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {availableClosingReasons.map((reason) => {
+                    const isSelected = selectedCloseReasonId === reason.id;
+                    return (
+                      <button
+                        key={reason.id}
+                        type="button"
+                        onClick={() => setSelectedCloseReasonId(reason.id)}
+                        className={`text-left px-3.5 py-3 rounded-xl border transition-all flex items-center justify-between gap-2.5 ${
+                          isSelected
+                            ? 'border-[#6D28D9] bg-purple-50/80 ring-2 ring-[#6D28D9]/20'
+                            : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span
+                            className="w-3 h-3 rounded-full shrink-0"
+                            style={{ backgroundColor: reason.color }}
+                          />
+                          <span
+                            className={`text-xs font-semibold leading-snug ${
+                              isSelected ? 'text-[#5B21B6]' : 'text-slate-800'
+                            }`}
+                          >
+                            {reason.label}
+                          </span>
+                        </div>
+                        {isSelected && (
+                          <Check className="w-4 h-4 text-[#6D28D9] shrink-0" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Observação do fechamento (opcional)
+                </label>
+                <textarea
+                  rows={2}
+                  value={closeNote}
+                  onChange={(e) => setCloseNote(e.target.value)}
+                  placeholder="Ex.: Cliente recebeu o documento fiscal e confirmou o recebimento..."
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/20 focus:border-[#6D28D9]"
+                />
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-3">
+              <span className="text-[11px] text-slate-500">
+                {selectedCloseReasonId
+                  ? 'Pronto para registrar no histórico.'
+                  : 'Escolha um motivo acima para liberar o fechamento.'}
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setCloseModalOpen(false)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedCloseReasonId}
+                  onClick={handleConfirmFinishWithReason}
+                  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold transition-colors ${
+                    selectedCloseReasonId
+                      ? 'bg-[#6D28D9] hover:bg-[#5B21B6] text-white shadow-2xs'
+                      : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                  }`}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Confirmar fechamento
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

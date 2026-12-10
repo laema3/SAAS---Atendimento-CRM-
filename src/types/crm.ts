@@ -1,0 +1,532 @@
+export type SectionId =
+  | 'painel'
+  | 'caixa'
+  | 'chatbot'
+  | 'followups'
+  | 'funil'
+  | 'contatos'
+  | 'cobrancas'
+  | 'relatorios'
+  | 'setores'
+  | 'whatsapp'
+  | 'redes_sociais'
+  | 'configuracoes';
+
+export type ChannelType = 'whatsapp' | 'instagram' | 'facebook';
+
+export type UserRole = 'master' | 'administrativo' | 'usuario';
+
+export type CompanyNiche =
+  | 'controle_de_pragas'
+  | 'madeireira'
+  | 'supermercado'
+  | 'outro';
+
+export type NicheType = CompanyNiche;
+
+export interface TeamUser {
+  id: string;
+  name: string;
+  email: string;
+  password?: string;
+  role: UserRole;
+  sectorIds: string[];
+  status: 'online' | 'ausente';
+  initials: string;
+  avatarBg: string;
+  allowedSections?: SectionId[];
+}
+
+export interface MenuSectionDef {
+  id: SectionId;
+  label: string;
+  description: string;
+  dotColor: string;
+  category: 'operacional' | 'gestao' | 'sistema';
+}
+
+export const ALL_MENU_SECTIONS: MenuSectionDef[] = [
+  {
+    id: 'painel',
+    label: 'Painel',
+    description: 'Métricas gerais e visão do negócio',
+    dotColor: '#3B82F6',
+    category: 'operacional',
+  },
+  {
+    id: 'caixa',
+    label: 'Caixa de entrada',
+    description: 'Conversas, chat e mensagens em tempo real',
+    dotColor: '#16A34A',
+    category: 'operacional',
+  },
+  {
+    id: 'chatbot',
+    label: 'Atendimento automático',
+    description: 'Menus e respostas automáticas do chatbot',
+    dotColor: '#8B5CF6',
+    category: 'operacional',
+  },
+  {
+    id: 'followups',
+    label: 'Follow-ups',
+    description: 'Agendamentos e disparos automáticos',
+    dotColor: '#EA580C',
+    category: 'operacional',
+  },
+  {
+    id: 'funil',
+    label: 'Funil de vendas',
+    description: 'Pipeline de propostas e oportunidades',
+    dotColor: '#A855F7',
+    category: 'operacional',
+  },
+  {
+    id: 'contatos',
+    label: 'Contatos',
+    description: 'Lista e cadastro de clientes e leads',
+    dotColor: '#06B6D4',
+    category: 'operacional',
+  },
+  {
+    id: 'cobrancas',
+    label: 'Cobranças',
+    description: 'Boletos, cobranças e financeiro',
+    dotColor: '#EF4444',
+    category: 'gestao',
+  },
+  {
+    id: 'relatorios',
+    label: 'Relatórios',
+    description: 'Gráficos analíticos e auditoria',
+    dotColor: '#EC4899',
+    category: 'gestao',
+  },
+  {
+    id: 'setores',
+    label: 'Setores e usuários',
+    description: 'Gestão de equipe e permissões de acesso',
+    dotColor: '#EAB308',
+    category: 'gestao',
+  },
+  {
+    id: 'whatsapp',
+    label: 'Conexão WhatsApp',
+    description: 'QR Code e sincronização do WhatsApp',
+    dotColor: '#10B981',
+    category: 'sistema',
+  },
+  {
+    id: 'configuracoes',
+    label: 'Configurações',
+    description: 'Horários, templates e dados cadastrais',
+    dotColor: '#64748B',
+    category: 'sistema',
+  },
+  {
+    id: 'redes_sociais',
+    label: 'Painel Laema (admin)',
+    description: 'Administração global da plataforma',
+    dotColor: '#14B8A6',
+    category: 'sistema',
+  },
+];
+
+export const DEFAULT_MASTER_SECTIONS: SectionId[] = [
+  'painel',
+  'caixa',
+  'chatbot',
+  'followups',
+  'funil',
+  'contatos',
+  'cobrancas',
+  'relatorios',
+  'setores',
+  'whatsapp',
+  'configuracoes',
+  'redes_sociais',
+];
+
+export const DEFAULT_ADMIN_SECTIONS: SectionId[] = [
+  'painel',
+  'caixa',
+  'chatbot',
+  'followups',
+  'funil',
+  'contatos',
+  'cobrancas',
+  'relatorios',
+  'setores',
+  'configuracoes',
+];
+
+export const DEFAULT_ATENDENTE_SECTIONS: SectionId[] = [
+  'painel',
+  'caixa',
+  'chatbot',
+  'followups',
+  'funil',
+  'contatos',
+  'setores',
+];
+
+export const PROTECTED_MENU_SECTIONS: SectionId[] = ['configuracoes', 'setores'];
+
+export const getMenuSectionLabel = (
+  sectionId: SectionId,
+  customLabels?: Partial<Record<SectionId, string>>
+): string => {
+  const custom = customLabels?.[sectionId]?.trim();
+  if (custom) return custom;
+  return ALL_MENU_SECTIONS.find((s) => s.id === sectionId)?.label || sectionId;
+};
+
+export const isSectionEnabledForCompany = (
+  company?: { disabledSections?: SectionId[] } | null,
+  sectionId?: SectionId | null
+): boolean => {
+  if (!sectionId) return false;
+  if (PROTECTED_MENU_SECTIONS.includes(sectionId)) return true;
+  if (!company?.disabledSections || !Array.isArray(company.disabledSections)) {
+    return true;
+  }
+  return !company.disabledSections.includes(sectionId);
+};
+
+export const isSectionAllowedForUser = (
+  user?: TeamUser | null,
+  sectionId?: SectionId | null
+): boolean => {
+  if (!user || !sectionId) return false;
+  if (user.role === 'master') {
+    return true;
+  }
+  if (user.allowedSections && Array.isArray(user.allowedSections)) {
+    return user.allowedSections.includes(sectionId);
+  }
+  if (sectionId === 'setores') return true;
+  if (user.role === 'administrativo') {
+    return DEFAULT_ADMIN_SECTIONS.includes(sectionId);
+  }
+  return DEFAULT_ATENDENTE_SECTIONS.includes(sectionId);
+};
+
+export interface Sector {
+  id: string;
+  name: string;
+  color: string;
+  description: string;
+  hours: string;
+}
+
+export interface TagItem {
+  id: string;
+  name: string;
+  color: string;
+}
+
+export interface ClosingReasonItem {
+  id: string;
+  label: string;
+  color: string;
+}
+
+export const DEFAULT_CLOSING_REASONS: ClosingReasonItem[] = [
+  { id: 'cr-resolvido', label: 'Resolvido / Atendimento concluído', color: '#16A34A' },
+  { id: 'cr-venda', label: 'Venda / Orçamento aprovado', color: '#6D28D9' },
+  { id: 'cr-documento', label: 'Documento / Guia enviada', color: '#2563EB' },
+  { id: 'cr-sem-retorno', label: 'Sem retorno do cliente', color: '#D97706' },
+  { id: 'cr-desistencia', label: 'Desistência / Não fechou', color: '#DC2626' },
+  { id: 'cr-engano', label: 'Contato engano / Spam', color: '#64748B' },
+  { id: 'cr-outro', label: 'Outro motivo', color: '#0D9488' },
+];
+
+export interface Contact {
+  id: string;
+  name: string;
+  phone: string;
+  address: string;
+  nicheValue: string; // e.g., Praga relatada / Tipo de madeira / Categoria de pedido
+  propertyType: string; // e.g., Residencial / Comercial / Galpão / Condomínio
+  tags: string[];
+  assigneeId: string;
+  notes: string;
+  optedOut?: boolean;
+  whatsappJid?: string;
+  avatarUrl?: string;
+  channel?: ChannelType;
+  channelHandle?: string;
+  externalRecipientId?: string;
+  source?: 'manual' | 'whatsapp' | 'instagram' | 'facebook';
+  createdAt: string;
+}
+
+export type MessageType = 'text' | 'image' | 'video' | 'audio' | 'pdf' | 'system';
+
+export interface ChatMessage {
+  id: string;
+  sender: 'client' | 'agent' | 'system';
+  senderName?: string;
+  type: MessageType;
+  text: string;
+  timestamp: string;
+  mediaUrl?: string;
+  duration?: string;
+  fileName?: string;
+  fileSize?: string;
+  read?: boolean;
+}
+
+export interface Conversation {
+  id: string;
+  contactId: string;
+  channel?: ChannelType;
+  sectorId: string;
+  assigneeId: string; // empty string = fila / qualquer do setor
+  claimedByAssignee?: boolean;
+  status: 'aberta' | 'aguardando' | 'finalizada';
+  unreadCount: number;
+  unanswered: boolean;
+  lastMessage: string;
+  lastMessageTime: string;
+  startedAt: string;
+  durationMinutes: number;
+  firstResponseMinutes: number;
+  transfersCount: number;
+  closingReason?: string;
+  closingNote?: string;
+  closedAt?: string;
+  closedBy?: string;
+  messages: ChatMessage[];
+}
+
+export interface ChatbotOption {
+  id: string;
+  number: number;
+  label: string;
+  replyText: string;
+  action: 'enviar_setor' | 'resposta_automatica' | 'fila';
+  targetSectorId?: string;
+}
+
+export interface ChatbotConfig {
+  trigger: 'fora_horario' | 'sem_atendente' | 'sempre';
+  welcomeMessage: string;
+  options: ChatbotOption[];
+  noResponseMinutes: number;
+  noResponseAction: 'reenviar_e_followup' | 'encerrar' | 'deixar_fila';
+}
+
+export interface FollowUpItem {
+  id: string;
+  contactId: string;
+  contactName: string;
+  reason: string;
+  assigneeId: string;
+  dueDate: string; // YYYY-MM-DD
+  dueTime: string; // HH:mm
+  status: 'pendente' | 'concluido';
+  group: 'atrasados' | 'hoje' | 'proximos';
+  autoSend?: boolean;
+  customMessage?: string;
+  autoSendStatus?: 'agendado' | 'enviado' | 'erro';
+  autoSentAt?: string;
+  autoSendError?: string;
+}
+
+export interface FollowUpRule {
+  id: string;
+  title: string;
+  description: string;
+  triggerDays: number;
+  templateName: string;
+  active: boolean;
+}
+
+export interface FunnelColumn {
+  id: string;
+  title: string;
+  color: string;
+}
+
+export interface FunnelDeal {
+  id: string;
+  contactId: string;
+  contactName: string;
+  serviceTitle: string;
+  value: number;
+  stageId: string;
+  daysInStage: number;
+}
+
+export interface InvoiceItem {
+  id: string;
+  contactId: string;
+  clientName: string;
+  amount: number;
+  dueDate: string; // DD/MM/YYYY
+  status: 'a_vencer' | 'vencido' | 'pago';
+  boletoLink: string;
+  lastReminderSentAt?: string;
+}
+
+export interface QuickReply {
+  id: string;
+  shortcut: string; // e.g. /orcamento
+  title: string;
+  content: string;
+}
+
+export interface MessageTemplate {
+  id: string;
+  key: 'boas_vindas' | 'orcamento_enviado' | 'confirmacao_visita' | 'lembrete_boleto' | 'retomar_contato';
+  name: string;
+  content: string;
+}
+
+export interface NotificationItem {
+  id: string;
+  type: 'mensagem' | 'transferencia' | 'followup';
+  title: string;
+  description: string;
+  time: string;
+  read: boolean;
+  targetSection: SectionId;
+  targetId?: string;
+}
+
+export interface AuditLogItem {
+  id: string;
+  actorName: string;
+  action: string;
+  target: string;
+  timestamp: string;
+}
+
+export interface PendingInvite {
+  id: string;
+  email: string;
+  role: UserRole;
+  sectorName: string;
+  sentAt: string;
+}
+
+export interface WhatsAppConnectionInfo {
+  status: 'conectado' | 'desconectado';
+  number: string;
+  lastSync: string;
+  messagesToday: number;
+  device: string;
+}
+
+export interface CompanySettingsData {
+  followupStaleDays: number;
+  followupAutoHours: string;
+  notifySound: boolean;
+  notifyBrowser: boolean;
+  notifyTransfer: boolean;
+  notifyDailyEmail: boolean;
+  lgpdStopOnSair: boolean;
+  lgpdMaskPhone: boolean;
+  lgpdRetentionMonths: 12 | 24 | 60;
+  boletoTemplateBefore: string;
+  boletoTemplateOverdue: string;
+  followupTemplate: string;
+  throttledIntervalSec: number;
+}
+
+export interface BusinessDaySchedule {
+  dayIndex: number; // 0 = Domingo ... 6 = Sábado
+  label: string;
+  enabled: boolean;
+  openTime: string;
+  closeTime: string;
+  hasBreak: boolean;
+  breakStart: string;
+  breakEnd: string;
+}
+
+export interface HolidayDate {
+  id: string;
+  date: string; // YYYY-MM-DD
+  name: string;
+}
+
+export interface BusinessHoursConfig {
+  timezone: string;
+  days: BusinessDaySchedule[];
+  outOfHoursEnabled: boolean;
+  outOfHoursMessage: string;
+  includeMenuOutOfHours: boolean;
+  holidays: HolidayDate[];
+}
+
+export interface CompanyWorkspace {
+  id: string;
+  name: string;
+  cnpj: string;
+  logoUrl?: string;
+  niche: CompanyNiche;
+  whatsapp: WhatsAppConnectionInfo;
+  businessHours: BusinessHoursConfig;
+  sectors: Sector[];
+  users: TeamUser[];
+  tags: TagItem[];
+  contacts: Contact[];
+  conversations: Conversation[];
+  chatbot: ChatbotConfig;
+  followups: FollowUpItem[];
+  followupRules: FollowUpRule[];
+  funnelColumns: FunnelColumn[];
+  deals: FunnelDeal[];
+  invoices: InvoiceItem[];
+  quickReplies: QuickReply[];
+  templates: MessageTemplate[];
+  settings: CompanySettingsData;
+  invites: PendingInvite[];
+  auditLogs: AuditLogItem[];
+  dailyAttendances: { day: string; total: number }[];
+  pendingTransferAlert?: {
+    userId: string;
+    contactName: string;
+    sectorName: string;
+    fromUser: string;
+    conversationId: string;
+    timestamp: number;
+  };
+  contactsResetEpoch?: number;
+  disabledSections?: SectionId[];
+  customMenuLabels?: Partial<Record<SectionId, string>>;
+  closingReasons?: ClosingReasonItem[];
+  // SaaS Multi-Tenant metadata
+  saasStatus?: SaasCompanyStatus;
+  saasPlan?: SaasPlanId;
+  saasMonthlyPrice?: number;
+  saasMaxUsers?: number;
+  saasExpiresAt?: string;
+  saasCreatedAt?: string;
+  saasMasterEmail?: string;
+}
+
+export type SaasCompanyStatus = 'ativo' | 'bloqueado';
+
+export type SaasPlanId = 'starter' | 'profissional' | 'enterprise';
+
+export interface SaasCompanySummary {
+  id: string;
+  name: string;
+  cnpj: string;
+  niche: CompanyNiche;
+  status: SaasCompanyStatus;
+  plan: SaasPlanId;
+  monthlyPrice: number;
+  maxUsers: number;
+  usersCount: number;
+  masterName: string;
+  masterEmail: string;
+  whatsappStatus?: 'conectado' | 'desconectado';
+  whatsappNumber?: string;
+  expiresAt?: string;
+  createdAt: string;
+}
+

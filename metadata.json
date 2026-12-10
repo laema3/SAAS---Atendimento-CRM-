@@ -1,0 +1,8 @@
+{
+  "name": "Remix Laema – Produtos e Serviços Digitais",
+  "description": "Sistema SaaS multiempresa de CRM para WhatsApp com caixa de entrada, atendimento automático, funil de vendas, follow-ups, cobranças e painel administrativo.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

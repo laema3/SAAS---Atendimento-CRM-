@@ -1,0 +1,3756 @@
+import React, {
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  User as FirebaseUser,
+} from 'firebase/auth';
+import {
+  doc,
+  getDoc,
+  onSnapshot,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import {
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from '../firebase';
+import {
+  AuditLogItem,
+  CompanyNiche,
+  CompanyWorkspace,
+  Contact,
+  Conversation,
+  FollowUpItem,
+  FunnelDeal,
+  InvoiceItem,
+  NotificationItem,
+  SaasCompanyStatus,
+  SaasCompanySummary,
+  SaasPlanId,
+  SectionId,
+  TeamUser,
+  ALL_MENU_SECTIONS,
+  DEFAULT_CLOSING_REASONS,
+  DEFAULT_MASTER_SECTIONS,
+  DEFAULT_ATENDENTE_SECTIONS,
+  isSectionAllowedForUser,
+} from '../types/crm';
+import {
+  INITIAL_COMPANY,
+  INITIAL_NOTIFICATIONS,
+} from '../data/seedData';
+import {
+  evaluateBusinessHours,
+  formatCurrentTime,
+  formatDateTimeNow,
+  interpolateTemplate,
+  parseDueDateTimeMs,
+  playNotificationChime,
+  triggerBrowserAlert,
+} from '../utils/crmHelpers';
+import {
+  cancelAutoFollowUp,
+  clearAndResyncWhatsAppContacts,
+  getIncomingWhatsAppMessages,
+  getScheduledFollowUps,
+  getWhatsAppContacts,
+  getWhatsAppStatus,
+  scheduleAutoFollowUp,
+  sendWhatsAppMessage,
+  setActiveWhatsAppCompanyId,
+  SyncedWaContact,
+  syncWhatsAppContacts,
+  syncOldWhatsAppChats,
+} from '../services/whatsappApi';
+import {
+  getIncomingMetaMessages,
+  getMetaStatus,
+  MetaStatusResponse,
+  sendMetaMessage,
+} from '../services/metaApi';
+
+function phoneMatchKey(rawPhone: string): string {
+  const digits = rawPhone.replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('55') && digits.length === 13 && digits[4] === '9') {
+    return `${digits.slice(0, 4)}${digits.slice(5)}`;
+  }
+  if (digits.startsWith('55') && digits.length === 12) {
+    return digits;
+  }
+  if (digits.length === 11 && digits[2] === '9') {
+    return `55${digits.slice(0, 2)}${digits.slice(3)}`;
+  }
+  if (digits.length === 10) {
+    return `55${digits}`;
+  }
+  return digits;
+}
+
+function isLikelyRawPhoneOrLid(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  const digits = trimmed.replace(/\D/g, '');
+  return digits.length >= 8 && digits === trimmed.replace(/[\s+\-()]/g, '');
+}
+
+function mergeWhatsAppContactsIntoList(
+  existing: Contact[],
+  waContacts: SyncedWaContact[],
+  defaultAssigneeId: string
+): { contacts: Contact[]; added: number; updated: number } {
+  const next = [...existing];
+  let added = 0;
+  let updated = 0;
+
+  for (const wa of waContacts) {
+    const waKey = phoneMatchKey(wa.phone);
+    const waLidDigits = wa.lid ? wa.lid.split('@')[0].replace(/\D/g, '') : '';
+
+    const idx = next.findIndex((c) => {
+      if (c.whatsappJid && c.whatsappJid === wa.jid) return true;
+      const cDigits = c.phone.replace(/\D/g, '');
+      if (waLidDigits && cDigits === waLidDigits) return true;
+      if (waKey && phoneMatchKey(c.phone) === waKey) return true;
+      return false;
+    });
+
+    if (idx >= 0) {
+      const cur = next[idx];
+      const curDigits = cur.phone.replace(/\D/g, '');
+      const needsPhoneRepair =
+        (waLidDigits && curDigits === waLidDigits) ||
+        (!curDigits.startsWith('55') && curDigits.length >= 14) ||
+        (curDigits.startsWith('55') &&
+          curDigits.length === 12 &&
+          /^[6-9]$/.test(curDigits[4]));
+      const needsNameUpgrade =
+        isLikelyRawPhoneOrLid(cur.name) && !isLikelyRawPhoneOrLid(wa.name);
+      const needsJid = cur.whatsappJid !== wa.jid;
+
+      if (needsPhoneRepair || needsNameUpgrade || needsJid) {
+        const repairedPhone = needsPhoneRepair
+          ? formatPhoneFromContactId(wa.phone)
+          : cur.phone;
+        next[idx] = {
+          ...cur,
+          phone: repairedPhone,
+          name: needsNameUpgrade
+            ? wa.name
+            : cur.name === cur.phone
+            ? repairedPhone
+            : cur.name,
+          whatsappJid: wa.jid,
+          source: cur.source || 'whatsapp',
+        };
+        updated += 1;
+      }
+    } else {
+      next.push({
+        id: `ct-wa-${wa.id}`,
+        name: wa.name || wa.phone,
+        phone: wa.phone,
+        address: 'Sincronizado do WhatsApp',
+        nicheValue: 'Contato WhatsApp',
+        propertyType: 'WhatsApp',
+        tags: ['WhatsApp'],
+        assigneeId: defaultAssigneeId,
+        notes: '',
+        whatsappJid: wa.jid,
+        source: 'whatsapp',
+        createdAt: new Date().toLocaleDateString('pt-BR'),
+      });
+      added += 1;
+    }
+  }
+
+  return { contacts: next, added, updated };
+}
+
+const STORAGE_KEY = 'laema_crm_individual_v1';
+const CONFIG_BACKUP_STORAGE_KEY = 'laema_crm_config_backup_v1';
+
+interface ToastMessage {
+  id: string;
+  text: string;
+  tone: 'success' | 'info' | 'warning';
+}
+
+interface CrmContextValue {
+  activeCompany: CompanyWorkspace;
+  activeUser: TeamUser;
+  activeSection: SectionId;
+  setActiveSection: (section: SectionId) => void;
+  configInitialTab: string | null;
+  openConfigTab: (tabId: string) => void;
+  clearConfigInitialTab: () => void;
+  setActiveUserId: (userId: string) => void;
+  updateActiveCompany: (updater: (company: CompanyWorkspace) => CompanyWorkspace) => void;
+  isAuthenticated: boolean;
+  login: (emailOrName: string, pass: string) => boolean;
+  logout: () => void;
+  notifications: NotificationItem[];
+  addNotification: (notif: Omit<NotificationItem, 'id' | 'read'>) => void;
+  markNotificationRead: (id: string) => void;
+  markAllNotificationsRead: () => void;
+  selectedConversationId: string | null;
+  setSelectedConversationId: (id: string | null) => void;
+  draftInboxMessage: string;
+  setDraftInboxMessage: (msg: string) => void;
+  openConversationForContact: (contactId: string, prefillMessage?: string) => void;
+  logAudit: (action: string, target: string) => void;
+  toast: ToastMessage | null;
+  showToast: (text: string, tone?: 'success' | 'info' | 'warning') => void;
+  // Firebase Cloud Sync
+  firebaseUser: FirebaseUser | null;
+  authReady: boolean;
+  cloudSyncStatus: 'local' | 'syncing' | 'synced';
+  signInWithGoogle: () => Promise<void>;
+  signOutGoogle: () => Promise<void>;
+  syncActiveCompanyToCloud: () => Promise<void>;
+  // JSON Backup & Restore
+  exportBackupJson: (includeOperationalData?: boolean) => void;
+  importBackupJson: (rawJson: string) => Promise<{ ok: boolean; message: string }>;
+  // WhatsApp Contacts Sync
+  waContactsCount: number;
+  syncContactsFromWhatsApp: (
+    forceServerResync?: boolean
+  ) => Promise<{ added: number; total: number; error?: string }>;
+  clearAndResyncContacts: () => Promise<{
+    total: number;
+    resynced: boolean;
+    error?: string;
+  }>;
+  syncOldConversations: () => Promise<{ ok: boolean; total?: number; error?: string }>;
+  // Automated Follow-ups
+  scheduleFollowUpOnServer: (
+    item: FollowUpItem
+  ) => Promise<{ ok: boolean; error?: string }>;
+  cancelFollowUpOnServer: (id: string) => Promise<void>;
+  sendFollowUpNow: (
+    item: FollowUpItem
+  ) => Promise<{ ok: boolean; error?: string }>;
+  // Meta (Instagram & Facebook)
+  metaStatus: MetaStatusResponse | null;
+  refreshMetaStatus: () => Promise<void>;
+  // Clean Data Reset
+  resetAllDataToClean: () => void;
+  // SaaS Multi-Tenant & Smart Login
+  isSuperAdmin: boolean;
+  saasCompanies: SaasCompanySummary[];
+  refreshSaasCompanies: () => Promise<void>;
+  saveSaasCompany: (payload: {
+    id?: string;
+    name: string;
+    cnpj: string;
+    niche: CompanyNiche;
+    status: SaasCompanyStatus;
+    plan: SaasPlanId;
+    monthlyPrice: number;
+    maxUsers: number;
+    expiresAt?: string;
+    masterName: string;
+    masterEmail: string;
+    masterPassword?: string;
+  }) => Promise<{ ok: boolean; error?: string; company?: SaasCompanySummary }>;
+  toggleSaasCompanyStatus: (
+    companyId: string,
+    nextStatus: SaasCompanyStatus
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deleteSaasCompany: (companyId: string) => Promise<{ ok: boolean; error?: string }>;
+  switchActiveCompanyById: (companyId: string) => Promise<boolean>;
+  smartLogin: (
+    emailOrName: string,
+    pass: string
+  ) => Promise<{ ok: boolean; blocked?: boolean; error?: string; companyName?: string }>;
+}
+
+const CrmContext = createContext<CrmContextValue | null>(null);
+
+const LEGACY_TEST_USER_IDS = new Set(['usr-juliana', 'usr-carlos', 'usr-fernanda']);
+
+const CANONICAL_USER_ID_BY_EMAIL: Record<string, string> = {
+  'lazaro@lsguarato.com.br': 'usr-lazaro',
+  'rita@lsguarato.com.br': 'usr-1796837660320',
+  'ilania@lsguarato.com.br': 'usr-1796837797969',
+  'jaqueline@lsguarato.com.br': 'usr-1796837833211',
+  'alexandre@lsguarato.com.br': 'usr-1796837856357',
+  'aline@lsguarato.com.br': 'usr-1796837880811',
+  'luiz@lsguarato.com.br': 'usr-1796837908519',
+  'tatiane@lsguarato.com.br': 'usr-1796837959059',
+};
+
+const OLD_USER_ID_TO_CANONICAL: Record<string, string> = {
+  'usr-rita': 'usr-1796837660320',
+  'usr-ilania': 'usr-1796837797969',
+  'usr-jaqueline': 'usr-1796837833211',
+  'usr-alexandre': 'usr-1796837856357',
+  'usr-aline': 'usr-1796837880811',
+  'usr-luiz': 'usr-1796837908519',
+};
+
+function formatPhoneFromContactId(contactId: string): string {
+  let digits = contactId.replace(/\D/g, '');
+  if (
+    digits.startsWith('55') &&
+    digits.length === 12 &&
+    /^[6-9]$/.test(digits[4])
+  ) {
+    digits = `${digits.slice(0, 4)}9${digits.slice(4)}`;
+  } else if (digits.length === 10 && /^[6-9]$/.test(digits[2])) {
+    digits = `55${digits.slice(0, 2)}9${digits.slice(2)}`;
+  } else if (digits.length === 11 && digits[2] === '9') {
+    digits = `55${digits}`;
+  }
+  if (digits.startsWith('55') && digits.length === 13) {
+    return `+55 ${digits.slice(2, 4)} ${digits.slice(4, 9)}-${digits.slice(9)}`;
+  }
+  if (digits.startsWith('55') && digits.length === 12) {
+    return `+55 ${digits.slice(2, 4)} ${digits.slice(4, 8)}-${digits.slice(8)}`;
+  }
+  return digits ? `+${digits}` : 'Contato WhatsApp';
+}
+
+function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): CompanyWorkspace {
+  // Multi-Tenant Client Company Isolation:
+  // If this workspace belongs to a client tenant (not the primary 'dedetimax' company),
+  // preserve ONLY that client company's users, sectors, contacts, and conversations!
+  if (rawComp.id && rawComp.id !== 'dedetimax') {
+    const clientSectors =
+      Array.isArray(rawComp.sectors) && rawComp.sectors.length > 0
+        ? rawComp.sectors
+        : [
+            {
+              id: 'sec-comercial',
+              name: 'Comercial',
+              color: '#6D28D9',
+              description: 'Vendas, orçamentos e novos clientes.',
+              hours: 'Seg a Sex, 08:00 – 18:00',
+            },
+            {
+              id: 'sec-financeiro',
+              name: 'Financeiro',
+              color: '#059669',
+              description: 'Boletos, 2ª via, notas fiscais e cobranças.',
+              hours: 'Seg a Sex, 08:00 – 18:00',
+            },
+            {
+              id: 'sec-suporte',
+              name: 'Suporte / Atendimento',
+              color: '#0284C7',
+              description: 'Dúvidas gerais e acompanhamento de clientes.',
+              hours: 'Seg a Sex, 08:00 – 18:00',
+            },
+          ];
+
+    const clientMasterSections = DEFAULT_MASTER_SECTIONS.filter(
+      (s) => s !== 'redes_sociais'
+    );
+
+    const clientUsers: TeamUser[] = (
+      Array.isArray(rawComp.users) && rawComp.users.length > 0
+        ? rawComp.users
+        : ([
+            {
+              id: `usr-master-${rawComp.id}`,
+              name: 'Administrador',
+              email: rawComp.saasMasterEmail || `admin@${rawComp.id}.com.br`,
+              password: '123456',
+              role: 'master',
+              sectorIds: clientSectors.map((s) => s.id),
+              status: 'online',
+              initials: 'AD',
+              avatarBg: '#6D28D9',
+              allowedSections: clientMasterSections,
+            },
+          ] as TeamUser[])
+    ).map((u) => ({
+      ...u,
+      sectorIds:
+        u.role === 'master'
+          ? clientSectors.map((s) => s.id)
+          : Array.isArray(u.sectorIds) && u.sectorIds.length > 0
+          ? u.sectorIds
+          : [clientSectors[0].id],
+      allowedSections:
+        u.role === 'master'
+          ? clientMasterSections
+          : u.allowedSections && u.allowedSections.length > 0
+          ? u.allowedSections.filter((s) => s !== 'redes_sociais')
+          : DEFAULT_ATENDENTE_SECTIONS,
+    }));
+
+    return {
+      ...INITIAL_COMPANY,
+      ...rawComp,
+      id: rawComp.id,
+      name: rawComp.name || 'Empresa Cliente',
+      cnpj: rawComp.cnpj ?? '',
+      sectors: clientSectors,
+      users: clientUsers,
+      contacts: Array.isArray(rawComp.contacts) ? rawComp.contacts : [],
+      conversations: Array.isArray(rawComp.conversations) ? rawComp.conversations : [],
+      followups: Array.isArray(rawComp.followups) ? rawComp.followups : [],
+      deals: Array.isArray(rawComp.deals) ? rawComp.deals : [],
+      invoices: Array.isArray(rawComp.invoices) ? rawComp.invoices : [],
+      auditLogs: Array.isArray(rawComp.auditLogs) ? rawComp.auditLogs : [],
+      dailyAttendances: Array.isArray(rawComp.dailyAttendances)
+        ? rawComp.dailyAttendances
+        : [],
+      businessHours: rawComp.businessHours || INITIAL_COMPANY.businessHours,
+      chatbot: rawComp.chatbot || INITIAL_COMPANY.chatbot,
+      settings: rawComp.settings
+        ? { ...INITIAL_COMPANY.settings, ...rawComp.settings }
+        : INITIAL_COMPANY.settings,
+      closingReasons:
+        Array.isArray(rawComp.closingReasons) && rawComp.closingReasons.length > 0
+          ? rawComp.closingReasons
+          : DEFAULT_CLOSING_REASONS,
+      disabledSections: rawComp.disabledSections || ['redes_sociais'],
+      contactsResetEpoch: Math.max(rawComp.contactsResetEpoch || 0, 3),
+    };
+  }
+
+  // 1. Normalize sectors: unify any duplicate FISCAL sector (like sec-1796837591133) into sec-fiscal
+  const rawSectors = Array.isArray(rawComp.sectors) && rawComp.sectors.length > 0
+    ? rawComp.sectors
+    : INITIAL_COMPANY.sectors;
+
+  const baseSectors = [...INITIAL_COMPANY.sectors];
+  const sectorIdRemap = new Map<string, string>();
+  sectorIdRemap.set('sec-1796837591133', 'sec-fiscal');
+
+  for (const s of rawSectors) {
+    if (!s || !s.id) continue;
+    const matchIdx = baseSectors.findIndex(
+      (b) => b.name.trim().toUpperCase() === (s.name || '').trim().toUpperCase()
+    );
+    if (matchIdx >= 0) {
+      const matchByName = baseSectors[matchIdx];
+      if (s.id !== matchByName.id) {
+        sectorIdRemap.set(s.id, matchByName.id);
+      }
+      // Preserve user edits to description, workingHours, color, and name
+      baseSectors[matchIdx] = {
+        ...matchByName,
+        ...s,
+        id: matchByName.id,
+      };
+    } else if (!baseSectors.some((b) => b.id === s.id)) {
+      baseSectors.push(s);
+    }
+  }
+
+  const validSectorIds = new Set(baseSectors.map((s) => s.id));
+  const normalizeSectorId = (secId?: string): string => {
+    if (!secId) return 'sec-fiscal';
+    if (sectorIdRemap.has(secId)) return sectorIdRemap.get(secId)!;
+    if (validSectorIds.has(secId)) return secId;
+    return 'sec-fiscal';
+  };
+
+  // 2. Deduplicate users by email / name and normalize their IDs & sectorIds
+  const rawUsers = Array.isArray(rawComp.users) ? rawComp.users : [];
+  const cleanedUsers = rawUsers.filter(
+    (u) => u && u.id && !LEGACY_TEST_USER_IDS.has(u.id)
+  );
+
+  const userByEmailMap = new Map<string, TeamUser>();
+  for (const u of cleanedUsers) {
+    const emailKey = (u.email || u.name || u.id).trim().toLowerCase();
+    const canonicalId =
+      CANONICAL_USER_ID_BY_EMAIL[emailKey] ||
+      OLD_USER_ID_TO_CANONICAL[u.id] ||
+      u.id;
+    const normalizedUser: TeamUser = {
+      ...u,
+      id: canonicalId,
+    };
+    const existing = userByEmailMap.get(emailKey);
+    if (!existing) {
+      userByEmailMap.set(emailKey, normalizedUser);
+    } else {
+      // Prefer the entry that has a custom password (not '123456')
+      const preferNew =
+        normalizedUser.password &&
+        normalizedUser.password !== '123456' &&
+        (!existing.password || existing.password === '123456');
+      userByEmailMap.set(emailKey, preferNew ? normalizedUser : existing);
+    }
+  }
+
+  // Ensure all 8 core LS Guarato team members exist
+  for (const seedUser of INITIAL_COMPANY.users) {
+    const emailKey = seedUser.email.trim().toLowerCase();
+    const existing = userByEmailMap.get(emailKey);
+    if (existing) {
+      userByEmailMap.set(emailKey, {
+        ...seedUser,
+        ...existing,
+        id: seedUser.id,
+        email: seedUser.email,
+        password:
+          existing.password && existing.password !== '123456'
+            ? existing.password
+            : seedUser.password,
+        role: seedUser.id === 'usr-lazaro' ? 'master' : existing.role || seedUser.role,
+      });
+    } else {
+      userByEmailMap.set(emailKey, seedUser);
+    }
+  }
+
+  const normalizedUsers = Array.from(userByEmailMap.values()).map((u) => {
+    const mappedSectors =
+      u.role === 'master'
+        ? baseSectors.map((s) => s.id)
+        : Array.from(
+            new Set(
+              (Array.isArray(u.sectorIds) && u.sectorIds.length > 0
+                ? u.sectorIds
+                : ['sec-fiscal']
+              ).map(normalizeSectorId)
+            )
+          );
+
+    return {
+      ...u,
+      sectorIds: mappedSectors,
+      allowedSections:
+        u.role === 'master'
+          ? DEFAULT_MASTER_SECTIONS
+          : u.allowedSections && u.allowedSections.length > 0
+          ? u.allowedSections
+          : DEFAULT_ATENDENTE_SECTIONS,
+    };
+  });
+
+  const validUserIds = new Set(normalizedUsers.map((u) => u.id));
+  const normalizeUserId = (uid?: string): string => {
+    if (!uid || LEGACY_TEST_USER_IDS.has(uid)) return '';
+    if (OLD_USER_ID_TO_CANONICAL[uid]) return OLD_USER_ID_TO_CANONICAL[uid];
+    if (validUserIds.has(uid)) return uid;
+    return '';
+  };
+
+  // 3. Normalize contacts first so we can match conversations by phone number
+  const needsContactZeroing =
+    !rawComp.contactsResetEpoch || rawComp.contactsResetEpoch < 2;
+  const needsConversationRepair =
+    !rawComp.contactsResetEpoch || rawComp.contactsResetEpoch < 3;
+
+  const baseContacts: Contact[] = (
+    needsContactZeroing
+      ? []
+      : Array.isArray(rawComp.contacts)
+      ? [...rawComp.contacts]
+      : []
+  ).map((ct) => {
+    const rawDigits = (ct.phone || '').replace(/\D/g, '');
+    if (
+      rawDigits.startsWith('55') &&
+      rawDigits.length === 12 &&
+      /^[6-9]$/.test(rawDigits[4])
+    ) {
+      const fixedPhone = formatPhoneFromContactId(rawDigits);
+      return {
+        ...ct,
+        phone: fixedPhone,
+        name: ct.name === ct.phone ? fixedPhone : ct.name,
+      };
+    }
+    return ct;
+  });
+
+  const mergeMessages = (
+    msgsA: Conversation['messages'] = [],
+    msgsB: Conversation['messages'] = []
+  ): Conversation['messages'] => {
+    const seen = new Set<string>();
+    const out: Conversation['messages'] = [];
+    for (const m of [...msgsA, ...msgsB]) {
+      if (!m || !m.id) continue;
+      if (seen.has(m.id)) continue;
+      seen.add(m.id);
+      out.push(m);
+    }
+    return out;
+  };
+
+  // 4. Normalize conversations (fix sectorIds, assigneeIds, reopen legacy test-closed ones, and merge duplicates by phone)
+  const rawConversations = Array.isArray(rawComp.conversations)
+    ? rawComp.conversations
+    : [];
+
+  const mappedConversations: Conversation[] = rawConversations.map((conv) => {
+    const hadLegacyAssignee = Boolean(
+      conv.assigneeId && LEGACY_TEST_USER_IDS.has(conv.assigneeId)
+    );
+    const normAssignee = normalizeUserId(conv.assigneeId);
+    const assignedUser = normalizedUsers.find((u) => u.id === normAssignee);
+    let normSector = normalizeSectorId(conv.sectorId || 'sec-comercial');
+    if (
+      assignedUser &&
+      assignedUser.role !== 'master' &&
+      assignedUser.sectorIds.length > 0 &&
+      !assignedUser.sectorIds.includes(normSector)
+    ) {
+      normSector = assignedUser.sectorIds[0];
+    }
+
+    const shouldReopen = false;
+
+    return {
+      ...conv,
+      sectorId: normSector,
+      assigneeId: normAssignee,
+      status: conv.status,
+      unanswered: conv.unanswered,
+    };
+  });
+
+  // Ensure every conversation has a contact record in baseContacts
+  for (const conv of mappedConversations) {
+    if (!conv.contactId) continue;
+    if (!baseContacts.some((c) => c.id === conv.contactId)) {
+      const formattedPhone = formatPhoneFromContactId(conv.contactId);
+      const digits = conv.contactId.replace(/\D/g, '');
+      baseContacts.push({
+        id: conv.contactId,
+        name: formattedPhone,
+        phone: formattedPhone,
+        address: 'Contato via WhatsApp',
+        nicheValue: 'Atendimento WhatsApp',
+        propertyType: 'WhatsApp',
+        tags: ['WhatsApp'],
+        assigneeId: conv.assigneeId || '',
+        notes: '',
+        whatsappJid: digits ? `${digits}@s.whatsapp.net` : undefined,
+        source: 'whatsapp',
+        createdAt: 'Hoje',
+      });
+    }
+  }
+
+  // Deduplicate conversations that refer to the same phone number so incoming messages never split across two threads
+  const convByPhoneOrId = new Map<string, Conversation>();
+  for (const conv of mappedConversations) {
+    if (!conv || !conv.id) continue;
+    const ct = baseContacts.find((c) => c.id === conv.contactId);
+    const pKey = ct ? phoneMatchKey(ct.phone) : phoneMatchKey(conv.contactId || '');
+    const dedupeKey = pKey ? `phone:${pKey}` : `id:${conv.id}`;
+
+    const existing = convByPhoneOrId.get(dedupeKey);
+    if (!existing) {
+      convByPhoneOrId.set(dedupeKey, conv);
+    } else {
+      const combinedMessages = mergeMessages(existing.messages, conv.messages);
+      const lastMsgObj = combinedMessages[combinedMessages.length - 1];
+      const preferNew =
+        (conv.transfersCount || 0) > (existing.transfersCount || 0) ||
+        (Boolean(conv.assigneeId) && !existing.assigneeId);
+      const primary = preferNew ? conv : existing;
+      const secondary = preferNew ? existing : conv;
+
+      convByPhoneOrId.set(dedupeKey, {
+        ...secondary,
+        ...primary,
+        assigneeId: primary.assigneeId || secondary.assigneeId || '',
+        sectorId: primary.assigneeId ? primary.sectorId : (secondary.sectorId || primary.sectorId),
+        transfersCount: Math.max(existing.transfersCount || 0, conv.transfersCount || 0),
+        unreadCount: Math.max(existing.unreadCount || 0, conv.unreadCount || 0),
+        unanswered: existing.unanswered || conv.unanswered,
+        lastMessage: lastMsgObj?.text || primary.lastMessage || secondary.lastMessage,
+        lastMessageTime: lastMsgObj?.timestamp || primary.lastMessageTime || secondary.lastMessageTime,
+        messages: combinedMessages,
+      });
+    }
+  }
+
+  const normalizedConversations = Array.from(convByPhoneOrId.values());
+
+  const isLegacyName =
+    !rawComp.name ||
+    rawComp.name.includes('DedetiMax') ||
+    rawComp.name.trim() === '';
+
+  const normalizedTransferAlert = rawComp.pendingTransferAlert
+    ? {
+        ...rawComp.pendingTransferAlert,
+        userId:
+          normalizeUserId(rawComp.pendingTransferAlert.userId) ||
+          rawComp.pendingTransferAlert.userId,
+      }
+    : undefined;
+
+  return {
+    ...INITIAL_COMPANY,
+    ...rawComp,
+    name: isLegacyName ? INITIAL_COMPANY.name : rawComp.name!,
+    sectors: baseSectors,
+    users: normalizedUsers,
+    contacts: baseContacts,
+    conversations: normalizedConversations,
+    pendingTransferAlert: normalizedTransferAlert,
+    contactsResetEpoch: Math.max(rawComp.contactsResetEpoch || 0, 3),
+    businessHours: rawComp.businessHours || INITIAL_COMPANY.businessHours,
+    chatbot: rawComp.chatbot || INITIAL_COMPANY.chatbot,
+    settings: rawComp.settings
+      ? { ...INITIAL_COMPANY.settings, ...rawComp.settings }
+      : INITIAL_COMPANY.settings,
+    closingReasons:
+      Array.isArray(rawComp.closingReasons) && rawComp.closingReasons.length > 0
+        ? rawComp.closingReasons
+        : DEFAULT_CLOSING_REASONS,
+  };
+}
+
+function isDefaultSeedConfig(cfg: Partial<CompanyWorkspace> | null | undefined): boolean {
+  if (!cfg) return true;
+  const sameCnpj = !cfg.cnpj || cfg.cnpj === INITIAL_COMPANY.cnpj;
+  const noLogo = !cfg.logoUrl || cfg.logoUrl.trim() === '';
+  const sameWelcome =
+    !cfg.chatbot?.welcomeMessage ||
+    cfg.chatbot.welcomeMessage === INITIAL_COMPANY.chatbot.welcomeMessage;
+  const sameOutHours =
+    !cfg.businessHours?.outOfHoursMessage ||
+    cfg.businessHours.outOfHoursMessage === INITIAL_COMPANY.businessHours.outOfHoursMessage;
+  const noCustomLabels =
+    !cfg.customMenuLabels || Object.keys(cfg.customMenuLabels).length === 0;
+  const sameFunnelCols =
+    !Array.isArray(cfg.funnelColumns) ||
+    (cfg.funnelColumns.length === INITIAL_COMPANY.funnelColumns.length &&
+      cfg.funnelColumns.every((c, i) => c.title === INITIAL_COMPANY.funnelColumns[i]?.title));
+  return (
+    sameCnpj &&
+    noLogo &&
+    sameWelcome &&
+    sameOutHours &&
+    noCustomLabels &&
+    sameFunnelCols
+  );
+}
+
+function loadInitialState(): {
+  company: CompanyWorkspace;
+  activeUserId: string;
+  notifications: NotificationItem[];
+  configUpdatedAt: number;
+  workspaceUpdatedAt: number;
+} {
+  let parsedCompany: Partial<CompanyWorkspace> | null = null;
+  let parsedActiveUserId = INITIAL_COMPANY.users[0].id;
+  let parsedNotifications = INITIAL_NOTIFICATIONS;
+  let configUpdatedAt = 0;
+  let workspaceUpdatedAt = 0;
+
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.company) {
+        parsedCompany = parsed.company;
+        parsedActiveUserId = parsed.activeUserId || parsedActiveUserId;
+        parsedNotifications = parsed.notifications || INITIAL_NOTIFICATIONS;
+        configUpdatedAt = Number(parsed.configUpdatedAt) || 0;
+        workspaceUpdatedAt = Number(parsed.workspaceUpdatedAt) || 0;
+      }
+    }
+  } catch {
+    // Ignore parse error on full workspace
+  }
+
+  try {
+    const rawCfgBackup = localStorage.getItem(CONFIG_BACKUP_STORAGE_KEY);
+    if (rawCfgBackup) {
+      const parsedCfg = JSON.parse(rawCfgBackup) as {
+        config?: Partial<CompanyWorkspace>;
+        updatedAt?: number;
+      };
+      if (parsedCfg && parsedCfg.config && typeof parsedCfg.config === 'object') {
+        const cfgTs = Number(parsedCfg.updatedAt) || 0;
+        if (!parsedCompany || cfgTs >= configUpdatedAt) {
+          parsedCompany = {
+            ...(parsedCompany || INITIAL_COMPANY),
+            ...parsedCfg.config,
+          };
+          configUpdatedAt = Math.max(configUpdatedAt, cfgTs);
+        }
+      }
+    }
+  } catch {
+    // Ignore parse error on config backup
+  }
+
+  if (parsedCompany) {
+    const upgradedCompany = upgradeToLSGuaratoWorkspace(parsedCompany);
+    const mappedActiveId =
+      OLD_USER_ID_TO_CANONICAL[parsedActiveUserId] || parsedActiveUserId;
+    const validUserId = upgradedCompany.users.some((u) => u.id === mappedActiveId)
+      ? mappedActiveId
+      : upgradedCompany.users[0]?.id || 'usr-lazaro';
+
+    // If user already customized the company in localStorage even before timestamps were tracked, assign a protective timestamp
+    if (configUpdatedAt === 0 && !isDefaultSeedConfig(upgradedCompany)) {
+      configUpdatedAt = Date.now() - 10_000;
+    }
+
+    return {
+      company: upgradedCompany,
+      activeUserId: validUserId,
+      notifications: parsedNotifications,
+      configUpdatedAt,
+      workspaceUpdatedAt,
+    };
+  }
+
+  return {
+    company: INITIAL_COMPANY,
+    activeUserId: INITIAL_COMPANY.users[0].id,
+    notifications: INITIAL_NOTIFICATIONS,
+    configUpdatedAt: 0,
+    workspaceUpdatedAt: 0,
+  };
+}
+
+export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const initial = useMemo(() => loadInitialState(), []);
+  const [activeCompany, setActiveCompany] = useState<CompanyWorkspace>(initial.company);
+  const [activeUserId, setActiveUserIdState] = useState<string>(initial.activeUserId);
+  const [activeSection, setActiveSectionState] = useState<SectionId>('painel');
+  const [configInitialTab, setConfigInitialTab] = useState<string | null>(null);
+  const [notifications, setNotifications] = useState<NotificationItem[]>(
+    initial.notifications
+  );
+  const [selectedConversationId, setSelectedConversationId] = useState<string | null>(
+    initial.company.conversations[0]?.id ?? null
+  );
+  const [draftInboxMessage, setDraftInboxMessage] = useState<string>('');
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
+  const [isSuperAdmin, setIsSuperAdmin] = useState<boolean>(false);
+  const [saasCompanies, setSaasCompanies] = useState<SaasCompanySummary[]>([]);
+
+  // Keep WhatsApp API client pointed at the currently active company's isolated Baileys instance
+  useEffect(() => {
+    setActiveWhatsAppCompanyId(activeCompany.id || 'dedetimax');
+  }, [activeCompany.id]);
+
+  const refreshSaasCompanies = async (): Promise<void> => {
+    try {
+      const res = await fetch('/api/saas/companies', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        ok?: boolean;
+        companies?: SaasCompanySummary[];
+      };
+      if (Array.isArray(data.companies)) {
+        setSaasCompanies(data.companies);
+      }
+    } catch {
+      // Ignore transient fetch error
+    }
+  };
+
+  useEffect(() => {
+    void refreshSaasCompanies();
+  }, []);
+
+  const switchActiveCompanyById = async (targetCompanyId: string): Promise<boolean> => {
+    const cleanId = (targetCompanyId || 'dedetimax').trim();
+    try {
+      setActiveWhatsAppCompanyId(cleanId);
+      const res = await fetch(
+        `/api/workspace?companyId=${encodeURIComponent(cleanId)}`,
+        { cache: 'no-store' }
+      );
+      if (!res.ok) return false;
+      const data = await res.json();
+      const loadedRaw = (data.workspace || data.config) as Partial<CompanyWorkspace> | null;
+      const summary = saasCompanies.find((c) => c.id === cleanId);
+
+      const nextComp = upgradeToLSGuaratoWorkspace(
+        loadedRaw && typeof loadedRaw === 'object'
+          ? { ...loadedRaw, id: cleanId }
+          : {
+              ...INITIAL_COMPANY,
+              id: cleanId,
+              name: summary?.name || 'Empresa Cliente',
+              cnpj: summary?.cnpj || '',
+              niche: summary?.niche || 'outro',
+              contacts: [],
+              conversations: [],
+              users: [
+                {
+                  id: `usr-master-${cleanId}`,
+                  name: summary?.masterName || 'Administrador',
+                  email: summary?.masterEmail || `admin@${cleanId}.com.br`,
+                  password: '123456',
+                  role: 'master',
+                  sectorIds: ['sec-comercial'],
+                  status: 'online',
+                  initials: 'AD',
+                  avatarBg: '#6D28D9',
+                  allowedSections: DEFAULT_MASTER_SECTIONS.filter(
+                    (s) => s !== 'redes_sociais'
+                  ),
+                },
+              ],
+            }
+      );
+
+      const masterUser =
+        nextComp.users.find((u) => u.role === 'master') || nextComp.users[0];
+
+      const nowTs = Number(data.updatedAt) || Date.now();
+      lastRemoteUpdatedAtRef.current = nowTs;
+      lastAppliedServerTsRef.current = nowTs;
+      lastAppliedConfigTsRef.current = Number(data.configUpdatedAt) || nowTs;
+      lastSavedConfigJsonRef.current = JSON.stringify(extractCompanyConfig(nextComp));
+      lastSavedOperationalJsonRef.current = extractOperationalFingerprint(nextComp);
+      hasPendingLocalConfigEditRef.current = false;
+      hasPendingLocalWorkspaceEditRef.current = false;
+      isApplyingRemoteRef.current = true;
+
+      setActiveCompany(nextComp);
+      activeCompanyRef.current = nextComp;
+      if (masterUser) {
+        setActiveUserIdState(masterUser.id);
+      }
+      setSelectedConversationId(nextComp.conversations[0]?.id ?? null);
+      setNotifications([]);
+      showToast(`Ambiente ativo: ${nextComp.name}`, 'info');
+      return true;
+    } catch {
+      showToast('Não foi possível carregar o ambiente da empresa selecionada.', 'warning');
+      return false;
+    }
+  };
+
+  const smartLogin = async (
+    emailOrName: string,
+    pass: string
+  ): Promise<{
+    ok: boolean;
+    blocked?: boolean;
+    error?: string;
+    companyName?: string;
+  }> => {
+    const trimmed = emailOrName.trim().toLowerCase();
+
+    // 1. Query server-side Multi-Tenant Smart Login (/api/saas/login) across all registered companies
+    try {
+      const res = await fetch('/api/saas/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ emailOrName: trimmed, password: pass }),
+      });
+      const data = await res.json().catch(() => null);
+
+      if (data && data.blocked) {
+        return {
+          ok: false,
+          blocked: true,
+          companyName: data.companyName,
+          error:
+            data.error ||
+            'O acesso desta empresa está temporariamente suspenso/bloqueado.',
+        };
+      }
+
+      if (res.ok && data && data.ok && data.companyId && data.user) {
+        const targetId = String(data.companyId);
+        setActiveWhatsAppCompanyId(targetId);
+
+        let targetWorkspace: CompanyWorkspace;
+        if (targetId === activeCompanyRef.current.id) {
+          targetWorkspace = activeCompanyRef.current;
+        } else {
+          const rawWs = (data.workspace || data.config) as Partial<CompanyWorkspace> | null;
+          targetWorkspace = upgradeToLSGuaratoWorkspace(
+            rawWs && typeof rawWs === 'object'
+              ? { ...rawWs, id: targetId }
+              : {
+                  ...INITIAL_COMPANY,
+                  id: targetId,
+                  name: data.companySummary?.name || 'Empresa Cliente',
+                  cnpj: data.companySummary?.cnpj || '',
+                  users: [data.user],
+                }
+          );
+        }
+
+        const nowTs = Number(data.updatedAt) || Date.now();
+        lastRemoteUpdatedAtRef.current = nowTs;
+        lastAppliedServerTsRef.current = nowTs;
+        lastAppliedConfigTsRef.current = Number(data.configUpdatedAt) || nowTs;
+        lastSavedConfigJsonRef.current = JSON.stringify(
+          extractCompanyConfig(targetWorkspace)
+        );
+        lastSavedOperationalJsonRef.current =
+          extractOperationalFingerprint(targetWorkspace);
+        hasPendingLocalConfigEditRef.current = false;
+        hasPendingLocalWorkspaceEditRef.current = false;
+        isApplyingRemoteRef.current = true;
+
+        setActiveCompany(targetWorkspace);
+        activeCompanyRef.current = targetWorkspace;
+
+        const loggedUser =
+          targetWorkspace.users.find(
+            (u) =>
+              u.id === data.user.id ||
+              u.email.toLowerCase() === (data.user.email || '').toLowerCase()
+          ) || data.user;
+
+        setActiveUserIdState(loggedUser.id);
+        setIsSuperAdmin(Boolean(data.isSuperAdmin));
+        setIsAuthenticated(true);
+        setSelectedConversationId(targetWorkspace.conversations[0]?.id ?? null);
+        void refreshSaasCompanies();
+        showToast(
+          `Bem-vindo, ${loggedUser.name}! (${targetWorkspace.name})`,
+          'success'
+        );
+        return { ok: true, companyName: targetWorkspace.name };
+      }
+    } catch {
+      // Fallback to local activeCompany login if server is unreachable
+    }
+
+    // 2. Fallback: Check current activeCompany users in browser memory
+    const found = activeCompany.users.find(
+      (u) =>
+        u.email.toLowerCase() === trimmed ||
+        u.name.toLowerCase() === trimmed
+    );
+    if (found) {
+      const userPass = found.password || '123456';
+      if (pass === userPass) {
+        if (
+          activeCompany.saasStatus === 'bloqueado' &&
+          !(activeCompany.id === 'dedetimax' && found.role === 'master')
+        ) {
+          return {
+            ok: false,
+            blocked: true,
+            companyName: activeCompany.name,
+            error: `O acesso da empresa "${activeCompany.name}" está temporariamente bloqueado.`,
+          };
+        }
+        setActiveUserIdState(found.id);
+        setIsSuperAdmin(
+          activeCompany.id === 'dedetimax' && found.role === 'master'
+        );
+        setIsAuthenticated(true);
+        showToast(`Bem-vindo, ${found.name}! (${activeCompany.name})`, 'success');
+        return { ok: true, companyName: activeCompany.name };
+      }
+    }
+
+    return {
+      ok: false,
+      error: 'E-mail ou senha incorretos. Verifique os dados informados.',
+    };
+  };
+
+  const login = (emailOrName: string, pass: string): boolean => {
+    const trimmed = emailOrName.trim().toLowerCase();
+    const found = activeCompany.users.find(
+      (u) =>
+        u.email.toLowerCase() === trimmed ||
+        u.name.toLowerCase() === trimmed
+    );
+    if (found) {
+      const userPass = found.password || '123456';
+      if (pass === userPass) {
+        setActiveUserIdState(found.id);
+        setIsSuperAdmin(
+          activeCompany.id === 'dedetimax' && found.role === 'master'
+        );
+        setIsAuthenticated(true);
+        showToast(`Bem-vindo, ${found.name}!`, 'success');
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const logout = () => {
+    setIsAuthenticated(false);
+    setIsSuperAdmin(false);
+    showToast('Sessão encerrada com sucesso.', 'info');
+  };
+
+  const saveSaasCompany = async (payload: {
+    id?: string;
+    name: string;
+    cnpj: string;
+    niche: CompanyNiche;
+    status: SaasCompanyStatus;
+    plan: SaasPlanId;
+    monthlyPrice: number;
+    maxUsers: number;
+    expiresAt?: string;
+    masterName: string;
+    masterEmail: string;
+    masterPassword?: string;
+  }): Promise<{ ok: boolean; error?: string; company?: SaasCompanySummary }> => {
+    try {
+      const res = await fetch('/api/saas/companies', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'LaemaCRM',
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        return {
+          ok: false,
+          error: data.error || 'Não foi possível salvar a empresa cliente.',
+        };
+      }
+      await refreshSaasCompanies();
+      if (data.workspace && data.company?.id === activeCompanyRef.current.id) {
+        const upgraded = upgradeToLSGuaratoWorkspace(data.workspace);
+        setActiveCompany(upgraded);
+        activeCompanyRef.current = upgraded;
+      }
+      return { ok: true, company: data.company };
+    } catch {
+      return { ok: false, error: 'Erro de conexão com o servidor SaaS.' };
+    }
+  };
+
+  const toggleSaasCompanyStatus = async (
+    companyId: string,
+    nextStatus: SaasCompanyStatus
+  ): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch(
+        `/api/saas/companies/${encodeURIComponent(companyId)}/status`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'LaemaCRM',
+          },
+          body: JSON.stringify({ status: nextStatus }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        return {
+          ok: false,
+          error: data.error || 'Não foi possível alterar o status da empresa.',
+        };
+      }
+      await refreshSaasCompanies();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Erro ao comunicar com o servidor SaaS.' };
+    }
+  };
+
+  const deleteSaasCompany = async (
+    companyId: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch(
+        `/api/saas/companies/${encodeURIComponent(companyId)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'LaemaCRM',
+          },
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        return {
+          ok: false,
+          error: data.error || 'Não foi possível excluir a empresa.',
+        };
+      }
+      await refreshSaasCompanies();
+      if (activeCompanyRef.current.id === companyId) {
+        await switchActiveCompanyById('dedetimax');
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Erro ao excluir empresa no servidor.' };
+    }
+  };
+
+  // Firebase Auth & Cloud Sync State
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<'local' | 'syncing' | 'synced'>(
+    'local'
+  );
+  const [waContactsCount, setWaContactsCount] = useState<number>(0);
+  const [metaStatus, setMetaStatus] = useState<MetaStatusResponse | null>(null);
+
+  const hasLoadedRemoteRef = useRef<boolean>(false);
+  const hasLoadedFirestoreConfigRef = useRef<boolean>(false);
+  const hasLoadedFirestoreWorkspaceRef = useRef<boolean>(false);
+  const hasRemoteConfigDocRef = useRef<boolean>(initial.configUpdatedAt > 0);
+  const hasPendingLocalConfigEditRef = useRef<boolean>(false);
+  const hasPendingLocalWorkspaceEditRef = useRef<boolean>(false);
+  const isApplyingRemoteRef = useRef<boolean>(false);
+  const lastRemoteUpdatedAtRef = useRef<number>(
+    Math.max(initial.configUpdatedAt, initial.workspaceUpdatedAt)
+  );
+  const lastLocalMutationAtRef = useRef<number>(initial.configUpdatedAt);
+  const lastAppliedServerTsRef = useRef<number>(
+    Math.max(initial.configUpdatedAt, initial.workspaceUpdatedAt)
+  );
+  const lastAppliedFirestoreTsRef = useRef<number>(initial.workspaceUpdatedAt);
+  const lastAppliedConfigTsRef = useRef<number>(initial.configUpdatedAt);
+  const lastSavedConfigJsonRef = useRef<string>('');
+  const lastSavedOperationalJsonRef = useRef<string>('');
+  const firestoreQuotaExceededRef = useRef<boolean>(false);
+  const postgresBackendActiveRef = useRef<boolean>(false);
+
+  const isFirestoreQuotaError = (err: unknown): boolean => {
+    const code = (err as { code?: string })?.code || '';
+    const msg = String((err as { message?: string })?.message || err || '');
+    return (
+      code === 'resource-exhausted' ||
+      msg.includes('resource-exhausted') ||
+      msg.includes('Quota exceeded') ||
+      msg.includes('Quota limit exceeded')
+    );
+  };
+
+  // Lightweight durable company configuration (saved to companies/dedetimax_config so it NEVER hits 1MB limit or resets on deploy)
+  type CompanyConfigPayload = Pick<
+    CompanyWorkspace,
+    | 'name'
+    | 'cnpj'
+    | 'logoUrl'
+    | 'niche'
+    | 'businessHours'
+    | 'chatbot'
+    | 'settings'
+    | 'sectors'
+    | 'users'
+    | 'tags'
+    | 'quickReplies'
+    | 'templates'
+    | 'funnelColumns'
+    | 'followupRules'
+    | 'customMenuLabels'
+    | 'disabledSections'
+    | 'closingReasons'
+    | 'invites'
+  >;
+
+  const extractCompanyConfig = (comp: CompanyWorkspace): CompanyConfigPayload => {
+    const safeLogo =
+      comp.logoUrl && comp.logoUrl.startsWith('data:') && comp.logoUrl.length > 260000
+        ? undefined
+        : comp.logoUrl;
+    return {
+      name: comp.name,
+      cnpj: comp.cnpj,
+      logoUrl: safeLogo,
+      niche: comp.niche,
+      businessHours: comp.businessHours,
+      chatbot: comp.chatbot,
+      settings: comp.settings,
+      sectors: comp.sectors,
+      users: comp.users,
+      tags: comp.tags,
+      quickReplies: comp.quickReplies,
+      templates: comp.templates,
+      funnelColumns: comp.funnelColumns,
+      followupRules: comp.followupRules,
+      customMenuLabels: comp.customMenuLabels,
+      disabledSections: comp.disabledSections,
+      closingReasons:
+        Array.isArray(comp.closingReasons) && comp.closingReasons.length > 0
+          ? comp.closingReasons
+          : DEFAULT_CLOSING_REASONS,
+      invites: comp.invites,
+    };
+  };
+
+  // Strip large base64 data URLs and logoUrl (already stored in companies/dedetimax_config) to minimize Firestore write units
+  const sanitizeWorkspaceForCloud = (comp: CompanyWorkspace): CompanyWorkspace => {
+    return {
+      ...comp,
+      logoUrl: undefined,
+      auditLogs: (comp.auditLogs || []).slice(0, 40),
+      conversations: (comp.conversations || []).map((conv) => ({
+        ...conv,
+        messages: (conv.messages || []).slice(-80).map((m) => {
+          if (m.mediaUrl && m.mediaUrl.startsWith('data:') && m.mediaUrl.length > 40000) {
+            return { ...m, mediaUrl: undefined };
+          }
+          return m;
+        }),
+      })),
+    };
+  };
+
+  // Compact operational fingerprint so config-only edits NEVER rewrite the large operational workspace doc
+  const extractOperationalFingerprint = (comp: CompanyWorkspace): string =>
+    JSON.stringify({
+      contacts: comp.contacts,
+      conversations: comp.conversations,
+      deals: comp.deals,
+      followups: comp.followups,
+      invoices: comp.invoices,
+      auditLogs: (comp.auditLogs || []).slice(0, 40),
+      dailyAttendances: comp.dailyAttendances,
+      pendingTransferAlert: comp.pendingTransferAlert,
+      contactsResetEpoch: comp.contactsResetEpoch,
+    });
+
+  // Guarantee operational workspace JSON stays safely under Firestore's 1MB document limit (850KB budget)
+  const buildSafeCloudWorkspaceJson = (comp: CompanyWorkspace): {
+    sanitized: CompanyWorkspace;
+    json: string;
+  } => {
+    const MAX_BYTES = 850000;
+    const byteLen = (str: string) => new TextEncoder().encode(str).length;
+
+    let candidate = sanitizeWorkspaceForCloud(comp);
+    let json = JSON.stringify(candidate);
+    if (byteLen(json) <= MAX_BYTES) {
+      return { sanitized: candidate, json };
+    }
+
+    // Step 1: Omit logoUrl from operational doc (it is stored durably in companies/dedetimax_config) and trim messages to 60
+    candidate = {
+      ...candidate,
+      logoUrl: undefined,
+      auditLogs: (candidate.auditLogs || []).slice(0, 40),
+      conversations: (candidate.conversations || []).map((conv) => ({
+        ...conv,
+        messages: (conv.messages || []).slice(-60),
+      })),
+    };
+    json = JSON.stringify(candidate);
+    if (byteLen(json) <= MAX_BYTES) {
+      return { sanitized: candidate, json };
+    }
+
+    // Step 2: Trim messages to 30 and prioritize contacts linked to active records
+    const linkedContactIds = new Set<string>([
+      ...(candidate.conversations || []).map((c) => c.contactId),
+      ...(candidate.deals || []).map((d) => d.contactId),
+      ...(candidate.followups || []).map((f) => f.contactId),
+      ...(candidate.invoices || []).map((i) => i.contactId),
+    ]);
+    const linkedContacts = (candidate.contacts || []).filter((c) =>
+      linkedContactIds.has(c.id)
+    );
+    const otherContacts = (candidate.contacts || []).filter(
+      (c) => !linkedContactIds.has(c.id)
+    );
+
+    candidate = {
+      ...candidate,
+      conversations: (candidate.conversations || []).map((conv) => ({
+        ...conv,
+        messages: (conv.messages || []).slice(-30),
+      })),
+      contacts: [...linkedContacts, ...otherContacts.slice(-300)],
+    };
+    json = JSON.stringify(candidate);
+    if (byteLen(json) <= MAX_BYTES) {
+      return { sanitized: candidate, json };
+    }
+
+    // Step 3: Keep only linked contacts if still above 850KB
+    candidate = {
+      ...candidate,
+      contacts: linkedContacts,
+    };
+    json = JSON.stringify(candidate);
+    return { sanitized: candidate, json };
+  };
+
+  // Apply authoritative config document from PostgreSQL or Firestore
+  const applyRemoteConfig = (
+    remoteConfig: Partial<CompanyConfigPayload>,
+    remoteTs: number,
+    isInitialLoad: boolean
+  ) => {
+    if (!remoteConfig || typeof remoteConfig !== 'object') return;
+
+    const currentLocalComp = activeCompanyRef.current;
+    const localIsCustomized = !isDefaultSeedConfig(currentLocalComp);
+    const remoteIsDefaultSeed = isDefaultSeedConfig(remoteConfig);
+
+    // CRITICAL PROTECTION: Never let default seed data or an older remote config overwrite customized local settings!
+    if (localIsCustomized && remoteIsDefaultSeed) {
+      hasPendingLocalConfigEditRef.current = true;
+      return;
+    }
+
+    if (
+      lastAppliedConfigTsRef.current > 0 &&
+      remoteTs > 0 &&
+      remoteTs < lastAppliedConfigTsRef.current
+    ) {
+      // Local browser config is NEWER than remote config (e.g. after a fresh deploy or Firestore quota exhaustion)
+      hasPendingLocalConfigEditRef.current = true;
+      return;
+    }
+
+    const msSinceLocalEdit = Date.now() - lastLocalMutationAtRef.current;
+    if (
+      !isInitialLoad &&
+      msSinceLocalEdit < 4000 &&
+      (remoteTs === 0 || remoteTs <= lastLocalMutationAtRef.current)
+    ) {
+      return;
+    }
+
+    if (!isInitialLoad && remoteTs > 0 && remoteTs <= lastAppliedConfigTsRef.current) {
+      return;
+    }
+
+    if (remoteTs > 0) {
+      lastAppliedConfigTsRef.current = remoteTs;
+      lastRemoteUpdatedAtRef.current = Math.max(lastRemoteUpdatedAtRef.current, remoteTs);
+    }
+
+    setActiveCompany((prev) => {
+      const merged = upgradeToLSGuaratoWorkspace({
+        ...prev,
+        ...remoteConfig,
+        name: remoteConfig.name ?? prev.name,
+        cnpj: remoteConfig.cnpj !== undefined ? remoteConfig.cnpj : prev.cnpj,
+        logoUrl: remoteConfig.logoUrl !== undefined ? remoteConfig.logoUrl : prev.logoUrl,
+        niche: remoteConfig.niche ?? prev.niche,
+        businessHours: remoteConfig.businessHours ?? prev.businessHours,
+        chatbot: remoteConfig.chatbot ?? prev.chatbot,
+        settings: remoteConfig.settings
+          ? { ...prev.settings, ...remoteConfig.settings }
+          : prev.settings,
+        sectors: Array.isArray(remoteConfig.sectors) && remoteConfig.sectors.length > 0
+          ? remoteConfig.sectors
+          : prev.sectors,
+        users: Array.isArray(remoteConfig.users) && remoteConfig.users.length > 0
+          ? remoteConfig.users
+          : prev.users,
+        tags: Array.isArray(remoteConfig.tags) ? remoteConfig.tags : prev.tags,
+        quickReplies: Array.isArray(remoteConfig.quickReplies)
+          ? remoteConfig.quickReplies
+          : prev.quickReplies,
+        templates: Array.isArray(remoteConfig.templates)
+          ? remoteConfig.templates
+          : prev.templates,
+        funnelColumns: Array.isArray(remoteConfig.funnelColumns) && remoteConfig.funnelColumns.length > 0
+          ? remoteConfig.funnelColumns
+          : prev.funnelColumns,
+        followupRules: Array.isArray(remoteConfig.followupRules)
+          ? remoteConfig.followupRules
+          : prev.followupRules,
+        customMenuLabels:
+          remoteConfig.customMenuLabels !== undefined
+            ? remoteConfig.customMenuLabels
+            : prev.customMenuLabels,
+        disabledSections:
+          remoteConfig.disabledSections !== undefined
+            ? remoteConfig.disabledSections
+            : prev.disabledSections,
+        closingReasons:
+          Array.isArray(remoteConfig.closingReasons) &&
+          remoteConfig.closingReasons.length > 0
+            ? remoteConfig.closingReasons
+            : prev.closingReasons || DEFAULT_CLOSING_REASONS,
+        invites: Array.isArray(remoteConfig.invites) ? remoteConfig.invites : prev.invites,
+      });
+
+      lastSavedConfigJsonRef.current = JSON.stringify(extractCompanyConfig(merged));
+      isApplyingRemoteRef.current = true;
+      return merged;
+    });
+    setCloudSyncStatus('synced');
+  };
+
+  // Merge remote workspace with local custom data so custom users, contacts, and incoming messages are NEVER lost
+  const applyRemoteWorkspace = (
+    remoteCompany: CompanyWorkspace,
+    remoteTs: number,
+    source: 'server' | 'firestore' | 'postgres' = 'firestore',
+    isInitialLoad = false
+  ) => {
+    if (!remoteCompany || !remoteCompany.id) return;
+
+    // Protect fresh local edits (e.g. saving CNPJ, logo, menu config) from being overwritten by an older poll/snapshot
+    const msSinceLocalEdit = Date.now() - lastLocalMutationAtRef.current;
+    if (
+      !isInitialLoad &&
+      hasLoadedRemoteRef.current &&
+      msSinceLocalEdit < 4000 &&
+      (remoteTs === 0 || remoteTs <= lastLocalMutationAtRef.current)
+    ) {
+      return;
+    }
+
+    if (
+      (source === 'server' || source === 'postgres') &&
+      !isInitialLoad &&
+      remoteTs > 0 &&
+      remoteTs <= lastAppliedServerTsRef.current
+    ) {
+      return;
+    }
+    if (
+      source === 'firestore' &&
+      !isInitialLoad &&
+      remoteTs > 0 &&
+      remoteTs <= lastAppliedFirestoreTsRef.current
+    ) {
+      return;
+    }
+
+    if ((source === 'server' || source === 'postgres') && remoteTs > 0) {
+      lastAppliedServerTsRef.current = remoteTs;
+    }
+    if (source === 'firestore' && remoteTs > 0) {
+      lastAppliedFirestoreTsRef.current = remoteTs;
+    }
+    if (remoteTs > 0) {
+      lastRemoteUpdatedAtRef.current = Math.max(lastRemoteUpdatedAtRef.current, remoteTs);
+    }
+
+    // Preserve local config whenever:
+    // 1. Source is ephemeral disk ('server'), OR
+    // 2. Source is 'firestore' and a dedicated config doc exists, OR
+    // 3. Local config timestamp is newer than remoteTs, OR
+    // 4. Local config is customized and remote workspace has default seed config!
+    const localIsCustomized = !isDefaultSeedConfig(activeCompanyRef.current);
+    const remoteIsDefaultSeed = isDefaultSeedConfig(remoteCompany);
+    const localConfigIsNewer =
+      lastAppliedConfigTsRef.current > 0 && remoteTs < lastAppliedConfigTsRef.current;
+
+    const preserveAuthoritativeConfig =
+      source === 'server' ||
+      (source === 'firestore' && hasRemoteConfigDocRef.current) ||
+      localConfigIsNewer ||
+      (localIsCustomized && remoteIsDefaultSeed);
+
+    if (localConfigIsNewer || (localIsCustomized && remoteIsDefaultSeed)) {
+      hasPendingLocalConfigEditRef.current = true;
+    }
+
+    setActiveCompany((prev) => {
+      const remoteUsers = Array.isArray(remoteCompany.users) ? remoteCompany.users : [];
+      const localUsers = Array.isArray(prev.users) ? prev.users : [];
+
+      // Merge contacts so contacts created locally from incoming WhatsApp messages are never lost
+      const remoteContacts = Array.isArray(remoteCompany.contacts) ? remoteCompany.contacts : [];
+      const localContacts = Array.isArray(prev.contacts) ? prev.contacts : [];
+      const contactMap = new Map<string, Contact>();
+      for (const c of remoteContacts) {
+        if (c && c.id) contactMap.set(c.id, c);
+      }
+      for (const lc of localContacts) {
+        if (!lc || !lc.id) continue;
+        if (!contactMap.has(lc.id)) {
+          contactMap.set(lc.id, lc);
+        }
+      }
+
+      // Merge conversations and union their messages so incoming WhatsApp messages on any PC are never overwritten
+      const remoteConvs = Array.isArray(remoteCompany.conversations)
+        ? remoteCompany.conversations
+        : [];
+      const localConvs = Array.isArray(prev.conversations) ? prev.conversations : [];
+      const convMap = new Map<string, Conversation>();
+      for (const c of localConvs) {
+        if (c && c.id) convMap.set(c.id, c);
+      }
+      for (const rc of remoteConvs) {
+        if (!rc || !rc.id) continue;
+        const lc = convMap.get(rc.id);
+        if (!lc) {
+          convMap.set(rc.id, rc);
+        } else {
+          const seenMsgIds = new Set<string>();
+          const mergedMsgs: Conversation['messages'] = [];
+          for (const m of [...(lc.messages || []), ...(rc.messages || [])]) {
+            if (!m || !m.id || seenMsgIds.has(m.id)) continue;
+            seenMsgIds.add(m.id);
+            mergedMsgs.push(m);
+          }
+          const lastMsgObj = mergedMsgs[mergedMsgs.length - 1];
+          const preferRemoteMeta =
+            (rc.transfersCount || 0) >= (lc.transfersCount || 0);
+          const baseConv = preferRemoteMeta ? rc : lc;
+          convMap.set(rc.id, {
+            ...lc,
+            ...baseConv,
+            messages: mergedMsgs,
+            lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
+            lastMessageTime:
+              lastMsgObj?.timestamp || baseConv.lastMessageTime || lc.lastMessageTime,
+          });
+        }
+      }
+
+      const configOverlay: Partial<CompanyWorkspace> = preserveAuthoritativeConfig
+        ? extractCompanyConfig(prev)
+        : {};
+
+      const nextWorkspace = upgradeToLSGuaratoWorkspace({
+        ...remoteCompany,
+        ...configOverlay,
+        users: preserveAuthoritativeConfig
+          ? prev.users
+          : [...remoteUsers, ...localUsers],
+        contacts: Array.from(contactMap.values()),
+        conversations: Array.from(convMap.values()),
+        businessHours: preserveAuthoritativeConfig
+          ? prev.businessHours
+          : remoteCompany.businessHours || prev.businessHours || INITIAL_COMPANY.businessHours,
+      });
+
+      if (!preserveAuthoritativeConfig) {
+        lastSavedConfigJsonRef.current = JSON.stringify(extractCompanyConfig(nextWorkspace));
+      }
+      lastSavedOperationalJsonRef.current = extractOperationalFingerprint(nextWorkspace);
+      isApplyingRemoteRef.current = true;
+      return nextWorkspace;
+    });
+    setCloudSyncStatus('synced');
+  };
+
+  // Real-time multi-computer sync:
+  // - Primary on Railway: PostgreSQL via /api/workspace (storageEngine === 'postgres') with ZERO Firebase usage or limits.
+  // - Fallback when DATABASE_URL is not configured: Server disk + localStorage auto-rehydration + Firestore fallback.
+  useEffect(() => {
+    let cancelled = false;
+    let unsubConfig: (() => void) | null = null;
+    let unsubWorkspace: (() => void) | null = null;
+
+    const currentCompanyId = activeCompany.id || 'dedetimax';
+
+    const pushCurrentBrowserStateToServer = () => {
+      const nowTs = Math.max(Date.now(), lastAppliedConfigTsRef.current || 0);
+      const currentComp = activeCompanyRef.current;
+      const cid = currentComp.id || 'dedetimax';
+      const configObj = extractCompanyConfig(currentComp);
+      const { sanitized } = buildSafeCloudWorkspaceJson(currentComp);
+      lastSavedConfigJsonRef.current = JSON.stringify(configObj);
+      lastSavedOperationalJsonRef.current = extractOperationalFingerprint(currentComp);
+      fetch(`/api/workspace?companyId=${encodeURIComponent(cid)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Company-Id': cid,
+        },
+        body: JSON.stringify({
+          companyId: cid,
+          config: configObj,
+          workspace: { ...sanitized, logoUrl: currentComp.logoUrl, id: cid },
+          updatedAt: nowTs,
+        }),
+      }).catch(() => {});
+    };
+
+    const attachFirestoreFallback = () => {
+      if (cancelled || postgresBackendActiveRef.current) return;
+      const configRef = doc(db, 'companies', `${currentCompanyId}_config`);
+      const compRef = doc(db, 'companies', currentCompanyId);
+
+      unsubConfig = onSnapshot(
+        configRef,
+        (snap) => {
+          if (postgresBackendActiveRef.current) return;
+          const wasLoaded = hasLoadedFirestoreConfigRef.current;
+          hasLoadedFirestoreConfigRef.current = true;
+          if (snap.exists()) {
+            const data = snap.data() as {
+              companyConfig?: string;
+              clientUpdatedAt?: number;
+            };
+            if (data.companyConfig) {
+              try {
+                const parsedConfig = JSON.parse(
+                  data.companyConfig
+                ) as Partial<CompanyConfigPayload>;
+                const remoteTs =
+                  typeof data.clientUpdatedAt === 'number'
+                    ? data.clientUpdatedAt
+                    : 0;
+                hasRemoteConfigDocRef.current = true;
+                applyRemoteConfig(parsedConfig, remoteTs, !wasLoaded);
+              } catch (parseErr) {
+                console.warn('[Laema Cloud Sync] Invalid config JSON:', parseErr);
+              }
+            }
+          }
+          if (hasLoadedFirestoreWorkspaceRef.current) {
+            hasLoadedRemoteRef.current = true;
+          }
+        },
+        (err) => {
+          console.warn('[Laema Cloud Sync] Firestore config listener warning:', err);
+          hasLoadedFirestoreConfigRef.current = true;
+          if (hasLoadedFirestoreWorkspaceRef.current) {
+            hasLoadedRemoteRef.current = true;
+          }
+        }
+      );
+
+      unsubWorkspace = onSnapshot(
+        compRef,
+        (snap) => {
+          if (postgresBackendActiveRef.current) return;
+          const wasLoaded = hasLoadedFirestoreWorkspaceRef.current;
+          hasLoadedFirestoreWorkspaceRef.current = true;
+          if (snap.exists()) {
+            const data = snap.data() as {
+              companyWorkspace?: string;
+              clientUpdatedAt?: number;
+            };
+            if (data.companyWorkspace) {
+              try {
+                const remoteCompany = JSON.parse(data.companyWorkspace) as CompanyWorkspace;
+                const remoteTs =
+                  typeof data.clientUpdatedAt === 'number'
+                    ? data.clientUpdatedAt
+                    : 0;
+                applyRemoteWorkspace(remoteCompany, remoteTs, 'firestore', !wasLoaded);
+              } catch (parseErr) {
+                console.warn('[Laema Cloud Sync] Invalid workspace JSON:', parseErr);
+              }
+            }
+          }
+          if (hasLoadedFirestoreConfigRef.current) {
+            hasLoadedRemoteRef.current = true;
+          }
+        },
+        (err) => {
+          console.warn('[Laema Cloud Sync] Firestore workspace listener warning:', err);
+          hasLoadedFirestoreWorkspaceRef.current = true;
+          if (hasLoadedFirestoreConfigRef.current) {
+            hasLoadedRemoteRef.current = true;
+          }
+        }
+      );
+    };
+
+    const syncFromBackendServer = (isInitial: boolean) => {
+      const cid = activeCompanyRef.current.id || currentCompanyId || 'dedetimax';
+      fetch(`/api/workspace?companyId=${encodeURIComponent(cid)}`, {
+        headers: { 'X-Company-Id': cid },
+        cache: 'no-store',
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((res) => {
+          if (cancelled || !res) {
+            if (isInitial) attachFirestoreFallback();
+            return;
+          }
+
+          const remoteTs = Number(res.updatedAt) || 0;
+          const cfgTs = Number(res.configUpdatedAt) || remoteTs;
+
+          if (res.storageEngine === 'postgres') {
+            postgresBackendActiveRef.current = true;
+            if (unsubConfig) {
+              unsubConfig();
+              unsubConfig = null;
+            }
+            if (unsubWorkspace) {
+              unsubWorkspace();
+              unsubWorkspace = null;
+            }
+
+            if (res.workspace && res.workspace.id) {
+              applyRemoteWorkspace(res.workspace, remoteTs, 'postgres', isInitial);
+            }
+            if (res.config && typeof res.config === 'object') {
+              applyRemoteConfig(res.config, cfgTs, isInitial);
+            }
+
+            hasLoadedFirestoreConfigRef.current = true;
+            hasLoadedFirestoreWorkspaceRef.current = true;
+            hasLoadedRemoteRef.current = true;
+            setCloudSyncStatus('synced');
+
+            // If PostgreSQL is brand-new/empty OR our local browser config is newer than PostgreSQL, push local state to PostgreSQL
+            if (
+              isInitial &&
+              ((!res.workspace && !res.config) ||
+                (lastAppliedConfigTsRef.current > cfgTs &&
+                  !isDefaultSeedConfig(activeCompanyRef.current)))
+            ) {
+              pushCurrentBrowserStateToServer();
+            }
+            return;
+          }
+
+          // Disk-backed server (when DATABASE_URL is not yet linked on Railway):
+          // Apply server disk config/workspace if the server disk has newer data than this browser
+          if (res.workspace && res.workspace.id && remoteTs > lastAppliedServerTsRef.current) {
+            applyRemoteWorkspace(res.workspace, remoteTs, 'server', isInitial);
+          }
+          if (
+            res.config &&
+            typeof res.config === 'object' &&
+            cfgTs > lastAppliedConfigTsRef.current
+          ) {
+            applyRemoteConfig(res.config, cfgTs, isInitial);
+          }
+
+          // AUTO-RESTORE AFTER DEPLOY: If a fresh deploy wiped the server disk (remoteTs === 0) or this browser has newer customized settings, push this browser's saved settings back to the server immediately!
+          if (
+            isInitial &&
+            (remoteTs === 0 || lastAppliedConfigTsRef.current > cfgTs) &&
+            !isDefaultSeedConfig(activeCompanyRef.current)
+          ) {
+            pushCurrentBrowserStateToServer();
+          }
+
+          if (isInitial) {
+            attachFirestoreFallback();
+          }
+        })
+        .catch(() => {
+          if (isInitial) attachFirestoreFallback();
+        });
+    };
+
+    syncFromBackendServer(true);
+    const pollTimer = window.setInterval(() => syncFromBackendServer(false), 3000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(pollTimer);
+      if (unsubConfig) unsubConfig();
+      if (unsubWorkspace) unsubWorkspace();
+    };
+  }, [activeCompany.id]);
+
+  // Push local state changes to PostgreSQL (or Server Disk + Firestore fallback), debounced, skipping no-ops
+  useEffect(() => {
+    if (
+      !hasLoadedFirestoreConfigRef.current ||
+      !hasLoadedFirestoreWorkspaceRef.current
+    ) {
+      return;
+    }
+    if (isApplyingRemoteRef.current) {
+      isApplyingRemoteRef.current = false;
+      return;
+    }
+    if (
+      !hasPendingLocalConfigEditRef.current &&
+      !hasPendingLocalWorkspaceEditRef.current
+    ) {
+      return;
+    }
+
+    const shouldPushConfig = hasPendingLocalConfigEditRef.current;
+    const shouldPushWorkspace = hasPendingLocalWorkspaceEditRef.current;
+
+    const timer = setTimeout(() => {
+      const nowTs = Date.now();
+      const configObj = extractCompanyConfig(activeCompany);
+      const nextConfigJson = JSON.stringify(configObj);
+      const nextOperationalJson = extractOperationalFingerprint(activeCompany);
+
+      const configChanged =
+        shouldPushConfig && nextConfigJson !== lastSavedConfigJsonRef.current;
+      const operationalChanged =
+        shouldPushWorkspace &&
+        nextOperationalJson !== lastSavedOperationalJsonRef.current;
+
+      hasPendingLocalConfigEditRef.current = false;
+      hasPendingLocalWorkspaceEditRef.current = false;
+
+      if (!configChanged && !operationalChanged) {
+        return;
+      }
+
+      lastRemoteUpdatedAtRef.current = nowTs;
+      lastAppliedServerTsRef.current = nowTs;
+      if (configChanged) {
+        lastSavedConfigJsonRef.current = nextConfigJson;
+        lastAppliedConfigTsRef.current = nowTs;
+      }
+      if (operationalChanged) {
+        lastSavedOperationalJsonRef.current = nextOperationalJson;
+        lastAppliedFirestoreTsRef.current = nowTs;
+      }
+
+      // 1. Always save to backend server (/api/workspace -> PostgreSQL on Railway or local disk cache) isolated by companyId
+      const cid = activeCompany.id || 'dedetimax';
+      const { sanitized, json: workspaceJson } = buildSafeCloudWorkspaceJson(activeCompany);
+      fetch(`/api/workspace?companyId=${encodeURIComponent(cid)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Company-Id': cid,
+        },
+        body: JSON.stringify({
+          companyId: cid,
+          config: configObj,
+          workspace: { ...sanitized, logoUrl: activeCompany.logoUrl, id: cid },
+          updatedAt: nowTs,
+        }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((res) => {
+          if (res?.storageEngine === 'postgres') {
+            postgresBackendActiveRef.current = true;
+            setCloudSyncStatus('synced');
+          }
+        })
+        .catch(() => {});
+
+      // 2. When PostgreSQL is active on Railway, completely skip Firebase Firestore (zero quota limits!)
+      if (postgresBackendActiveRef.current || firestoreQuotaExceededRef.current) {
+        if (postgresBackendActiveRef.current) {
+          setCloudSyncStatus('synced');
+        }
+        return;
+      }
+
+      const handleQuotaOrWriteError = (err: unknown, label: string) => {
+        if (isFirestoreQuotaError(err)) {
+          if (!firestoreQuotaExceededRef.current) {
+            firestoreQuotaExceededRef.current = true;
+            setCloudSyncStatus('local');
+          }
+          return;
+        }
+        console.warn(`[Laema Cloud Sync] Failed to write ${label} to Firestore:`, err);
+      };
+
+      if (configChanged) {
+        hasRemoteConfigDocRef.current = true;
+        const configRef = doc(db, 'companies', `${cid}_config`);
+        setDoc(
+          configRef,
+          {
+            companyConfig: nextConfigJson,
+            clientUpdatedAt: nowTs,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        )
+          .then(() => setCloudSyncStatus('synced'))
+          .catch((err) => handleQuotaOrWriteError(err, 'config'));
+      }
+
+      if (operationalChanged) {
+        const compRef = doc(db, 'companies', cid);
+        setDoc(
+          compRef,
+          {
+            companyWorkspace: workspaceJson,
+            clientUpdatedAt: nowTs,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        )
+          .then(() => setCloudSyncStatus('synced'))
+          .catch((err) => handleQuotaOrWriteError(err, 'workspace'));
+      }
+    }, 600);
+
+    return () => clearTimeout(timer);
+  }, [activeCompany]);
+
+  const activeUser = useMemo(() => {
+    return (
+      activeCompany.users.find((u) => u.id === activeUserId) || activeCompany.users[0]
+    );
+  }, [activeCompany, activeUserId]);
+
+  const lastIncomingTsRef = useRef<number>(Date.now());
+  const lastMetaIncomingTsRef = useRef<number>(Date.now());
+  const seenIncomingIdsRef = useRef<Set<string>>(new Set());
+  const seenMetaIdsRef = useRef<Set<string>>(new Set());
+  const seenFollowUpEventsRef = useRef<Set<string>>(new Set());
+  const autoReplyCooldownRef = useRef<Map<string, number>>(new Map());
+  const activeCompanyRef = useRef<CompanyWorkspace>(activeCompany);
+  const lastAutoSyncedContactsCountRef = useRef<number>(-1);
+
+  useEffect(() => {
+    activeCompanyRef.current = activeCompany;
+  }, [activeCompany]);
+
+  // Persist to localStorage automatically (dedicated lightweight config backup first so it NEVER hits 5MB limit)
+  useEffect(() => {
+    const cfgTs = lastAppliedConfigTsRef.current || lastLocalMutationAtRef.current || Date.now();
+    const wsTs = lastAppliedServerTsRef.current || cfgTs;
+
+    try {
+      localStorage.setItem(
+        CONFIG_BACKUP_STORAGE_KEY,
+        JSON.stringify({
+          config: extractCompanyConfig(activeCompany),
+          updatedAt: cfgTs,
+        })
+      );
+    } catch {
+      // Ignore config backup error
+    }
+
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          company: activeCompany,
+          activeUserId,
+          notifications,
+          configUpdatedAt: cfgTs,
+          workspaceUpdatedAt: wsTs,
+        })
+      );
+    } catch {
+      // Fallback: if full workspace exceeds 5MB browser localStorage quota, store sanitized workspace
+      try {
+        const { sanitized } = buildSafeCloudWorkspaceJson(activeCompany);
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify({
+            company: { ...sanitized, logoUrl: activeCompany.logoUrl },
+            activeUserId,
+            notifications,
+            configUpdatedAt: cfgTs,
+            workspaceUpdatedAt: wsTs,
+          })
+        );
+      } catch {
+        // Ignore if still exceeded
+      }
+    }
+  }, [activeCompany, activeUserId, notifications]);
+
+  // Sync real Baileys connection status and incoming messages from backend
+  useEffect(() => {
+    let active = true;
+    const syncBaileys = async () => {
+      try {
+        const snapshot = await getWhatsAppStatus();
+        if (!active) return;
+
+        const isConnectedNow = snapshot.status === 'connected';
+        setActiveCompany((prev) => {
+          const nextStatus = isConnectedNow ? 'conectado' : 'desconectado';
+          const nextNumber = snapshot.phoneNumber || prev.whatsapp.number;
+          const nextDevice = snapshot.deviceLabel || prev.whatsapp.device;
+          const nextSync = snapshot.lastSync || prev.whatsapp.lastSync;
+          if (
+            prev.whatsapp.status === nextStatus &&
+            prev.whatsapp.number === nextNumber &&
+            prev.whatsapp.device === nextDevice &&
+            prev.whatsapp.lastSync === nextSync
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            whatsapp: {
+              ...prev.whatsapp,
+              status: nextStatus,
+              number: nextNumber,
+              device: nextDevice,
+              lastSync: nextSync,
+            },
+          };
+        });
+
+        if (!isConnectedNow) {
+          setWaContactsCount(0);
+          return;
+        }
+
+        const serverContactsCount = snapshot.contactsCount ?? 0;
+        setWaContactsCount(serverContactsCount);
+
+        if (
+          serverContactsCount > 0 &&
+          serverContactsCount !== lastAutoSyncedContactsCountRef.current
+        ) {
+          lastAutoSyncedContactsCountRef.current = serverContactsCount;
+          const fetched = await getWhatsAppContacts('', 600);
+          if (active && fetched.contacts.length > 0) {
+            hasPendingLocalWorkspaceEditRef.current = true;
+            isApplyingRemoteRef.current = false;
+            setActiveCompany((comp) => {
+              const merged = mergeWhatsAppContactsIntoList(
+                comp.contacts,
+                fetched.contacts,
+                comp.users[0]?.id || ''
+              );
+              if (merged.added === 0 && merged.updated === 0) return comp;
+              return {
+                ...comp,
+                contacts: merged.contacts,
+              };
+            });
+          }
+        }
+
+        const incoming = await getIncomingWhatsAppMessages(
+          lastIncomingTsRef.current
+        );
+        if (!active || incoming.length === 0) return;
+
+        for (const msg of incoming) {
+          if (msg.timestamp > lastIncomingTsRef.current) {
+            lastIncomingTsRef.current = msg.timestamp;
+          }
+          if (seenIncomingIdsRef.current.has(msg.id)) continue;
+          seenIncomingIdsRef.current.add(msg.id);
+
+          const normalizedIncomingKey = phoneMatchKey(msg.phone);
+          const rawDigits = msg.phone.replace(/\D/g, '');
+          const deterministicKey = normalizedIncomingKey || rawDigits || msg.id;
+          const lidDigits = msg.lidJid
+            ? msg.lidJid.split('@')[0].replace(/\D/g, '')
+            : '';
+          const replyJid = msg.replyJid || msg.remoteJid;
+          const timeStr = formatCurrentTime();
+          const currentComp = activeCompanyRef.current;
+
+          const existingNotifContact = currentComp.contacts.find((c) => {
+            if (c.whatsappJid && c.whatsappJid === replyJid) return true;
+            const cDigits = c.phone.replace(/\D/g, '');
+            if (lidDigits && cDigits === lidDigits) return true;
+            return (
+              Boolean(normalizedIncomingKey) &&
+              phoneMatchKey(c.phone) === normalizedIncomingKey
+            );
+          });
+          const existingNotifConv = currentComp.conversations.find((c) => {
+            if (existingNotifContact && c.contactId === existingNotifContact.id) return true;
+            const ct = currentComp.contacts.find((x) => x.id === c.contactId);
+            if (ct && normalizedIncomingKey && phoneMatchKey(ct.phone) === normalizedIncomingKey) {
+              return true;
+            }
+            return (
+              Boolean(normalizedIncomingKey) &&
+              phoneMatchKey(c.contactId || '') === normalizedIncomingKey
+            );
+          });
+          const resolvedConvIdForNotif =
+            existingNotifConv?.id || `conv-wa-${deterministicKey}`;
+
+          hasPendingLocalWorkspaceEditRef.current = true;
+          isApplyingRemoteRef.current = false;
+          setActiveCompany((comp) => {
+            const existingIdx = comp.contacts.findIndex((c) => {
+              if (c.whatsappJid && c.whatsappJid === replyJid) return true;
+              const cDigits = c.phone.replace(/\D/g, '');
+              if (lidDigits && cDigits === lidDigits) return true;
+              return (
+                Boolean(normalizedIncomingKey) &&
+                phoneMatchKey(c.phone) === normalizedIncomingKey
+              );
+            });
+
+            const nextContacts = [...comp.contacts];
+            let contact: Contact;
+
+            if (existingIdx >= 0) {
+              const cur = nextContacts[existingIdx];
+              const curDigits = cur.phone.replace(/\D/g, '');
+              const needsPhoneRepair =
+                (Boolean(lidDigits) && curDigits === lidDigits) ||
+                (!curDigits.startsWith('55') && curDigits.length >= 14);
+              const needsNameUpgrade =
+                isLikelyRawPhoneOrLid(cur.name) &&
+                Boolean(msg.pushName) &&
+                !isLikelyRawPhoneOrLid(msg.pushName);
+
+              contact = {
+                ...cur,
+                phone: needsPhoneRepair ? msg.phone : cur.phone,
+                name: needsNameUpgrade ? msg.pushName : cur.name,
+                whatsappJid: replyJid,
+                source: cur.source || 'whatsapp',
+              };
+              nextContacts[existingIdx] = contact;
+            } else {
+              contact = {
+                id: `ct-wa-${deterministicKey}`,
+                name: msg.pushName || msg.phone,
+                phone: msg.phone,
+                address: 'Contato via WhatsApp',
+                nicheValue: 'Atendimento WhatsApp',
+                propertyType: 'WhatsApp',
+                tags: ['Novo lead'],
+                assigneeId: '',
+                notes: 'Contato criado automaticamente a partir de mensagem recebida no WhatsApp.',
+                whatsappJid: replyJid,
+                source: 'whatsapp',
+                createdAt: new Date().toLocaleDateString('pt-BR'),
+              };
+              nextContacts.unshift(contact);
+            }
+
+            const resolvedContact: Contact = contact;
+            const existingConv = comp.conversations.find((c) => {
+              if (c.contactId === resolvedContact.id) return true;
+              if (c.id === `conv-wa-${deterministicKey}`) return true;
+              const ct = nextContacts.find((x) => x.id === c.contactId);
+              if (ct && normalizedIncomingKey && phoneMatchKey(ct.phone) === normalizedIncomingKey) {
+                return true;
+              }
+              return (
+                Boolean(normalizedIncomingKey) &&
+                phoneMatchKey(c.contactId || '') === normalizedIncomingKey
+              );
+            });
+
+            const chatMsg = {
+              id: `wa-in-${msg.id}`,
+              sender: 'client' as const,
+              type: (msg.type || 'text') as any,
+              text: msg.text,
+              timestamp: timeStr,
+              mediaUrl: msg.mediaUrl,
+              duration: msg.duration,
+              fileName: msg.fileName,
+              read: false,
+            };
+
+            let nextConversations = comp.conversations;
+            if (existingConv) {
+              const alreadyHasMsg = existingConv.messages.some((m) => m.id === chatMsg.id);
+              const updatedConv = {
+                ...existingConv,
+                status: 'aberta' as const,
+                unanswered: true,
+                unreadCount: alreadyHasMsg ? existingConv.unreadCount : existingConv.unreadCount + 1,
+                lastMessage: msg.text,
+                lastMessageTime: timeStr,
+                messages: alreadyHasMsg ? existingConv.messages : [...existingConv.messages, chatMsg],
+              };
+              nextConversations = [
+                updatedConv,
+                ...comp.conversations.filter((c) => c.id !== existingConv.id),
+              ];
+            } else {
+              const newConv: Conversation = {
+                id: `conv-wa-${deterministicKey}`,
+                contactId: resolvedContact.id,
+                sectorId: comp.sectors[0]?.id || '',
+                assigneeId: '',
+                status: 'aberta',
+                unanswered: true,
+                unreadCount: 1,
+                lastMessage: msg.text,
+                lastMessageTime: timeStr,
+                startedAt: timeStr,
+                durationMinutes: 0,
+                firstResponseMinutes: 0,
+                transfersCount: 0,
+                messages: [chatMsg],
+              };
+              nextConversations = [newConv, ...comp.conversations];
+            }
+
+            return {
+              ...comp,
+              contacts: nextContacts,
+              conversations: nextConversations,
+              whatsapp: {
+                ...comp.whatsapp,
+                messagesToday: comp.whatsapp.messagesToday + 1,
+              },
+            };
+          });
+
+          setNotifications((prev) => [
+            {
+              id: `notif-wa-${msg.id}`,
+              type: 'mensagem' as const,
+              title: `WhatsApp de ${msg.pushName || msg.phone}`,
+              description: msg.text.slice(0, 90),
+              time: timeStr,
+              read: false,
+              targetSection: 'caixa' as const,
+              targetId: resolvedConvIdForNotif,
+            },
+            ...prev,
+          ].slice(0, 20));
+
+          if (currentComp.settings.notifySound) {
+            playNotificationChime();
+          }
+          if (currentComp.settings.notifyBrowser) {
+            triggerBrowserAlert(
+              `WhatsApp de ${msg.pushName || msg.phone}`,
+              msg.text.slice(0, 90)
+            );
+          }
+
+          // Automatic replies: Out-of-hours, Welcome/Initial Menu, and Chatbot Option replies
+          // Always logged directly into the agent's chat thread so attendants track everything in real time
+          const hoursEval = evaluateBusinessHours(currentComp.businessHours);
+          const menuLines = currentComp.chatbot.options
+            .map((o) => `*${o.number}* – ${o.label}`)
+            .join('\n');
+          const trimmedIncoming = (msg.text || '').trim();
+          const isClaimedByHuman = Boolean(existingNotifConv?.claimedByAssignee);
+
+          let autoReplyText: string | null = null;
+          let autoReplySenderName = 'Atendimento automático';
+          let autoReplyDedupeKey = '';
+          let autoRouteSectorId: string | undefined;
+
+          if (
+            !hoursEval.isOpen &&
+            currentComp.businessHours.outOfHoursEnabled
+          ) {
+            const oohCooldownKey = `ooh:${normalizedIncomingKey}`;
+            const lastSentAt =
+              autoReplyCooldownRef.current.get(oohCooldownKey) || 0;
+            if (Date.now() - lastSentAt > 60 * 60 * 1000) {
+              autoReplyCooldownRef.current.set(oohCooldownKey, Date.now());
+              const absenceText = interpolateTemplate(
+                currentComp.businessHours.outOfHoursMessage,
+                {
+                  empresa: currentComp.name,
+                  horario_retorno: hoursEval.nextOpeningLabel,
+                }
+              );
+              autoReplyText =
+                currentComp.businessHours.includeMenuOutOfHours && menuLines
+                  ? `${absenceText}\n\n${menuLines}`
+                  : absenceText;
+              autoReplySenderName = 'Atendimento automático (Fora de horário)';
+              autoReplyDedupeKey = `auto-ooh-${msg.id}`;
+            }
+          } else if (!isClaimedByHuman) {
+            // Check if client replied with a chatbot menu option number
+            const matchedOption = currentComp.chatbot.options.find(
+              (o) => String(o.number) === trimmedIncoming
+            );
+            if (matchedOption) {
+              autoReplyText = matchedOption.replyText;
+              autoReplySenderName = 'Atendimento automático';
+              autoReplyDedupeKey = `auto-opt-${msg.id}`;
+              if (
+                matchedOption.action === 'enviar_setor' &&
+                matchedOption.targetSectorId
+              ) {
+                autoRouteSectorId = matchedOption.targetSectorId;
+              }
+            } else {
+              const hasOnlineAgent = currentComp.users.some(
+                (u) => u.status === 'online'
+              );
+              const shouldSendWelcome =
+                currentComp.chatbot.trigger === 'sempre' ||
+                (currentComp.chatbot.trigger === 'sem_atendente' &&
+                  !hasOnlineAgent);
+
+              if (shouldSendWelcome && currentComp.chatbot.welcomeMessage?.trim()) {
+                const welcomeCooldownKey = `welcome:${normalizedIncomingKey}`;
+                const lastWelcomeAt =
+                  autoReplyCooldownRef.current.get(welcomeCooldownKey) || 0;
+                if (Date.now() - lastWelcomeAt > 60 * 60 * 1000) {
+                  autoReplyCooldownRef.current.set(
+                    welcomeCooldownKey,
+                    Date.now()
+                  );
+                  const welcomeText = interpolateTemplate(
+                    currentComp.chatbot.welcomeMessage,
+                    {
+                      empresa: currentComp.name,
+                      horario_retorno: hoursEval.nextOpeningLabel,
+                    }
+                  );
+                  autoReplyText = menuLines
+                    ? `${welcomeText}\n\n${menuLines}`
+                    : welcomeText;
+                  autoReplySenderName = 'Atendimento automático (Boas-vindas)';
+                  autoReplyDedupeKey = `auto-welcome-${msg.id}`;
+                }
+              }
+            }
+          }
+
+          if (autoReplyText) {
+            const finalTextToSend = autoReplyText;
+            const autoChatMsg = {
+              id: `wa-auto-${msg.id}`,
+              sender: 'agent' as const,
+              senderName: autoReplySenderName,
+              type: 'text' as const,
+              text: finalTextToSend,
+              timestamp: timeStr,
+              read: true,
+            };
+
+            hasPendingLocalWorkspaceEditRef.current = true;
+            isApplyingRemoteRef.current = false;
+            setActiveCompany((comp) => ({
+              ...comp,
+              conversations: comp.conversations.map((c) => {
+                const isTarget =
+                  c.id === resolvedConvIdForNotif ||
+                  c.id === `conv-wa-${deterministicKey}` ||
+                  (Boolean(normalizedIncomingKey) &&
+                    phoneMatchKey(
+                      comp.contacts.find((ct) => ct.id === c.contactId)?.phone ||
+                        c.contactId ||
+                        ''
+                    ) === normalizedIncomingKey);
+                if (!isTarget) return c;
+                const alreadyLogged = c.messages.some(
+                  (m) => m.id === autoChatMsg.id
+                );
+                return {
+                  ...c,
+                  sectorId: autoRouteSectorId || c.sectorId,
+                  lastMessage: finalTextToSend,
+                  lastMessageTime: timeStr,
+                  messages: alreadyLogged
+                    ? c.messages
+                    : [...c.messages, autoChatMsg],
+                };
+              }),
+              whatsapp: {
+                ...comp.whatsapp,
+                messagesToday: comp.whatsapp.messagesToday + 1,
+              },
+            }));
+
+            void sendWhatsAppMessage(
+              msg.phone,
+              finalTextToSend,
+              replyJid,
+              autoReplyDedupeKey
+            );
+          }
+        }
+
+        // Sync automated follow-ups with backend scheduler
+        const serverJobs = await getScheduledFollowUps();
+        if (!active) return;
+
+        const serverJobMap = new Map(serverJobs.map((j) => [j.id, j]));
+        const latestComp = activeCompanyRef.current;
+
+        // Ensure local pending auto-send follow-ups are registered on the server
+        for (const fu of latestComp.followups) {
+          if (
+            fu.status === 'pendente' &&
+            fu.autoSend &&
+            fu.autoSendStatus !== 'enviado' &&
+            fu.autoSendStatus !== 'erro' &&
+            !serverJobMap.has(fu.id)
+          ) {
+            const contact = latestComp.contacts.find((c) => c.id === fu.contactId);
+            if (!contact || contact.optedOut) continue;
+            const assignee = latestComp.users.find((u) => u.id === fu.assigneeId);
+            const msgText =
+              fu.customMessage?.trim() ||
+              interpolateTemplate(latestComp.settings.followupTemplate, {
+                nome: contact.name.split(' ')[0],
+                atendente: (assignee?.name || latestComp.users[0]?.name || 'Equipe').split(' ')[0],
+              });
+            void scheduleAutoFollowUp({
+              id: fu.id,
+              contactId: contact.id,
+              contactName: contact.name,
+              phone: contact.phone,
+              jid: contact.whatsappJid,
+              message: msgText,
+              scheduledAt: parseDueDateTimeMs(fu.dueDate, fu.dueTime),
+            });
+          }
+        }
+
+        // Reconcile sent or failed server follow-ups back into CRM UI & Inbox
+        for (const job of serverJobs) {
+          const eventKey = `${job.id}:${job.status}:${job.updatedAt}`;
+          if (seenFollowUpEventsRef.current.has(eventKey)) continue;
+
+          const localFu = latestComp.followups.find((f) => f.id === job.id);
+          if (!localFu) continue;
+
+          if (job.status === 'sent' && localFu.autoSendStatus !== 'enviado') {
+            seenFollowUpEventsRef.current.add(eventKey);
+            const sentDate = new Date(job.sentAt || Date.now());
+            const sentTimeStr = sentDate.toLocaleTimeString('pt-BR', {
+              hour: '2-digit',
+              minute: '2-digit',
+            });
+
+            hasPendingLocalWorkspaceEditRef.current = true;
+            isApplyingRemoteRef.current = false;
+            setActiveCompany((comp) => {
+              const targetContact = comp.contacts.find((c) => c.id === localFu.contactId);
+              const updatedContacts =
+                targetContact && job.resolvedJid && targetContact.whatsappJid !== job.resolvedJid
+                  ? comp.contacts.map((c) =>
+                      c.id === targetContact.id
+                        ? {
+                            ...c,
+                            whatsappJid: job.resolvedJid,
+                            phone: job.resolvedPhone || c.phone,
+                          }
+                        : c
+                    )
+                  : comp.contacts;
+
+              const autoMsg = {
+                id: `fu-auto-${job.id}-${job.sentAt || Date.now()}`,
+                sender: 'agent' as const,
+                senderName: 'Follow-up automático',
+                type: 'text' as const,
+                text: job.message,
+                timestamp: sentTimeStr,
+                read: true,
+              };
+
+              const existingConv = comp.conversations.find(
+                (c) => c.contactId === localFu.contactId
+              );
+              let nextConversations = comp.conversations;
+              if (existingConv) {
+                nextConversations = comp.conversations.map((c) =>
+                  c.id === existingConv.id
+                    ? {
+                        ...c,
+                        status: 'aberta' as const,
+                        unanswered: false,
+                        lastMessage: job.message,
+                        lastMessageTime: sentTimeStr,
+                        messages: [...c.messages, autoMsg],
+                      }
+                    : c
+                );
+              } else if (targetContact) {
+                const newConv: Conversation = {
+                  id: `conv-fu-${Date.now()}`,
+                  contactId: targetContact.id,
+                  sectorId: comp.sectors[0]?.id || '',
+                  assigneeId: localFu.assigneeId || comp.users[0]?.id || '',
+                  status: 'aberta',
+                  unanswered: false,
+                  unreadCount: 0,
+                  lastMessage: job.message,
+                  lastMessageTime: sentTimeStr,
+                  startedAt: sentTimeStr,
+                  durationMinutes: 1,
+                  firstResponseMinutes: 1,
+                  transfersCount: 0,
+                  messages: [autoMsg],
+                };
+                nextConversations = [newConv, ...comp.conversations];
+              }
+
+              return {
+                ...comp,
+                contacts: updatedContacts,
+                conversations: nextConversations,
+                followups: comp.followups.map((f) =>
+                  f.id === job.id
+                    ? {
+                        ...f,
+                        status: 'concluido' as const,
+                        autoSendStatus: 'enviado' as const,
+                        autoSentAt: sentTimeStr,
+                        autoSendError: undefined,
+                      }
+                    : f
+                ),
+                whatsapp: {
+                  ...comp.whatsapp,
+                  messagesToday: comp.whatsapp.messagesToday + 1,
+                },
+              };
+            });
+
+            setNotifications((prev) =>
+              [
+                {
+                  id: `notif-fu-sent-${job.id}-${Date.now()}`,
+                  type: 'followup' as const,
+                  title: `Follow-up enviado para ${job.contactName}`,
+                  description: job.message.slice(0, 90),
+                  time: sentTimeStr,
+                  read: false,
+                  targetSection: 'followups' as const,
+                },
+                ...prev,
+              ].slice(0, 20)
+            );
+
+            if (latestComp.settings.notifySound) {
+              playNotificationChime();
+            }
+          } else if (
+            job.status === 'failed' &&
+            (localFu.autoSendStatus !== 'erro' ||
+              localFu.autoSendError !== job.lastError)
+          ) {
+            seenFollowUpEventsRef.current.add(eventKey);
+            hasPendingLocalWorkspaceEditRef.current = true;
+            isApplyingRemoteRef.current = false;
+            setActiveCompany((comp) => ({
+              ...comp,
+              followups: comp.followups.map((f) =>
+                f.id === job.id
+                  ? {
+                      ...f,
+                      autoSendStatus: 'erro' as const,
+                      autoSendError:
+                        job.lastError || 'Falha no envio automático pelo WhatsApp.',
+                    }
+                  : f
+              ),
+            }));
+          }
+        }
+      } catch {
+        // Ignore transient polling failures
+      }
+    };
+
+    void syncBaileys();
+    const intervalId = window.setInterval(() => {
+      void syncBaileys();
+    }, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, []);
+
+  // Poll Meta (Instagram Direct & Facebook Messenger) status and incoming messages
+  useEffect(() => {
+    let active = true;
+
+    const syncMeta = async () => {
+      try {
+        const snapshot = await getMetaStatus();
+        if (!active) return;
+        setMetaStatus(snapshot);
+
+        if (!snapshot.instagram.connected && !snapshot.facebook.connected) {
+          return;
+        }
+
+        const incomingMeta = await getIncomingMetaMessages(
+          lastMetaIncomingTsRef.current
+        );
+        if (!active || incomingMeta.length === 0) return;
+
+        for (const msg of incomingMeta) {
+          if (msg.timestamp > lastMetaIncomingTsRef.current) {
+            lastMetaIncomingTsRef.current = msg.timestamp;
+          }
+          if (seenMetaIdsRef.current.has(msg.id)) continue;
+          seenMetaIdsRef.current.add(msg.id);
+
+          const channelLabel =
+            msg.channel === 'instagram' ? 'Instagram' : 'Facebook';
+          const timeStr = formatCurrentTime();
+          const currentComp = activeCompanyRef.current;
+
+          hasPendingLocalWorkspaceEditRef.current = true;
+          isApplyingRemoteRef.current = false;
+          setActiveCompany((comp) => {
+            const existingIdx = comp.contacts.findIndex(
+              (c) =>
+                c.channel === msg.channel &&
+                c.externalRecipientId === msg.senderId
+            );
+            const nextContacts = [...comp.contacts];
+            let contact: Contact;
+
+            if (existingIdx >= 0) {
+              const cur = nextContacts[existingIdx];
+              contact = {
+                ...cur,
+                name:
+                  cur.name.startsWith('Instagram #') ||
+                  cur.name.startsWith('Facebook #')
+                    ? msg.senderName
+                    : cur.name,
+                channelHandle: msg.senderHandle || cur.channelHandle,
+              };
+              nextContacts[existingIdx] = contact;
+            } else {
+              contact = {
+                id: `ct-${msg.channel}-${msg.senderId}`,
+                name: msg.senderName,
+                phone:
+                  msg.senderHandle ||
+                  (msg.channel === 'instagram'
+                    ? 'Instagram Direct'
+                    : 'Facebook Messenger'),
+                address: `Contato via ${channelLabel}`,
+                nicheValue: `Atendimento ${channelLabel}`,
+                propertyType: channelLabel,
+                tags: [channelLabel],
+                assigneeId: comp.users[0]?.id || '',
+                notes: `Contato criado automaticamente via ${channelLabel}.`,
+                channel: msg.channel,
+                channelHandle: msg.senderHandle,
+                externalRecipientId: msg.senderId,
+                source: msg.channel,
+                createdAt: new Date().toLocaleDateString('pt-BR'),
+              };
+              nextContacts.unshift(contact);
+            }
+
+            const existingConv = comp.conversations.find(
+              (c) => c.contactId === contact.id
+            );
+            const chatMsg = {
+              id: `meta-in-${msg.id}`,
+              sender: 'client' as const,
+              type: (msg.type || 'text') as any,
+              text: msg.text,
+              mediaUrl: msg.mediaUrl,
+              timestamp: timeStr,
+              read: false,
+            };
+
+            let nextConversations = comp.conversations;
+            if (existingConv) {
+              nextConversations = comp.conversations.map((c) =>
+                c.id === existingConv.id
+                  ? {
+                      ...c,
+                      channel: msg.channel,
+                      status: 'aberta' as const,
+                      unanswered: true,
+                      unreadCount: c.unreadCount + 1,
+                      lastMessage: msg.text,
+                      lastMessageTime: timeStr,
+                      messages: [...c.messages, chatMsg],
+                    }
+                  : c
+              );
+            } else {
+              const newConv: Conversation = {
+                id: `conv-${msg.channel}-${Date.now()}`,
+                contactId: contact.id,
+                channel: msg.channel,
+                sectorId: comp.sectors[0]?.id || '',
+                assigneeId: contact.assigneeId || comp.users[0]?.id || '',
+                status: 'aberta',
+                unanswered: true,
+                unreadCount: 1,
+                lastMessage: msg.text,
+                lastMessageTime: timeStr,
+                startedAt: timeStr,
+                durationMinutes: 0,
+                firstResponseMinutes: 0,
+                transfersCount: 0,
+                messages: [chatMsg],
+              };
+              nextConversations = [newConv, ...comp.conversations];
+            }
+
+            return {
+              ...comp,
+              contacts: nextContacts,
+              conversations: nextConversations,
+            };
+          });
+
+          setNotifications((prev) =>
+            [
+              {
+                id: `notif-meta-${msg.id}`,
+                type: 'mensagem' as const,
+                title: `${channelLabel} de ${msg.senderName}`,
+                description: msg.text.slice(0, 90),
+                time: timeStr,
+                read: false,
+                targetSection: 'caixa' as const,
+              },
+              ...prev,
+            ].slice(0, 20)
+          );
+
+          if (currentComp.settings.notifySound) {
+            playNotificationChime();
+          }
+          if (currentComp.settings.notifyBrowser) {
+            triggerBrowserAlert(
+              `${channelLabel} de ${msg.senderName}`,
+              msg.text.slice(0, 90)
+            );
+          }
+
+          // Automatic out-of-hours reply on Instagram / Facebook (60m cooldown per sender)
+          const hoursEval = evaluateBusinessHours(currentComp.businessHours);
+          if (
+            !hoursEval.isOpen &&
+            currentComp.businessHours.outOfHoursEnabled
+          ) {
+            const cooldownKey = `${msg.channel}:${msg.senderId}`;
+            const lastSentAt =
+              autoReplyCooldownRef.current.get(cooldownKey) || 0;
+            if (Date.now() - lastSentAt > 60 * 60 * 1000) {
+              autoReplyCooldownRef.current.set(cooldownKey, Date.now());
+              const absenceText = interpolateTemplate(
+                currentComp.businessHours.outOfHoursMessage,
+                {
+                  empresa: currentComp.name,
+                  horario_retorno: hoursEval.nextOpeningLabel,
+                }
+              );
+              const autoMetaMsg = {
+                id: `meta-auto-${msg.id}`,
+                sender: 'agent' as const,
+                senderName: 'Atendimento automático (Fora de horário)',
+                type: 'text' as const,
+                text: absenceText,
+                timestamp: timeStr,
+                read: true,
+              };
+              hasPendingLocalWorkspaceEditRef.current = true;
+              isApplyingRemoteRef.current = false;
+              setActiveCompany((comp) => ({
+                ...comp,
+                conversations: comp.conversations.map((c) => {
+                  const ct = comp.contacts.find((x) => x.id === c.contactId);
+                  if (
+                    ct?.channel === msg.channel &&
+                    ct?.externalRecipientId === msg.senderId
+                  ) {
+                    const already = c.messages.some((m) => m.id === autoMetaMsg.id);
+                    return {
+                      ...c,
+                      lastMessage: absenceText,
+                      lastMessageTime: timeStr,
+                      messages: already ? c.messages : [...c.messages, autoMetaMsg],
+                    };
+                  }
+                  return c;
+                }),
+              }));
+              void sendMetaMessage(msg.channel, msg.senderId, absenceText);
+            }
+          }
+        }
+      } catch {
+        // Ignore transient Meta polling errors
+      }
+    };
+
+    void syncMeta();
+    const metaInterval = window.setInterval(() => {
+      void syncMeta();
+    }, 6000);
+    return () => {
+      active = false;
+      window.clearInterval(metaInterval);
+    };
+  }, []);
+
+  // Subscribe to Firebase Auth
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+      if (user && user.emailVerified && !postgresBackendActiveRef.current) {
+        try {
+          const userRef = doc(db, 'users', user.uid);
+          const snap = await getDoc(userRef);
+          if (!snap.exists()) {
+            await setDoc(userRef, {
+              uid: user.uid,
+              displayName: (user.displayName || 'Administrador Laema').slice(0, 120),
+              email: (user.email || 'usuario@laema.com.br').slice(0, 160),
+              activeCompanyId: activeCompany.id,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          setCloudSyncStatus('synced');
+        } catch (error) {
+          if (isFirestoreQuotaError(error)) {
+            firestoreQuotaExceededRef.current = true;
+            setCloudSyncStatus('local');
+          } else {
+            handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}`);
+          }
+        }
+      } else if (!postgresBackendActiveRef.current) {
+        setCloudSyncStatus('local');
+      }
+    });
+    return unsub;
+  }, []);
+
+  const showToast = (
+    text: string,
+    tone: 'success' | 'info' | 'warning' = 'success'
+  ) => {
+    const id = `toast-${Date.now()}`;
+    setToast({ id, text, tone });
+    window.setTimeout(() => {
+      setToast((prev) => (prev?.id === id ? null : prev));
+    }, 3600);
+  };
+
+  const setActiveUserId = (userId: string) => {
+    const target = activeCompany.users.find((u) => u.id === userId);
+    if (!target) return;
+    setActiveUserIdState(userId);
+
+    // If current section is not allowed for the new active user, redirect to their first permitted section
+    if (!isSectionAllowedForUser(target, activeSection)) {
+      const firstAllowed =
+        ALL_MENU_SECTIONS.find((s) => isSectionAllowedForUser(target, s.id))?.id ||
+        'caixa';
+      setActiveSectionState(firstAllowed);
+    }
+
+    const roleLabel = target.role === 'master' ? 'Master' : 'Atendente normal';
+    showToast(`Perfil ativo: ${target.name} (${roleLabel})`, 'info');
+  };
+
+  const setActiveSection = (section: SectionId) => {
+    if (!isSectionAllowedForUser(activeUser, section)) {
+      const sectionDef = ALL_MENU_SECTIONS.find((s) => s.id === section);
+      showToast(
+        `Acesso restrito: este usuário não possui permissão para acessar "${sectionDef?.label || 'este menu'}".`,
+        'warning'
+      );
+      return;
+    }
+    setActiveSectionState(section);
+  };
+
+  const openConfigTab = (tabId: string) => {
+    setConfigInitialTab(tabId);
+    setActiveSection('configuracoes');
+  };
+
+  const clearConfigInitialTab = () => {
+    setConfigInitialTab(null);
+  };
+
+  const updateActiveCompany = (
+    updater: (company: CompanyWorkspace) => CompanyWorkspace
+  ) => {
+    lastLocalMutationAtRef.current = Date.now();
+    hasPendingLocalConfigEditRef.current = true;
+    hasPendingLocalWorkspaceEditRef.current = true;
+    isApplyingRemoteRef.current = false;
+    setActiveCompany((prev) => updater(prev));
+  };
+
+  const addNotification = (notif: Omit<NotificationItem, 'id' | 'read'>) => {
+    const newNotif: NotificationItem = {
+      ...notif,
+      id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      read: false,
+    };
+    setNotifications((prev) => [newNotif, ...prev].slice(0, 20));
+    if (activeCompany.settings.notifySound) {
+      playNotificationChime();
+    }
+    if (activeCompany.settings.notifyBrowser) {
+      triggerBrowserAlert(notif.title, notif.description);
+    }
+  };
+
+  const markNotificationRead = (id: string) => {
+    setNotifications((prev) =>
+      prev.map((n) => (n.id === id ? { ...n, read: true } : n))
+    );
+  };
+
+  const markAllNotificationsRead = () => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+  };
+
+  const logAudit = (action: string, target: string) => {
+    const entry: AuditLogItem = {
+      id: `aud-${Date.now()}`,
+      actorName: activeUser.name,
+      action,
+      target,
+      timestamp: formatDateTimeNow(),
+    };
+    updateActiveCompany((comp) => ({
+      ...comp,
+      auditLogs: [entry, ...comp.auditLogs],
+    }));
+  };
+
+  const openConversationForContact = (
+    contactId: string,
+    prefillMessage?: string
+  ) => {
+    const existingConv = activeCompany.conversations.find(
+      (c) => c.contactId === contactId
+    );
+    if (existingConv) {
+      setSelectedConversationId(existingConv.id);
+    } else {
+      const contact = activeCompany.contacts.find((c) => c.id === contactId);
+      const newConvId = `conv-${Date.now()}`;
+      const newConv: Conversation = {
+        id: newConvId,
+        contactId,
+        sectorId: activeCompany.sectors[0]?.id || 'sec-comercial',
+        assigneeId: activeUser.id,
+        status: 'aberta',
+        unreadCount: 0,
+        unanswered: false,
+        lastMessage: prefillMessage || 'Nova conversa iniciada',
+        lastMessageTime: 'Agora',
+        startedAt: formatDateTimeNow(),
+        durationMinutes: 1,
+        firstResponseMinutes: 1,
+        transfersCount: 0,
+        messages: [
+          {
+            id: `sys-${Date.now()}`,
+            sender: 'system',
+            type: 'system',
+            text: `Conversa iniciada com ${contact?.name || 'contato'} por ${activeUser.name}.`,
+            timestamp: 'Agora',
+          },
+        ],
+      };
+      updateActiveCompany((comp) => ({
+        ...comp,
+        conversations: [newConv, ...comp.conversations],
+      }));
+      setSelectedConversationId(newConvId);
+    }
+    if (prefillMessage) {
+      setDraftInboxMessage(prefillMessage);
+    }
+    setActiveSectionState('caixa');
+  };
+
+  const syncActiveCompanyToCloud = async () => {
+    setCloudSyncStatus('syncing');
+    try {
+      const nowTs = Date.now();
+      const configObj = extractCompanyConfig(activeCompany);
+      const nextConfigJson = JSON.stringify(configObj);
+      const nextOperationalJson = extractOperationalFingerprint(activeCompany);
+      const { sanitized, json: workspaceJson } = buildSafeCloudWorkspaceJson(activeCompany);
+
+      // 1. Save to backend (/api/workspace -> PostgreSQL on Railway or local disk cache) isolated by companyId
+      const cid = activeCompany.id || 'dedetimax';
+      const serverRes = await fetch(`/api/workspace?companyId=${encodeURIComponent(cid)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Company-Id': cid,
+        },
+        body: JSON.stringify({
+          companyId: cid,
+          config: configObj,
+          workspace: { ...sanitized, logoUrl: activeCompany.logoUrl, id: cid },
+          updatedAt: nowTs,
+        }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+
+      lastRemoteUpdatedAtRef.current = nowTs;
+      lastAppliedConfigTsRef.current = nowTs;
+      lastAppliedFirestoreTsRef.current = nowTs;
+      lastAppliedServerTsRef.current = nowTs;
+      lastSavedConfigJsonRef.current = nextConfigJson;
+      lastSavedOperationalJsonRef.current = nextOperationalJson;
+      hasRemoteConfigDocRef.current = true;
+      hasPendingLocalConfigEditRef.current = false;
+      hasPendingLocalWorkspaceEditRef.current = false;
+
+      if (serverRes?.storageEngine === 'postgres' || postgresBackendActiveRef.current) {
+        postgresBackendActiveRef.current = true;
+        setCloudSyncStatus('synced');
+        showToast(
+          'Configurações, mensagens automáticas e dados salvos no PostgreSQL com sucesso!',
+          'success'
+        );
+        return;
+      }
+
+      firestoreQuotaExceededRef.current = false;
+
+      // 2. Fallback: Save durable company config & operational workspace to Firestore
+      const sharedConfigRef = doc(db, 'companies', `${cid}_config`);
+      await setDoc(
+        sharedConfigRef,
+        {
+          companyConfig: nextConfigJson,
+          clientUpdatedAt: nowTs,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      const sharedCompRef = doc(db, 'companies', cid);
+      await setDoc(
+        sharedCompRef,
+        {
+          companyWorkspace: workspaceJson,
+          clientUpdatedAt: nowTs,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      setCloudSyncStatus('synced');
+      showToast(
+        'Configurações, mensagens automáticas e dados salvos na nuvem com sucesso!',
+        'success'
+      );
+    } catch (error) {
+      setCloudSyncStatus('local');
+      if (isFirestoreQuotaError(error)) {
+        firestoreQuotaExceededRef.current = true;
+        showToast(
+          'Dados salvos no servidor local! (Limite diário gratuito do Firebase atingido hoje).',
+          'info'
+        );
+      } else {
+        console.error('Erro ao sincronizar na nuvem:', error);
+        showToast('Erro ao sincronizar dados na nuvem.', 'warning');
+      }
+    }
+  };
+
+  const signInWithGoogle = async () => {
+    try {
+      await signInWithPopup(auth, googleProvider);
+      showToast('Conta Google conectada ao Laema CRM!', 'success');
+    } catch {
+      showToast('Login cancelado ou bloqueado pelo navegador.', 'warning');
+    }
+  };
+
+  const signOutGoogle = async () => {
+    await signOut(auth);
+    setCloudSyncStatus('local');
+    showToast('Sessão na nuvem encerrada. Modo local ativo.', 'info');
+  };
+
+  const syncContactsFromWhatsApp = async (
+    forceServerResync = true
+  ): Promise<{ added: number; total: number; error?: string }> => {
+    try {
+      const response = forceServerResync
+        ? await syncWhatsAppContacts()
+        : { ok: true, ...(await getWhatsAppContacts('', 600)) };
+
+      if (!response.ok) {
+        return {
+          added: 0,
+          total: 0,
+          error: response.error || 'Não foi possível sincronizar os contatos.',
+        };
+      }
+
+      setWaContactsCount(response.total);
+      lastAutoSyncedContactsCountRef.current = response.total;
+
+      let addedCount = 0;
+      hasPendingLocalWorkspaceEditRef.current = true;
+      isApplyingRemoteRef.current = false;
+      setActiveCompany((comp) => {
+        const merged = mergeWhatsAppContactsIntoList(
+          comp.contacts,
+          response.contacts,
+          comp.users[0]?.id || ''
+        );
+        addedCount = merged.added;
+        if (merged.added === 0 && merged.updated === 0) return comp;
+        return {
+          ...comp,
+          contacts: merged.contacts,
+        };
+      });
+
+      return { added: addedCount, total: response.total };
+    } catch {
+      return {
+        added: 0,
+        total: 0,
+        error: 'Erro ao consultar contatos no servidor WhatsApp.',
+      };
+    }
+  };
+
+  const clearAndResyncContacts = async (): Promise<{
+    total: number;
+    resynced: boolean;
+    error?: string;
+  }> => {
+    try {
+      const response = await clearAndResyncWhatsAppContacts();
+      setWaContactsCount(response.total);
+      lastAutoSyncedContactsCountRef.current = response.total;
+
+      hasPendingLocalWorkspaceEditRef.current = true;
+      isApplyingRemoteRef.current = false;
+      setActiveCompany((comp) => {
+        const activeConvContactIds = new Set(
+          comp.conversations.map((cv) => cv.contactId)
+        );
+        const keptConvContacts = comp.contacts.filter((c) =>
+          activeConvContactIds.has(c.id)
+        );
+        const merged = mergeWhatsAppContactsIntoList(
+          keptConvContacts,
+          response.contacts,
+          comp.users[0]?.id || ''
+        );
+        return {
+          ...comp,
+          contacts: merged.contacts,
+          contactsResetEpoch: Math.max(comp.contactsResetEpoch || 3, 3) + 1,
+        };
+      });
+
+      return {
+        total: response.total,
+        resynced: response.resynced,
+        error: response.ok ? undefined : response.error,
+      };
+    } catch {
+      hasPendingLocalWorkspaceEditRef.current = true;
+      isApplyingRemoteRef.current = false;
+      setActiveCompany((comp) => {
+        const activeConvContactIds = new Set(
+          comp.conversations.map((cv) => cv.contactId)
+        );
+        return {
+          ...comp,
+          contacts: comp.contacts.filter((c) => activeConvContactIds.has(c.id)),
+          contactsResetEpoch: Math.max(comp.contactsResetEpoch || 3, 3) + 1,
+        };
+      });
+      return {
+        total: 0,
+        resynced: false,
+      };
+    }
+  };
+
+  const syncOldConversations = async (): Promise<{
+    ok: boolean;
+    total?: number;
+    error?: string;
+  }> => {
+    try {
+      const res = await syncOldWhatsAppChats();
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: res.error || 'Erro ao sincronizar conversas antigas.',
+        };
+      }
+      await syncContactsFromWhatsApp(true);
+      return { ok: true, total: res.totalContacts };
+    } catch (err: any) {
+      return {
+        ok: false,
+        error: err?.message || 'Falha ao sincronizar conversas antigas.',
+      };
+    }
+  };
+
+  const scheduleFollowUpOnServer = async (
+    item: FollowUpItem
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const comp = activeCompanyRef.current;
+    const contact = comp.contacts.find((c) => c.id === item.contactId);
+    if (!contact) {
+      return { ok: false, error: 'Contato não encontrado.' };
+    }
+    if (contact.optedOut) {
+      return {
+        ok: false,
+        error: 'Contato em opt-out LGPD — envio automático bloqueado.',
+      };
+    }
+    const assignee = comp.users.find((u) => u.id === item.assigneeId);
+    const message =
+      item.customMessage?.trim() ||
+      interpolateTemplate(comp.settings.followupTemplate, {
+        nome: contact.name.split(' ')[0],
+        atendente: (assignee?.name || activeUser.name).split(' ')[0],
+      });
+
+    const result = await scheduleAutoFollowUp({
+      id: item.id,
+      contactId: contact.id,
+      contactName: contact.name,
+      phone: contact.phone,
+      jid: contact.whatsappJid,
+      message,
+      scheduledAt: parseDueDateTimeMs(item.dueDate, item.dueTime),
+    });
+
+    if (!result.ok) {
+      return { ok: false, error: result.error };
+    }
+    return { ok: true };
+  };
+
+  const cancelFollowUpOnServer = async (id: string): Promise<void> => {
+    await cancelAutoFollowUp(id);
+  };
+
+  const sendFollowUpNow = async (
+    item: FollowUpItem
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const comp = activeCompanyRef.current;
+    const contact = comp.contacts.find((c) => c.id === item.contactId);
+    if (!contact) {
+      return { ok: false, error: 'Contato não encontrado.' };
+    }
+    if (contact.optedOut) {
+      return {
+        ok: false,
+        error: 'Contato em opt-out LGPD — envio bloqueado.',
+      };
+    }
+    if (comp.whatsapp.status !== 'conectado') {
+      return {
+        ok: false,
+        error: 'Conecte o WhatsApp primeiro na aba Conexão WhatsApp.',
+      };
+    }
+
+    const assignee = comp.users.find((u) => u.id === item.assigneeId);
+    const body =
+      item.customMessage?.trim() ||
+      interpolateTemplate(comp.settings.followupTemplate, {
+        nome: contact.name.split(' ')[0],
+        atendente: (assignee?.name || activeUser.name).split(' ')[0],
+      });
+
+    const sendRes = await sendWhatsAppMessage(
+      contact.phone,
+      body,
+      contact.whatsappJid
+    );
+
+    if (!sendRes.ok) {
+      updateActiveCompany((c) => ({
+        ...c,
+        followups: c.followups.map((f) =>
+          f.id === item.id
+            ? {
+                ...f,
+                autoSendStatus: 'erro',
+                autoSendError: sendRes.error || 'Erro ao enviar via WhatsApp.',
+              }
+            : f
+        ),
+      }));
+      return { ok: false, error: sendRes.error || 'Erro ao enviar via WhatsApp.' };
+    }
+
+    void cancelAutoFollowUp(item.id);
+    const timeStr = formatCurrentTime();
+    const sentMsg = {
+      id: `fu-now-${Date.now()}`,
+      sender: 'agent' as const,
+      senderName: activeUser.name,
+      type: 'text' as const,
+      text: body,
+      timestamp: timeStr,
+      read: true,
+    };
+
+    updateActiveCompany((c) => {
+      const existingConv = c.conversations.find((cv) => cv.contactId === contact.id);
+      let nextConversations = c.conversations;
+      if (existingConv) {
+        nextConversations = c.conversations.map((cv) =>
+          cv.id === existingConv.id
+            ? {
+                ...cv,
+                status: 'aberta' as const,
+                unanswered: false,
+                lastMessage: body,
+                lastMessageTime: timeStr,
+                messages: [...cv.messages, sentMsg],
+              }
+            : cv
+        );
+      } else {
+        const newConv: Conversation = {
+          id: `conv-fu-${Date.now()}`,
+          contactId: contact.id,
+          sectorId: c.sectors[0]?.id || '',
+          assigneeId: item.assigneeId || activeUser.id,
+          status: 'aberta',
+          unanswered: false,
+          unreadCount: 0,
+          lastMessage: body,
+          lastMessageTime: timeStr,
+          startedAt: timeStr,
+          durationMinutes: 1,
+          firstResponseMinutes: 1,
+          transfersCount: 0,
+          messages: [sentMsg],
+        };
+        nextConversations = [newConv, ...c.conversations];
+      }
+
+      return {
+        ...c,
+        contacts:
+          sendRes.jid && sendRes.jid !== contact.whatsappJid
+            ? c.contacts.map((ct) =>
+                ct.id === contact.id
+                  ? {
+                      ...ct,
+                      whatsappJid: sendRes.jid,
+                      phone: sendRes.phone || ct.phone,
+                    }
+                  : ct
+              )
+            : c.contacts,
+        conversations: nextConversations,
+        followups: c.followups.map((f) =>
+          f.id === item.id
+            ? {
+                ...f,
+                status: 'concluido',
+                autoSendStatus: 'enviado',
+                autoSentAt: timeStr,
+                autoSendError: undefined,
+              }
+            : f
+        ),
+        whatsapp: {
+          ...c.whatsapp,
+          messagesToday: c.whatsapp.messagesToday + 1,
+        },
+      };
+    });
+
+    logAudit('Enviou follow-up no WhatsApp', contact.name);
+    return { ok: true };
+  };
+
+  const refreshMetaStatus = async (): Promise<void> => {
+    try {
+      const snapshot = await getMetaStatus();
+      setMetaStatus(snapshot);
+    } catch {
+      // Ignore transient refresh failure
+    }
+  };
+
+  const exportBackupJson = (includeOperationalData = true) => {
+    const comp = activeCompanyRef.current;
+    const configPayload = extractCompanyConfig(comp);
+    const nowIso = new Date().toISOString();
+    const dateSlug = nowIso.slice(0, 10);
+
+    const backupObject = {
+      laemaBackupVersion: 2,
+      exportedAt: nowIso,
+      exportedTimestamp: Date.now(),
+      includeOperationalData,
+      config: {
+        ...configPayload,
+        logoUrl: comp.logoUrl,
+      },
+      workspace: includeOperationalData ? comp : undefined,
+    };
+
+    const jsonString = JSON.stringify(backupObject, null, 2);
+    const blob = new Blob([jsonString], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = includeOperationalData
+      ? `laema_backup_completo_${dateSlug}.json`
+      : `laema_backup_configuracoes_${dateSlug}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+
+    logAudit(
+      includeOperationalData
+        ? 'Exportou backup JSON completo do sistema'
+        : 'Exportou backup JSON das configurações',
+      comp.name
+    );
+    showToast(
+      includeOperationalData
+        ? 'Backup JSON completo baixado com sucesso!'
+        : 'Backup JSON das configurações baixado com sucesso!',
+      'success'
+    );
+  };
+
+  const importBackupJson = async (
+    rawJson: string
+  ): Promise<{ ok: boolean; message: string }> => {
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (!parsed || typeof parsed !== 'object') {
+        return { ok: false, message: 'O arquivo selecionado não é um JSON válido.' };
+      }
+
+      const currentComp = activeCompanyRef.current;
+      let mergedCandidate: Partial<CompanyWorkspace>;
+
+      if (parsed.workspace && typeof parsed.workspace === 'object') {
+        mergedCandidate = {
+          ...currentComp,
+          ...parsed.workspace,
+          ...(parsed.config && typeof parsed.config === 'object' ? parsed.config : {}),
+        };
+      } else if (parsed.config && typeof parsed.config === 'object') {
+        mergedCandidate = {
+          ...currentComp,
+          ...parsed.config,
+        };
+      } else if (parsed.company && typeof parsed.company === 'object') {
+        mergedCandidate = {
+          ...currentComp,
+          ...parsed.company,
+        };
+      } else if (parsed.name || parsed.chatbot || parsed.businessHours || parsed.users) {
+        mergedCandidate = {
+          ...currentComp,
+          ...parsed,
+        };
+      } else {
+        return {
+          ok: false,
+          message:
+            'Formato de backup não reconhecido. Selecione um arquivo .json exportado pelo Laema CRM.',
+        };
+      }
+
+      const restoredCompany = upgradeToLSGuaratoWorkspace(mergedCandidate);
+      const nowTs = Date.now();
+      const configObj = extractCompanyConfig(restoredCompany);
+      const nextConfigJson = JSON.stringify(configObj);
+      const nextOperationalJson = extractOperationalFingerprint(restoredCompany);
+
+      lastLocalMutationAtRef.current = nowTs;
+      lastRemoteUpdatedAtRef.current = nowTs;
+      lastAppliedConfigTsRef.current = nowTs;
+      lastAppliedServerTsRef.current = nowTs;
+      lastAppliedFirestoreTsRef.current = nowTs;
+      lastSavedConfigJsonRef.current = nextConfigJson;
+      lastSavedOperationalJsonRef.current = nextOperationalJson;
+      hasRemoteConfigDocRef.current = true;
+      hasPendingLocalConfigEditRef.current = false;
+      hasPendingLocalWorkspaceEditRef.current = false;
+      isApplyingRemoteRef.current = true;
+
+      setActiveCompany(restoredCompany);
+      activeCompanyRef.current = restoredCompany;
+
+      // Save immediately to localStorage backup keys
+      try {
+        localStorage.setItem(
+          CONFIG_BACKUP_STORAGE_KEY,
+          JSON.stringify({
+            config: { ...configObj, logoUrl: restoredCompany.logoUrl },
+            updatedAt: nowTs,
+          })
+        );
+      } catch {}
+
+      try {
+        const { sanitized } = buildSafeCloudWorkspaceJson(restoredCompany);
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify({
+            company: { ...sanitized, logoUrl: restoredCompany.logoUrl },
+            activeUserId,
+            notifications,
+            configUpdatedAt: nowTs,
+            workspaceUpdatedAt: nowTs,
+          })
+        );
+      } catch {}
+
+      // Save immediately to backend server (/api/workspace -> PostgreSQL on Railway + server disk) isolated by companyId
+      const cid = restoredCompany.id || 'dedetimax';
+      const { sanitized, json: workspaceJson } =
+        buildSafeCloudWorkspaceJson(restoredCompany);
+      const serverRes = await fetch(`/api/workspace?companyId=${encodeURIComponent(cid)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Company-Id': cid,
+        },
+        body: JSON.stringify({
+          companyId: cid,
+          config: { ...configObj, logoUrl: restoredCompany.logoUrl },
+          workspace: { ...sanitized, logoUrl: restoredCompany.logoUrl, id: cid },
+          updatedAt: nowTs,
+        }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+
+      if (serverRes?.storageEngine === 'postgres') {
+        postgresBackendActiveRef.current = true;
+        setCloudSyncStatus('synced');
+      } else if (!firestoreQuotaExceededRef.current) {
+        try {
+          await setDoc(
+            doc(db, 'companies', `${cid}_config`),
+            {
+              companyConfig: nextConfigJson,
+              clientUpdatedAt: nowTs,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+          await setDoc(
+            doc(db, 'companies', cid),
+            {
+              companyWorkspace: workspaceJson,
+              clientUpdatedAt: nowTs,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+          setCloudSyncStatus('synced');
+        } catch (err) {
+          if (isFirestoreQuotaError(err)) {
+            firestoreQuotaExceededRef.current = true;
+          }
+        }
+      }
+
+      showToast(
+        'Backup restaurado e sincronizado com sucesso em todos os computadores!',
+        'success'
+      );
+      return {
+        ok: true,
+        message: `Backup restaurado com sucesso! Empresa "${restoredCompany.name}", ${restoredCompany.users.length} usuários, mensagens automáticas, horários e configurações foram aplicados.`,
+      };
+    } catch {
+      return {
+        ok: false,
+        message: 'Falha ao ler o arquivo JSON. Verifique se o arquivo não está corrompido.',
+      };
+    }
+  };
+
+  const resetAllDataToClean = () => {
+    hasPendingLocalWorkspaceEditRef.current = true;
+    isApplyingRemoteRef.current = false;
+    setActiveCompany((comp) => ({
+      ...comp,
+      contacts: [],
+      conversations: [],
+      followups: [],
+      invoices: [],
+      deals: [],
+      auditLogs: [],
+      dailyAttendances: [],
+    }));
+    setNotifications([]);
+    setSelectedConversationId(null);
+    localStorage.removeItem(STORAGE_KEY);
+    showToast('Todos os dados de teste foram apagados com sucesso.', 'success');
+  };
+
+  return (
+    <CrmContext.Provider
+      value={{
+        activeCompany,
+        activeUser,
+        activeSection,
+        setActiveSection,
+        configInitialTab,
+        openConfigTab,
+        clearConfigInitialTab,
+        setActiveUserId,
+        updateActiveCompany,
+        notifications,
+        addNotification,
+        markNotificationRead,
+        markAllNotificationsRead,
+        selectedConversationId,
+        setSelectedConversationId,
+        draftInboxMessage,
+        setDraftInboxMessage,
+        openConversationForContact,
+        logAudit,
+        toast,
+        showToast,
+        firebaseUser,
+        authReady,
+        cloudSyncStatus,
+        signInWithGoogle,
+        signOutGoogle,
+        syncActiveCompanyToCloud,
+        exportBackupJson,
+        importBackupJson,
+        waContactsCount,
+        syncContactsFromWhatsApp,
+        clearAndResyncContacts,
+        syncOldConversations,
+        scheduleFollowUpOnServer,
+        cancelFollowUpOnServer,
+        sendFollowUpNow,
+        metaStatus,
+        refreshMetaStatus,
+        resetAllDataToClean,
+        isAuthenticated,
+        login,
+        logout,
+        isSuperAdmin,
+        saasCompanies,
+        refreshSaasCompanies,
+        saveSaasCompany,
+        toggleSaasCompanyStatus,
+        deleteSaasCompany,
+        switchActiveCompanyById,
+        smartLogin,
+      }}
+    >
+      {children}
+    </CrmContext.Provider>
+  );
+};
+
+export function useCrm() {
+  const ctx = useContext(CrmContext);
+  if (!ctx) throw new Error('useCrm must be used inside CrmProvider');
+  return ctx;
+}

@@ -1,0 +1,2200 @@
+import 'dotenv/config';
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import makeWASocket, {
+  Browsers,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  makeCacheableSignalKeyStore,
+  useMultiFileAuthState,
+  downloadMediaMessage,
+} from '@whiskeysockets/baileys';
+import type { Contact as BaileysContact, WASocket } from '@whiskeysockets/baileys';
+import pino from 'pino';
+import QRCode from 'qrcode';
+import { registerMetaRoutes } from './server/metaIntegration.ts';
+import {
+  getPostgresDiagnostics,
+  hasPostgresConfig,
+  initPostgresStore,
+  isPostgresReady,
+  pgGetRecord,
+  pgSetRecord,
+} from './server/postgresStore.ts';
+import {
+  DEFAULT_COMPANY_ID,
+  extractCompanyIdFromReq,
+  getCompanyStoragePaths,
+  loadCompanyWorkspaceRecord,
+  loadSaasRegistry,
+  registerSaasRoutes,
+  sanitizeCompanyId,
+  saveCompanyWorkspaceRecord,
+} from './server/saasMultiTenant.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Fixed server-side base directories (supports persistent volume via env vars)
+const BASE_AUTH_DIR = process.env.WA_AUTH_DIR
+  ? path.resolve(process.env.WA_AUTH_DIR)
+  : path.resolve(__dirname, '.baileys_auth');
+const DATA_DIR = process.env.WA_DATA_DIR
+  ? path.resolve(process.env.WA_DATA_DIR)
+  : path.resolve(__dirname, '.baileys_data');
+const logger = pino({ level: 'silent' });
+
+type WaConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'qr'
+  | 'connected'
+  | 'error';
+
+interface IncomingWaMessage {
+  id: string;
+  remoteJid: string;
+  replyJid: string;
+  lidJid?: string;
+  phone: string;
+  pushName: string;
+  text: string;
+  type?: 'text' | 'image' | 'video' | 'audio' | 'pdf';
+  mediaUrl?: string;
+  duration?: string;
+  fileName?: string;
+  timestamp: number;
+}
+
+interface SyncedWaContact {
+  id: string;
+  jid: string;
+  lid?: string;
+  phone: string;
+  name: string;
+  notify?: string;
+  avatarUrl?: string;
+  source: 'agenda' | 'mensagem' | 'chat';
+  updatedAt: number;
+}
+
+interface ScheduledFollowUpJob {
+  id: string;
+  contactId: string;
+  contactName: string;
+  phone: string;
+  jid?: string;
+  message: string;
+  scheduledAt: number;
+  status: 'pending' | 'sent' | 'failed';
+  sentAt?: number;
+  resolvedJid?: string;
+  resolvedPhone?: string;
+  lastError?: string;
+  updatedAt: number;
+}
+
+interface WaSessionSnapshot {
+  status: WaConnectionState;
+  qrDataUrl: string | null;
+  qrUpdatedAt: number | null;
+  phoneNumber: string | null;
+  pushName: string | null;
+  deviceLabel: string;
+  lastSync: string | null;
+  messagesToday: number;
+  contactsCount: number;
+  lastError: string | null;
+}
+
+function createWaTenantInstance(rawCompanyId: string) {
+  const paths = getCompanyStoragePaths(rawCompanyId, BASE_AUTH_DIR, DATA_DIR);
+  const AUTH_DIR = paths.authDir;
+  const CONTACTS_FILE = paths.contactsFile;
+  const FOLLOWUPS_FILE = paths.followupsFile;
+  const PG_AUTH_KEY = paths.pgAuthKey;
+  const PG_CONTACTS_KEY = paths.pgContactsKey;
+  const PG_FOLLOWUPS_KEY = paths.pgFollowupsKey;
+
+  let sock: WASocket | null = null;
+  let isStarting = false;
+  let manualDisconnect = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let persistContactsTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectAttempts = 0;
+  let initialAppStateSynced = false;
+  let isProcessingFollowUps = false;
+  const MAX_RECONNECT_ATTEMPTS = 5;
+
+  const incomingQueue: IncomingWaMessage[] = [];
+  const MAX_INCOMING_QUEUE = 200;
+
+const lidToPnMap = new Map<string, string>();
+const contactsStore = new Map<string, SyncedWaContact>();
+const scheduledFollowUps = new Map<string, ScheduledFollowUpJob>();
+
+const state: WaSessionSnapshot = {
+  status: 'disconnected',
+  qrDataUrl: null,
+  qrUpdatedAt: null,
+  phoneNumber: null,
+  pushName: null,
+  deviceLabel: 'WhatsApp Web (Baileys)',
+  lastSync: null,
+  messagesToday: 0,
+  contactsCount: 0,
+  lastError: null,
+};
+
+function formatNowBr(): string {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  return `Hoje, ${hh}:${mm}`;
+}
+
+function extractDigits(raw: string): string {
+  return raw.split('@')[0].split(':')[0].replace(/\D/g, '');
+}
+
+function formatBrPhone(rawJidOrDigits: string): string {
+  let digits = extractDigits(rawJidOrDigits);
+  // WhatsApp JIDs for Brazilian DDDs >= 30 omit the 9th digit on mobile numbers (12 digits: 55 + DD + [6-9]XXXXXXX).
+  // Restore the mandatory 9th digit so telephone/VoIP calls can complete on Brazilian carriers.
+  if (
+    digits.startsWith('55') &&
+    digits.length === 12 &&
+    /^[6-9]$/.test(digits[4])
+  ) {
+    digits = `${digits.slice(0, 4)}9${digits.slice(4)}`;
+  } else if (digits.length === 10 && /^[6-9]$/.test(digits[2])) {
+    digits = `55${digits.slice(0, 2)}9${digits.slice(2)}`;
+  } else if (digits.length === 11 && digits[2] === '9') {
+    digits = `55${digits}`;
+  }
+  if (digits.startsWith('55') && digits.length === 13) {
+    return `+55 ${digits.slice(2, 4)} ${digits.slice(4, 9)}-${digits.slice(9)}`;
+  }
+  if (digits.startsWith('55') && digits.length === 12) {
+    return `+55 ${digits.slice(2, 4)} ${digits.slice(4, 8)}-${digits.slice(8)}`;
+  }
+  return digits ? `+${digits}` : rawJidOrDigits;
+}
+
+function isIndividualJid(jid: string | null | undefined): boolean {
+  if (!jid) return false;
+  if (
+    jid.endsWith('@g.us') ||
+    jid.endsWith('@newsletter') ||
+    jid === 'status@broadcast' ||
+    jid.endsWith('@broadcast')
+  ) {
+    return false;
+  }
+  return jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid');
+}
+
+function isValidTargetJid(jid: string): boolean {
+  return /^\d{8,20}@(s\.whatsapp\.net|lid)$/.test(jid);
+}
+
+let lastOwnerPhone: string | null = null;
+
+function applyParsedContactsPayload(parsed: {
+  ownerPhone?: string | null;
+  contacts?: SyncedWaContact[];
+  lidToPn?: [string, string][];
+}): void {
+  if (typeof parsed.ownerPhone === 'string' && parsed.ownerPhone.trim()) {
+    lastOwnerPhone = parsed.ownerPhone.trim();
+  }
+  if (Array.isArray(parsed.lidToPn)) {
+    for (const [lid, pn] of parsed.lidToPn) {
+      if (/^\d+$/.test(lid) && /^\d+$/.test(pn)) {
+        lidToPnMap.set(lid, pn);
+      }
+    }
+  }
+  if (Array.isArray(parsed.contacts)) {
+    for (const ct of parsed.contacts) {
+      if (ct && typeof ct.id === 'string' && typeof ct.jid === 'string') {
+        const normalizedPhone = ct.phone ? formatBrPhone(ct.phone) : ct.phone;
+        const normalizedName =
+          ct.name && ct.name === ct.phone ? normalizedPhone : ct.name;
+        contactsStore.set(ct.id, {
+          ...ct,
+          phone: normalizedPhone,
+          name: normalizedName,
+        });
+      }
+    }
+  }
+  state.contactsCount = contactsStore.size;
+}
+
+async function loadPersistedContacts(): Promise<void> {
+  try {
+    if (isPostgresReady()) {
+      const pgRec = await pgGetRecord<{
+        ownerPhone?: string | null;
+        contacts?: SyncedWaContact[];
+        lidToPn?: [string, string][];
+      }>(PG_CONTACTS_KEY);
+      if (pgRec && pgRec.payload) {
+        applyParsedContactsPayload(pgRec.payload);
+        return;
+      }
+    }
+    if (!fs.existsSync(CONTACTS_FILE)) return;
+    const raw = fs.readFileSync(CONTACTS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as {
+      ownerPhone?: string | null;
+      contacts?: SyncedWaContact[];
+      lidToPn?: [string, string][];
+    };
+    applyParsedContactsPayload(parsed);
+  } catch (err) {
+    console.error('[Baileys] Failed to load persisted contacts:', err);
+  }
+}
+
+async function loadPersistedFollowUps(): Promise<void> {
+  try {
+    if (isPostgresReady()) {
+      const pgRec = await pgGetRecord<{ jobs?: ScheduledFollowUpJob[] }>(PG_FOLLOWUPS_KEY);
+      if (pgRec && pgRec.payload && Array.isArray(pgRec.payload.jobs)) {
+        for (const job of pgRec.payload.jobs) {
+          if (
+            job &&
+            typeof job.id === 'string' &&
+            typeof job.message === 'string' &&
+            typeof job.scheduledAt === 'number'
+          ) {
+            scheduledFollowUps.set(job.id, job);
+          }
+        }
+        return;
+      }
+    }
+    if (!fs.existsSync(FOLLOWUPS_FILE)) return;
+    const raw = fs.readFileSync(FOLLOWUPS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as { jobs?: ScheduledFollowUpJob[] };
+    if (Array.isArray(parsed.jobs)) {
+      for (const job of parsed.jobs) {
+        if (
+          job &&
+          typeof job.id === 'string' &&
+          typeof job.message === 'string' &&
+          typeof job.scheduledAt === 'number'
+        ) {
+          scheduledFollowUps.set(job.id, job);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[Baileys] Failed to load persisted follow-ups:', err);
+  }
+}
+
+function persistFollowUps(): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    // Retain up to 500 most recent jobs
+    const jobs = Array.from(scheduledFollowUps.values())
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 500);
+    const payload = { jobs };
+    fs.writeFileSync(FOLLOWUPS_FILE, JSON.stringify(payload), 'utf8');
+    if (isPostgresReady()) {
+      void pgSetRecord(PG_FOLLOWUPS_KEY, payload, Date.now());
+    }
+  } catch (err) {
+    console.error('[Baileys] Failed to persist follow-ups:', err);
+  }
+}
+
+async function processDueFollowUps(): Promise<void> {
+  if (isProcessingFollowUps || !sock || state.status !== 'connected') return;
+  isProcessingFollowUps = true;
+  try {
+    const now = Date.now();
+    const dueJobs = Array.from(scheduledFollowUps.values())
+      .filter((job) => job.status === 'pending' && job.scheduledAt <= now)
+      .sort((a, b) => a.scheduledAt - b.scheduledAt);
+
+    if (dueJobs.length === 0) return;
+
+    for (const job of dueJobs) {
+      if (!sock || state.status !== 'connected') break;
+      try {
+        const resolvedTarget = await resolveSendTargetJid(
+          sock,
+          job.phone,
+          job.jid
+        );
+        if (!resolvedTarget) {
+          job.status = 'failed';
+          job.lastError =
+            'Número não encontrado no WhatsApp. Verifique o DDD e o número.';
+          job.updatedAt = Date.now();
+          persistFollowUps();
+          continue;
+        }
+
+        await sock.sendMessage(resolvedTarget.jid, { text: job.message });
+        await upsertContactRecord({
+          id: resolvedTarget.jid,
+          source: 'mensagem',
+        });
+
+        job.status = 'sent';
+        job.sentAt = Date.now();
+        job.resolvedJid = resolvedTarget.jid;
+        job.resolvedPhone = resolvedTarget.phone;
+        job.lastError = undefined;
+        job.updatedAt = Date.now();
+
+        state.messagesToday += 1;
+        state.lastSync = formatNowBr();
+        persistFollowUps();
+
+        // Gentle pacing between automated sends
+        if (dueJobs.length > 1) {
+          await new Promise((resolve) => setTimeout(resolve, 1200));
+        }
+      } catch (err) {
+        job.status = 'failed';
+        job.lastError =
+          err instanceof Error
+            ? err.message
+            : 'Falha ao enviar follow-up automático.';
+        job.updatedAt = Date.now();
+        persistFollowUps();
+      }
+    }
+  } finally {
+    isProcessingFollowUps = false;
+  }
+}
+
+function schedulePersistContacts(): void {
+  state.contactsCount = contactsStore.size;
+  if (persistContactsTimer) return;
+  persistContactsTimer = setTimeout(() => {
+    persistContactsTimer = null;
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const payload = {
+        ownerPhone: lastOwnerPhone,
+        contacts: Array.from(contactsStore.values()),
+        lidToPn: Array.from(lidToPnMap.entries()).slice(-5000),
+      };
+      fs.writeFileSync(CONTACTS_FILE, JSON.stringify(payload), 'utf8');
+      if (isPostgresReady()) {
+        void pgSetRecord(PG_CONTACTS_KEY, payload, Date.now());
+      }
+    } catch (err) {
+      console.error('[Baileys] Failed to persist contacts:', err);
+    }
+  }, 800);
+}
+
+function lookupLidReverseFile(lidDigits: string): string | null {
+  if (!/^\d{6,25}$/.test(lidDigits)) return null;
+  const reverseFile = path.join(AUTH_DIR, `lid-mapping-${lidDigits}_reverse.json`);
+  try {
+    if (!fs.existsSync(reverseFile)) return null;
+    const raw = fs.readFileSync(reverseFile, 'utf8').trim();
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === 'string') {
+      const pnDigits = extractDigits(parsed);
+      if (pnDigits.length >= 10 && pnDigits.length <= 15) {
+        return pnDigits;
+      }
+    }
+  } catch {
+    // Ignore malformed or missing mapping file
+  }
+  return null;
+}
+
+function registerLidPnPair(lidRaw?: string | null, pnRaw?: string | null): void {
+  if (!lidRaw || !pnRaw) return;
+  const lidDigits = extractDigits(lidRaw);
+  const pnDigits = extractDigits(pnRaw);
+  if (!/^\d{6,25}$/.test(lidDigits) || pnDigits.length < 10 || pnDigits.length > 15) {
+    return;
+  }
+  lidToPnMap.set(lidDigits, pnDigits);
+
+  // Upgrade any existing lid-only contact into its real phone number key
+  const lidKey = `lid:${lidDigits}`;
+  const existingLidContact = contactsStore.get(lidKey);
+  if (existingLidContact) {
+    contactsStore.delete(lidKey);
+    const existingPn = contactsStore.get(pnDigits);
+    const formattedPhone = formatBrPhone(pnDigits);
+    const preferredName =
+      existingPn?.name && existingPn.name !== existingPn.phone
+        ? existingPn.name
+        : existingLidContact.name && !existingLidContact.name.startsWith('+')
+        ? existingLidContact.name
+        : formattedPhone;
+    contactsStore.set(pnDigits, {
+      id: pnDigits,
+      jid: `${pnDigits}@s.whatsapp.net`,
+      lid: `${lidDigits}@lid`,
+      phone: formattedPhone,
+      name: preferredName,
+      notify: existingPn?.notify || existingLidContact.notify,
+      source:
+        existingPn?.source === 'agenda' || existingLidContact.source === 'agenda'
+          ? 'agenda'
+          : existingLidContact.source,
+      updatedAt: Date.now(),
+    });
+    schedulePersistContacts();
+  }
+}
+
+async function resolvePhoneFromJid(
+  rawJid: string,
+  altJid?: string | null,
+  activeSock: WASocket | null = sock
+): Promise<{
+  pnDigits: string | null;
+  phone: string;
+  pnJid: string | null;
+  replyJid: string;
+  lidJid?: string;
+}> {
+  const cleanJid = rawJid.trim();
+
+  if (cleanJid.endsWith('@s.whatsapp.net')) {
+    const pnDigits = extractDigits(cleanJid);
+    return {
+      pnDigits: pnDigits || null,
+      phone: formatBrPhone(pnDigits),
+      pnJid: pnDigits ? `${pnDigits}@s.whatsapp.net` : cleanJid,
+      replyJid: pnDigits ? `${pnDigits}@s.whatsapp.net` : cleanJid,
+    };
+  }
+
+  if (altJid && altJid.endsWith('@s.whatsapp.net')) {
+    const pnDigits = extractDigits(altJid);
+    if (pnDigits.length >= 10 && pnDigits.length <= 15) {
+      if (cleanJid.endsWith('@lid')) {
+        registerLidPnPair(cleanJid, pnDigits);
+      }
+      return {
+        pnDigits,
+        phone: formatBrPhone(pnDigits),
+        pnJid: `${pnDigits}@s.whatsapp.net`,
+        replyJid: `${pnDigits}@s.whatsapp.net`,
+        lidJid: cleanJid.endsWith('@lid') ? cleanJid : undefined,
+      };
+    }
+  }
+
+  if (cleanJid.endsWith('@lid')) {
+    const lidDigits = extractDigits(cleanJid);
+    let pnDigits: string | null = lidToPnMap.get(lidDigits) || null;
+
+    if (!pnDigits && activeSock?.signalRepository?.lidMapping) {
+      try {
+        const mapped =
+          (await activeSock.signalRepository.lidMapping.getPNForLID(cleanJid)) ||
+          (await activeSock.signalRepository.lidMapping.getPNForLID(lidDigits));
+        if (mapped) {
+          const digits = extractDigits(mapped);
+          if (digits.length >= 10 && digits.length <= 15) {
+            pnDigits = digits;
+            registerLidPnPair(lidDigits, pnDigits);
+          }
+        }
+      } catch {
+        // Fall through to local reverse mapping lookup
+      }
+    }
+
+    if (!pnDigits) {
+      const fromFile = lookupLidReverseFile(lidDigits);
+      if (fromFile) {
+        pnDigits = fromFile;
+        registerLidPnPair(lidDigits, pnDigits);
+      }
+    }
+
+    if (pnDigits) {
+      return {
+        pnDigits,
+        phone: formatBrPhone(pnDigits),
+        pnJid: `${pnDigits}@s.whatsapp.net`,
+        replyJid: `${pnDigits}@s.whatsapp.net`,
+        lidJid: cleanJid,
+      };
+    }
+
+    return {
+      pnDigits: null,
+      phone: formatBrPhone(cleanJid),
+      pnJid: null,
+      replyJid: cleanJid,
+      lidJid: cleanJid,
+    };
+  }
+
+  const digits = extractDigits(cleanJid);
+  return {
+    pnDigits: digits.length >= 10 && digits.length <= 15 ? digits : null,
+    phone: formatBrPhone(cleanJid),
+    pnJid: digits ? `${digits}@s.whatsapp.net` : null,
+    replyJid: cleanJid,
+  };
+}
+
+function isPlaceholderName(name: string | undefined, phone: string): boolean {
+  if (!name) return true;
+  const trimmed = name.trim();
+  if (!trimmed) return true;
+  if (trimmed === phone) return true;
+  const onlyDigits = trimmed.replace(/\D/g, '');
+  return onlyDigits.length >= 8 && onlyDigits === trimmed.replace(/[\s+\-()]/g, '');
+}
+
+async function upsertContactRecord(input: {
+  id?: string | null;
+  lid?: string | null;
+  phoneNumber?: string | null;
+  name?: string | null;
+  verifiedName?: string | null;
+  notify?: string | null;
+  source: 'agenda' | 'mensagem' | 'chat';
+}): Promise<SyncedWaContact | null> {
+  const rawId = input.id || '';
+  const rawLid = input.lid || (rawId.endsWith('@lid') ? rawId : undefined);
+  const rawPn =
+    input.phoneNumber ||
+    (rawId.endsWith('@s.whatsapp.net') ? rawId : undefined);
+
+  if (rawId && !isIndividualJid(rawId) && !rawPn) {
+    return null;
+  }
+
+  if (rawLid && rawPn) {
+    registerLidPnPair(rawLid, rawPn);
+  }
+
+  let resolvedPnDigits: string | null = null;
+  let lidJid: string | undefined = rawLid;
+
+  if (rawPn) {
+    const digits = extractDigits(rawPn);
+    if (digits.length >= 10 && digits.length <= 15) {
+      resolvedPnDigits = digits;
+    }
+  }
+
+  if (!resolvedPnDigits && rawLid) {
+    const resolved = await resolvePhoneFromJid(rawLid, rawPn);
+    resolvedPnDigits = resolved.pnDigits;
+    lidJid = resolved.lidJid || rawLid;
+  } else if (!resolvedPnDigits && rawId) {
+    const resolved = await resolvePhoneFromJid(rawId);
+    resolvedPnDigits = resolved.pnDigits;
+    lidJid = resolved.lidJid;
+  }
+
+  if (!resolvedPnDigits && !lidJid) {
+    return null;
+  }
+
+  const key = resolvedPnDigits || `lid:${extractDigits(lidJid!)}`;
+  const jid = resolvedPnDigits
+    ? `${resolvedPnDigits}@s.whatsapp.net`
+    : lidJid!;
+  const phone = resolvedPnDigits
+    ? formatBrPhone(resolvedPnDigits)
+    : formatBrPhone(lidJid!);
+
+  const existing = contactsStore.get(key);
+  const candidateAgendaName = (input.name || input.verifiedName || '').trim();
+  const candidateNotify = (input.notify || '').trim();
+
+  let bestName = existing?.name || '';
+  if (candidateAgendaName && !isPlaceholderName(candidateAgendaName, phone)) {
+    bestName = candidateAgendaName;
+  } else if (
+    (!bestName || isPlaceholderName(bestName, phone)) &&
+    candidateNotify &&
+    !isPlaceholderName(candidateNotify, phone)
+  ) {
+    bestName = candidateNotify;
+  }
+  if (!bestName) {
+    bestName = phone;
+  }
+
+  let avatarUrl = existing?.avatarUrl;
+  if (sock && jid) {
+    try {
+      avatarUrl = await sock.profilePictureUrl(jid, 'preview').catch(() => undefined);
+    } catch {}
+  }
+
+  const record: SyncedWaContact = {
+    id: key,
+    jid,
+    lid: lidJid || existing?.lid,
+    phone,
+    name: bestName,
+    notify: candidateNotify || existing?.notify,
+    avatarUrl: avatarUrl || existing?.avatarUrl,
+    source:
+      existing?.source === 'agenda' || input.source === 'agenda'
+        ? 'agenda'
+        : input.source,
+    updatedAt: Date.now(),
+  };
+
+  contactsStore.set(key, record);
+  schedulePersistContacts();
+  return record;
+}
+
+async function ingestBaileysContacts(
+  contacts: Partial<BaileysContact>[],
+  source: 'agenda' | 'chat' = 'agenda'
+): Promise<void> {
+  for (const ct of contacts) {
+    if (!ct) continue;
+    await upsertContactRecord({
+      id: ct.id,
+      lid: ct.lid,
+      phoneNumber: ct.phoneNumber,
+      name: ct.name,
+      verifiedName: ct.verifiedName,
+      notify: ct.notify,
+      source,
+    });
+  }
+}
+
+function getSortedContactsList(searchQuery = '', limit = 300): SyncedWaContact[] {
+  const q = searchQuery.trim().toLowerCase();
+  const all = Array.from(contactsStore.values()).filter((ct) => {
+    // Only return contacts with resolved phone numbers (avoid exposing raw 15-digit LIDs as contacts)
+    if (ct.id.startsWith('lid:')) return false;
+    if (!q) return true;
+    return (
+      ct.name.toLowerCase().includes(q) ||
+      ct.phone.toLowerCase().includes(q) ||
+      ct.id.includes(q.replace(/\D/g, '') || q)
+    );
+  });
+
+  all.sort((a, b) => {
+    const aHasRealName = !isPlaceholderName(a.name, a.phone);
+    const bHasRealName = !isPlaceholderName(b.name, b.phone);
+    if (aHasRealName !== bHasRealName) return aHasRealName ? -1 : 1;
+    return a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' });
+  });
+
+  return all.slice(0, limit);
+}
+
+function buildBrazilianPhoneCandidates(rawPhone: string): string[] {
+  const digits = rawPhone.replace(/\D/g, '');
+  if (digits.length < 10 || digits.length > 15) return [];
+
+  const normalized =
+    digits.length === 10 || digits.length === 11 ? `55${digits}` : digits;
+
+  const candidates = new Set<string>([normalized]);
+
+  // Brazil (+55): mobile numbers can be registered in WhatsApp with 12 digits (without 9) or 13 digits (with 9)
+  if (
+    normalized.startsWith('55') &&
+    normalized.length === 13 &&
+    normalized[4] === '9'
+  ) {
+    const withoutNine = normalized.slice(0, 4) + normalized.slice(5);
+    candidates.add(withoutNine);
+  } else if (
+    normalized.startsWith('55') &&
+    normalized.length === 12 &&
+    /^[6-9]$/.test(normalized[4])
+  ) {
+    const withNine = `${normalized.slice(0, 4)}9${normalized.slice(4)}`;
+    candidates.add(withNine);
+  }
+
+  return Array.from(candidates);
+}
+
+async function resolveSendTargetJid(
+  activeSock: WASocket,
+  rawPhone: string,
+  rawJid?: string
+): Promise<{ jid: string; phone: string } | null> {
+  // 1. If a valid JID was explicitly passed (e.g. replying to an existing contact)
+  if (rawJid && isValidTargetJid(rawJid)) {
+    if (rawJid.endsWith('@lid')) {
+      const resolved = await resolvePhoneFromJid(rawJid, null, activeSock);
+      if (resolved.pnJid) {
+        return { jid: resolved.pnJid, phone: resolved.phone };
+      }
+      return { jid: rawJid, phone: resolved.phone };
+    }
+
+    const candidates = buildBrazilianPhoneCandidates(extractDigits(rawJid));
+    if (candidates.length > 0) {
+      try {
+        const results = await activeSock.onWhatsApp(...candidates);
+        const matched = results?.find((r) => Boolean(r?.exists) && typeof r.jid === 'string');
+        if (matched?.jid) {
+          return { jid: matched.jid, phone: formatBrPhone(matched.jid) };
+        }
+      } catch {
+        // Fall back to direct JID if onWhatsApp query fails transiently
+      }
+    }
+    return { jid: rawJid, phone: formatBrPhone(rawJid) };
+  }
+
+  // 2. Phone number entered manually: verify exact registered JID (12 vs 13 digits in Brazil)
+  const candidates = buildBrazilianPhoneCandidates(rawPhone);
+  if (candidates.length === 0) return null;
+
+  const results = await activeSock.onWhatsApp(...candidates);
+  const matched = results?.find((r) => Boolean(r?.exists) && typeof r.jid === 'string');
+  if (matched?.jid) {
+    return { jid: matched.jid, phone: formatBrPhone(matched.jid) };
+  }
+
+  return null;
+}
+
+async function triggerAppStateContactSync(
+  activeSock: WASocket,
+  forceFullSnapshot = false
+): Promise<void> {
+  try {
+    if (forceFullSnapshot) {
+      await activeSock.authState.keys.set({
+        'app-state-sync-version': {
+          critical_unblock_low: null,
+        },
+      });
+    }
+    await activeSock.resyncAppState(
+      ['critical_unblock_low', 'regular_high', 'regular'],
+      true
+    );
+  } catch (err) {
+    console.error('[Baileys] App state contact sync warning:', err);
+  }
+
+  // Upgrade any lid-only entries using local reverse mappings
+  for (const [key, ct] of Array.from(contactsStore.entries())) {
+    if (key.startsWith('lid:') && ct.lid) {
+      await resolvePhoneFromJid(ct.lid, null, activeSock);
+    }
+  }
+}
+
+function clearReconnectTimer(): void {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+let persistAuthPgTimer: ReturnType<typeof setTimeout> | null = null;
+
+async function restoreAuthDirFromPostgres(): Promise<boolean> {
+  if (!isPostgresReady()) return false;
+  try {
+    const rec = await pgGetRecord<{ files?: Record<string, string> }>(PG_AUTH_KEY);
+    const files = rec?.payload?.files;
+    if (!files || typeof files !== 'object') return false;
+    const entries = Object.entries(files);
+    if (entries.length === 0) return false;
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    for (const [fileName, content] of entries) {
+      if (
+        !fileName ||
+        fileName.includes('..') ||
+        fileName.includes('/') ||
+        fileName.includes('\\')
+      ) {
+        continue;
+      }
+      if (typeof content === 'string') {
+        fs.writeFileSync(path.join(AUTH_DIR, fileName), content, 'utf8');
+      }
+    }
+    return fs.existsSync(path.join(AUTH_DIR, 'creds.json'));
+  } catch (err) {
+    console.error('[Baileys] Failed to restore auth state from PostgreSQL:', err);
+    return false;
+  }
+}
+
+function schedulePersistAuthDirToPostgres(): void {
+  if (!isPostgresReady()) return;
+  if (persistAuthPgTimer) clearTimeout(persistAuthPgTimer);
+  persistAuthPgTimer = setTimeout(async () => {
+    persistAuthPgTimer = null;
+    try {
+      if (!fs.existsSync(AUTH_DIR)) return;
+      const fileNames = fs.readdirSync(AUTH_DIR);
+      const files: Record<string, string> = {};
+      for (const name of fileNames) {
+        if (!name.endsWith('.json')) continue;
+        const fullPath = path.join(AUTH_DIR, name);
+        const stat = fs.statSync(fullPath);
+        if (stat.isFile() && stat.size < 512_000) {
+          files[name] = fs.readFileSync(fullPath, 'utf8');
+        }
+      }
+      if (Object.keys(files).length > 0) {
+        await pgSetRecord(PG_AUTH_KEY, { files }, Date.now());
+      }
+    } catch (err) {
+      console.error('[Baileys] Failed to persist auth state to PostgreSQL:', err);
+    }
+  }, 1200);
+}
+
+function removeAuthDir(): void {
+  try {
+    if (persistAuthPgTimer) {
+      clearTimeout(persistAuthPgTimer);
+      persistAuthPgTimer = null;
+    }
+    if (fs.existsSync(AUTH_DIR)) {
+      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    }
+    if (isPostgresReady()) {
+      void pgSetRecord(PG_AUTH_KEY, { files: {} }, Date.now());
+    }
+  } catch (err) {
+    console.error('[Baileys] Failed to clean auth directory:', err);
+  }
+}
+
+function removeDataDir(): void {
+  try {
+    if (fs.existsSync(CONTACTS_FILE)) {
+      fs.rmSync(CONTACTS_FILE, { force: true });
+    }
+    if (fs.existsSync(FOLLOWUPS_FILE)) {
+      fs.rmSync(FOLLOWUPS_FILE, { force: true });
+    }
+  } catch (err) {
+    console.error('[Baileys] Failed to clean session data files:', err);
+  }
+}
+
+function closeActiveSocket(): void {
+  if (!sock) return;
+  const oldSock = sock;
+  sock = null;
+  try {
+    oldSock.ev.removeAllListeners('connection.update');
+    oldSock.ev.removeAllListeners('creds.update');
+    oldSock.ev.removeAllListeners('messages.upsert');
+    oldSock.ev.removeAllListeners('messaging-history.set');
+    oldSock.ev.removeAllListeners('contacts.upsert');
+    oldSock.ev.removeAllListeners('contacts.update');
+    oldSock.ev.removeAllListeners('chats.upsert');
+    oldSock.ev.removeAllListeners('lid-mapping.update');
+    oldSock.end(undefined);
+  } catch {
+    // Ignore close errors
+  }
+}
+
+async function processAndQueueMessage(msg: any, socket: WASocket): Promise<void> {
+  const rawRemoteJid = msg.key?.remoteJid || '';
+  if (!isIndividualJid(rawRemoteJid)) return;
+
+  const resolved = await resolvePhoneFromJid(
+    rawRemoteJid,
+    msg.key?.remoteJidAlt,
+    socket
+  );
+
+  const syncedContact = await upsertContactRecord({
+    id: resolved.pnJid || rawRemoteJid,
+    lid: resolved.lidJid,
+    phoneNumber: resolved.pnDigits || undefined,
+    notify: !msg.key?.fromMe ? msg.pushName || undefined : undefined,
+    source: 'mensagem',
+  });
+
+  if (!msg.message || msg.key?.fromMe) return;
+
+  const details = await extractMessageDetails(msg, socket);
+  if (!details.text) return;
+
+  const displayName =
+    syncedContact?.name && !isPlaceholderName(syncedContact.name, resolved.phone)
+      ? syncedContact.name
+      : msg.pushName || resolved.phone;
+
+  const msgTimestamp = typeof msg.messageTimestamp === 'number'
+    ? msg.messageTimestamp * 1000
+    : Date.now();
+
+  const item: IncomingWaMessage = {
+    id: msg.key?.id || `wa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    remoteJid: resolved.pnJid || rawRemoteJid,
+    replyJid: resolved.replyJid,
+    lidJid: resolved.lidJid,
+    phone: resolved.phone,
+    pushName: displayName,
+    text: details.text,
+    type: details.type,
+    mediaUrl: details.mediaUrl,
+    duration: details.duration,
+    fileName: details.fileName,
+    timestamp: msgTimestamp,
+  };
+
+  if (!incomingQueue.some((i) => i.id === item.id)) {
+    incomingQueue.push(item);
+    if (incomingQueue.length > 500) {
+      incomingQueue.shift();
+    }
+  }
+  state.messagesToday += 1;
+  state.lastSync = formatNowBr();
+}
+
+async function extractMessageDetails(
+  msg: any,
+  sockInstance: WASocket
+): Promise<{
+  type: 'text' | 'image' | 'video' | 'audio' | 'pdf';
+  text: string;
+  mediaUrl?: string;
+  duration?: string;
+  fileName?: string;
+}> {
+  let message = msg.message;
+  if (!message) return { type: 'text', text: '' };
+
+  // Recursively unwrap common Baileys envelope wrappers (ephemeral, viewOnce, etc.)
+  let depth = 0;
+  while (depth < 6 && message) {
+    if (message.ephemeralMessage?.message) {
+      message = message.ephemeralMessage.message;
+    } else if (message.viewOnceMessage?.message) {
+      message = message.viewOnceMessage.message;
+    } else if (message.viewOnceMessageV2?.message) {
+      message = message.viewOnceMessageV2.message;
+    } else if (message.viewOnceMessageV2Extension?.message) {
+      message = message.viewOnceMessageV2Extension.message;
+    } else if (message.documentWithCaptionMessage?.message) {
+      message = message.documentWithCaptionMessage.message;
+    } else {
+      break;
+    }
+    depth++;
+  }
+
+  if (typeof message.conversation === 'string') {
+    return { type: 'text', text: message.conversation };
+  }
+  const ext = message.extendedTextMessage as { text?: string } | undefined;
+  if (ext?.text) {
+    return { type: 'text', text: ext.text };
+  }
+
+  const safeReupload = (update: any) => {
+    if (sockInstance && typeof sockInstance.updateMediaMessage === 'function') {
+      return sockInstance.updateMediaMessage(update);
+    }
+    return Promise.reject(new Error('Socket unavailable for reupload'));
+  };
+
+  const img = message.imageMessage as any;
+  if (img) {
+    const caption = img.caption || '';
+    let mediaUrl: string | undefined;
+    try {
+      const buffer = await downloadMediaMessage(
+        msg,
+        'buffer',
+        {},
+        { logger, reuploadRequest: safeReupload }
+      );
+      const mime = img.mimetype || 'image/jpeg';
+      mediaUrl = `data:${mime};base64,${buffer.toString('base64')}`;
+    } catch (err) {
+      console.error('[Baileys] Error downloading image media:', err);
+    }
+    return {
+      type: 'image',
+      text: caption ? `[Imagem] ${caption}` : '[Imagem recebida]',
+      mediaUrl,
+    };
+  }
+
+  const vid = message.videoMessage as any;
+  if (vid) {
+    const caption = vid.caption || '';
+    let mediaUrl: string | undefined;
+    try {
+      const buffer = await downloadMediaMessage(
+        msg,
+        'buffer',
+        {},
+        { logger, reuploadRequest: safeReupload }
+      );
+      const mime = vid.mimetype || 'video/mp4';
+      mediaUrl = `data:${mime};base64,${buffer.toString('base64')}`;
+    } catch (err) {
+      console.error('[Baileys] Error downloading video media:', err);
+    }
+    const secs = vid.seconds;
+    const duration = secs ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}` : undefined;
+    return {
+      type: 'video',
+      text: caption ? `[Vídeo] ${caption}` : '[Vídeo recebido]',
+      mediaUrl,
+      duration,
+    };
+  }
+
+  const aud = message.audioMessage as any;
+  if (aud) {
+    let mediaUrl: string | undefined;
+    try {
+      const buffer = await downloadMediaMessage(
+        msg,
+        'buffer',
+        {},
+        { logger, reuploadRequest: safeReupload }
+      );
+      const mime = aud.mimetype || 'audio/ogg; codecs=opus';
+      mediaUrl = `data:${mime};base64,${buffer.toString('base64')}`;
+    } catch (err) {
+      console.error('[Baileys] Error downloading audio media:', err);
+    }
+    const secs = aud.seconds;
+    const duration = secs ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}` : '0:05';
+    return {
+      type: 'audio',
+      text: '[Áudio recebido]',
+      mediaUrl,
+      duration,
+    };
+  }
+
+  const doc = message.documentMessage as any;
+  if (doc) {
+    const fileName = doc.fileName || 'documento.pdf';
+    let mediaUrl: string | undefined;
+    try {
+      const buffer = await downloadMediaMessage(
+        msg,
+        'buffer',
+        {},
+        { logger, reuploadRequest: safeReupload }
+      );
+      const mime = doc.mimetype || 'application/pdf';
+      mediaUrl = `data:${mime};base64,${buffer.toString('base64')}`;
+    } catch (err) {
+      console.error('[Baileys] Error downloading document media:', err);
+    }
+    return {
+      type: 'pdf',
+      text: `[Arquivo] ${fileName}`,
+      mediaUrl,
+      fileName,
+    };
+  }
+
+  return { type: 'text', text: '' };
+}
+
+async function startBaileysSession(forceFresh = false): Promise<void> {
+  if (isStarting) return;
+  isStarting = true;
+  manualDisconnect = false;
+  clearReconnectTimer();
+
+  try {
+    closeActiveSocket();
+
+    if (forceFresh) {
+      removeAuthDir();
+      removeDataDir();
+      contactsStore.clear();
+      lidToPnMap.clear();
+      state.contactsCount = 0;
+      initialAppStateSynced = false;
+    }
+
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+
+    state.status = 'connecting';
+    state.lastError = null;
+    if (forceFresh) {
+      state.qrDataUrl = null;
+      state.qrUpdatedAt = null;
+      state.phoneNumber = null;
+      state.pushName = null;
+    }
+
+    const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+
+    let version: [number, number, number] | undefined;
+    try {
+      const latest = await fetchLatestBaileysVersion();
+      version = latest.version;
+    } catch {
+      version = undefined;
+    }
+
+    const socket = makeWASocket({
+      version,
+      logger,
+      auth: {
+        creds: authState.creds,
+        keys: makeCacheableSignalKeyStore(authState.keys, logger),
+      },
+      browser: Browsers.ubuntu('Laema CRM'),
+      syncFullHistory: true,
+      markOnlineOnConnect: true,
+      generateHighQualityLinkPreview: false,
+      connectTimeoutMs: 45_000,
+    });
+
+    sock = socket;
+
+    socket.ev.on('creds.update', async () => {
+      try {
+        await saveCreds();
+        schedulePersistAuthDirToPostgres();
+      } catch (err) {
+        console.error('[Baileys] Error saving creds:', err);
+      }
+    });
+
+    socket.ev.on('lid-mapping.update', ({ lid, pn }) => {
+      registerLidPnPair(lid, pn);
+    });
+
+    socket.ev.on('messaging-history.set', async ({ contacts, chats, messages, lidPnMappings }) => {
+      if (Array.isArray(lidPnMappings)) {
+        for (const pair of lidPnMappings) {
+          registerLidPnPair(pair.lid, pair.pn);
+        }
+      }
+      if (Array.isArray(contacts) && contacts.length > 0) {
+        await ingestBaileysContacts(contacts, 'agenda');
+      }
+      if (Array.isArray(chats) && chats.length > 0) {
+        for (const ch of chats) {
+          if (!ch?.id || !isIndividualJid(ch.id)) continue;
+          await upsertContactRecord({
+            id: ch.id,
+            name: ch.name || undefined,
+            source: 'chat',
+          });
+        }
+      }
+      if (Array.isArray(messages) && messages.length > 0) {
+        for (const m of messages) {
+          await processAndQueueMessage(m, socket);
+        }
+      }
+      state.lastSync = formatNowBr();
+      schedulePersistAuthDirToPostgres();
+    });
+
+    socket.ev.on('contacts.upsert', async (contacts) => {
+      await ingestBaileysContacts(contacts, 'agenda');
+      state.lastSync = formatNowBr();
+    });
+
+    socket.ev.on('contacts.update', async (updates) => {
+      await ingestBaileysContacts(updates, 'agenda');
+    });
+
+    socket.ev.on('chats.upsert', async (chats) => {
+      for (const ch of chats) {
+        if (!ch?.id || !isIndividualJid(ch.id)) continue;
+        await upsertContactRecord({
+          id: ch.id,
+          name: ch.name || undefined,
+          source: 'chat',
+        });
+      }
+    });
+
+    socket.ev.on('connection.update', async (update) => {
+      if (sock !== socket) return;
+
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        try {
+          const dataUrl = await QRCode.toDataURL(qr, {
+            width: 320,
+            margin: 2,
+            errorCorrectionLevel: 'M',
+            color: {
+              dark: '#0F172A',
+              light: '#FFFFFF',
+            },
+          });
+          state.status = 'qr';
+          state.qrDataUrl = dataUrl;
+          state.qrUpdatedAt = Date.now();
+          state.lastError = null;
+          reconnectAttempts = 0;
+        } catch (err) {
+          console.error('[Baileys] Failed to render QR Data URL:', err);
+          state.status = 'error';
+          state.lastError = 'Não foi possível renderizar a imagem do QR Code.';
+        }
+      }
+
+      if (connection === 'open') {
+        reconnectAttempts = 0;
+        state.status = 'connected';
+        state.qrDataUrl = null;
+        state.qrUpdatedAt = null;
+        state.lastError = null;
+        state.lastSync = formatNowBr();
+        schedulePersistAuthDirToPostgres();
+        if (socket.user?.id) {
+          const connectedPhone = formatBrPhone(socket.user.id);
+          if (lastOwnerPhone && lastOwnerPhone !== connectedPhone) {
+            // Connected a different WhatsApp number — clear old number's contacts!
+            contactsStore.clear();
+            lidToPnMap.clear();
+            state.contactsCount = 0;
+            initialAppStateSynced = false;
+            try {
+              if (fs.existsSync(CONTACTS_FILE)) {
+                fs.rmSync(CONTACTS_FILE, { force: true });
+              }
+            } catch {}
+          }
+          lastOwnerPhone = connectedPhone;
+          state.phoneNumber = connectedPhone;
+        }
+        if (socket.user?.name) {
+          state.pushName = socket.user.name;
+        }
+        state.deviceLabel = socket.user?.name
+          ? `${socket.user.name} · Baileys`
+          : 'WhatsApp Web (Baileys)';
+
+        // Automatically sync address book contacts once after connecting if store is empty
+        if (!initialAppStateSynced && contactsStore.size === 0) {
+          initialAppStateSynced = true;
+          setTimeout(() => {
+            if (sock === socket && state.status === 'connected') {
+              void triggerAppStateContactSync(socket, true);
+            }
+          }, 1500);
+        }
+
+        // Dispatch any scheduled follow-ups that became due while disconnected
+        setTimeout(() => {
+          if (sock === socket && state.status === 'connected') {
+            void processDueFollowUps();
+          }
+        }, 2000);
+      }
+
+      if (connection === 'close') {
+        const statusCode = (
+          lastDisconnect?.error as { output?: { statusCode?: number } } | undefined
+        )?.output?.statusCode;
+
+        if (manualDisconnect) {
+          state.status = 'disconnected';
+          state.qrDataUrl = null;
+          state.qrUpdatedAt = null;
+          return;
+        }
+
+        const isLoggedOut =
+          statusCode === DisconnectReason.loggedOut ||
+          statusCode === DisconnectReason.badSession;
+
+        const isRestartRequired = statusCode === DisconnectReason.restartRequired;
+
+        if (isLoggedOut) {
+          closeActiveSocket();
+          removeAuthDir();
+          removeDataDir();
+          contactsStore.clear();
+          lidToPnMap.clear();
+          state.status = 'disconnected';
+          state.qrDataUrl = null;
+          state.qrUpdatedAt = null;
+          state.phoneNumber = null;
+          state.pushName = null;
+          state.contactsCount = 0;
+          state.lastError =
+            'Sessão desconectada pelo aparelho. Gere um novo QR Code para reconectar.';
+          return;
+        }
+
+        if (isRestartRequired) {
+          state.status = 'connecting';
+          state.qrDataUrl = null;
+          reconnectAttempts = 0;
+          clearReconnectTimer();
+          reconnectTimer = setTimeout(() => {
+            void startBaileysSession(false);
+          }, 800);
+          return;
+        }
+
+        if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+          reconnectAttempts += 1;
+          state.status = 'connecting';
+          clearReconnectTimer();
+          const delayMs = Math.min(2000 * reconnectAttempts, 8000);
+          reconnectTimer = setTimeout(() => {
+            void startBaileysSession(false);
+          }, delayMs);
+        } else {
+          state.status = 'error';
+          state.qrDataUrl = null;
+          state.lastError =
+            'Não foi possível manter a conexão com os servidores do WhatsApp. Clique em "Gerar QR Code" para tentar novamente.';
+        }
+      }
+    });
+
+    socket.ev.on('messages.upsert', async ({ messages, type }) => {
+      for (const msg of messages) {
+        await processAndQueueMessage(msg, socket);
+      }
+    });
+  } catch (err) {
+    console.error('[Baileys] Startup error:', err);
+    state.status = 'error';
+    state.qrDataUrl = null;
+    state.lastError =
+      err instanceof Error
+        ? `Falha ao iniciar Baileys: ${err.message}`
+        : 'Falha ao iniciar conexão Baileys.';
+  } finally {
+    isStarting = false;
+  }
+}
+
+async function disconnectBaileysSession(): Promise<void> {
+  manualDisconnect = true;
+  clearReconnectTimer();
+
+  const currentSock = sock;
+  if (currentSock) {
+    try {
+      await currentSock.logout();
+    } catch {
+      // Socket might already be closed
+    }
+  }
+  closeActiveSocket();
+  removeAuthDir();
+  removeDataDir();
+  contactsStore.clear();
+  lidToPnMap.clear();
+  scheduledFollowUps.clear();
+  incomingQueue.length = 0;
+  initialAppStateSynced = false;
+
+  state.status = 'disconnected';
+  state.qrDataUrl = null;
+  state.qrUpdatedAt = null;
+  state.phoneNumber = null;
+  state.pushName = null;
+  state.contactsCount = 0;
+  state.lastError = null;
+  reconnectAttempts = 0;
+}
+
+  return {
+    companyId: paths.companyId,
+    paths,
+    get sock() {
+      return sock;
+    },
+    set sock(val: WASocket | null) {
+      sock = val;
+    },
+    state,
+    contactsStore,
+    lidToPnMap,
+    scheduledFollowUps,
+    incomingQueue,
+    set initialAppStateSynced(val: boolean) {
+      initialAppStateSynced = val;
+    },
+    formatNowBr,
+    extractDigits,
+    isValidTargetJid,
+    restoreAuthDirFromPostgres,
+    loadPersistedContacts,
+    loadPersistedFollowUps,
+    persistFollowUps,
+    processDueFollowUps,
+    schedulePersistContacts,
+    getSortedContactsList,
+    resolveSendTargetJid,
+    upsertContactRecord,
+    triggerAppStateContactSync,
+    startBaileysSession,
+    disconnectBaileysSession,
+  };
+}
+
+type WaTenantInstance = ReturnType<typeof createWaTenantInstance>;
+const waTenants = new Map<string, WaTenantInstance>();
+const waTenantInitPromises = new Map<string, Promise<WaTenantInstance>>();
+
+async function getOrInitWaTenant(rawCompanyId: string): Promise<WaTenantInstance> {
+  const companyId = sanitizeCompanyId(rawCompanyId);
+  const existing = waTenants.get(companyId);
+  if (existing) return existing;
+
+  const inflight = waTenantInitPromises.get(companyId);
+  if (inflight) return inflight;
+
+  const initPromise = (async () => {
+    const instance = createWaTenantInstance(companyId);
+    waTenants.set(companyId, instance);
+    if (!fs.existsSync(path.join(instance.paths.authDir, 'creds.json'))) {
+      await instance.restoreAuthDirFromPostgres();
+    }
+    await instance.loadPersistedContacts();
+    await instance.loadPersistedFollowUps();
+    return instance;
+  })();
+
+  waTenantInitPromises.set(companyId, initPromise);
+  try {
+    return await initPromise;
+  } finally {
+    waTenantInitPromises.delete(companyId);
+  }
+}
+
+// Same-origin + custom header guard for state-mutating POST routes
+function requireSameOriginClient(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  const customHeader = req.get('x-requested-with');
+  if (customHeader !== 'LaemaCRM') {
+    res.status(403).json({ error: 'Requisição não autorizada.' });
+    return;
+  }
+
+  const origin = req.get('origin');
+  const expectedHost = req.get('x-forwarded-host') || req.get('host');
+  if (origin && expectedHost) {
+    try {
+      const parsedOrigin = new URL(origin);
+      if (parsedOrigin.host !== expectedHost) {
+        res.status(403).json({ error: 'Origem inválida.' });
+        return;
+      }
+    } catch {
+      res.status(403).json({ error: 'Origem inválida.' });
+      return;
+    }
+  }
+  next();
+}
+
+async function bootstrap(): Promise<void> {
+  await initPostgresStore();
+  // Initialize default primary company tenant
+  await getOrInitWaTenant(DEFAULT_COMPANY_ID);
+
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(
+    express.json({
+      limit: '10mb',
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    })
+  );
+
+  // --- Shared Multi-Tenant Workspace Sync (Isolated per companyId in PostgreSQL & Disk) ---
+  app.get('/api/workspace', async (req: Request, res: Response) => {
+    const companyId = extractCompanyIdFromReq(req);
+    if (hasPostgresConfig() && !isPostgresReady()) {
+      await initPostgresStore();
+    }
+    const storageEngine = isPostgresReady() ? 'postgres' : 'disk';
+    const pgDiag = getPostgresDiagnostics();
+
+    try {
+      const rec = await loadCompanyWorkspaceRecord(companyId, BASE_AUTH_DIR, DATA_DIR);
+      res.json({
+        companyId,
+        workspace: rec.workspace,
+        config: rec.config,
+        updatedAt: rec.updatedAt,
+        configUpdatedAt: rec.configUpdatedAt,
+        storageEngine,
+        diagnostics: pgDiag,
+      });
+    } catch {
+      res.json({
+        companyId,
+        workspace: null,
+        config: null,
+        updatedAt: 0,
+        configUpdatedAt: 0,
+        storageEngine,
+        diagnostics: pgDiag,
+      });
+    }
+  });
+
+  app.post('/api/workspace', async (req: Request, res: Response) => {
+    const companyId = extractCompanyIdFromReq(req);
+    if (hasPostgresConfig() && !isPostgresReady()) {
+      await initPostgresStore();
+    }
+    const storageEngine = isPostgresReady() ? 'postgres' : 'disk';
+    try {
+      const body = req.body as
+        | {
+            companyId?: string;
+            workspace?: Record<string, unknown>;
+            config?: Record<string, unknown>;
+            updatedAt?: number;
+          }
+        | undefined;
+      if (
+        !body ||
+        ((!body.workspace || typeof body.workspace !== 'object') &&
+          (!body.config || typeof body.config !== 'object'))
+      ) {
+        res.status(400).json({ error: 'Payload inválido.' });
+        return;
+      }
+
+      const saved = await saveCompanyWorkspaceRecord(
+        companyId,
+        BASE_AUTH_DIR,
+        DATA_DIR,
+        body
+      );
+
+      res.json({
+        ok: true,
+        companyId,
+        updatedAt: saved.updatedAt,
+        storageEngine: isPostgresReady() && saved.pgSaved ? 'postgres' : storageEngine,
+        diagnostics: getPostgresDiagnostics(),
+      });
+    } catch {
+      res.status(500).json({ error: 'Falha ao salvar workspace no servidor.' });
+    }
+  });
+
+  app.get('/api/workspace/diagnostics', async (req: Request, res: Response) => {
+    const companyId = extractCompanyIdFromReq(req);
+    const paths = getCompanyStoragePaths(companyId, BASE_AUTH_DIR, DATA_DIR);
+    if (hasPostgresConfig() && !isPostgresReady()) {
+      await initPostgresStore();
+    }
+    const pgDiag = getPostgresDiagnostics();
+    let pgConfigUpdatedAt: number | null = null;
+    let pgWorkspaceUpdatedAt: number | null = null;
+    if (isPostgresReady()) {
+      const [cfgRec, wsRec] = await Promise.all([
+        pgGetRecord(paths.pgConfigKey),
+        pgGetRecord(paths.pgWorkspaceKey),
+      ]);
+      pgConfigUpdatedAt = cfgRec?.updatedAt || null;
+      pgWorkspaceUpdatedAt = wsRec?.updatedAt || null;
+    }
+    let diskExists = false;
+    let diskUpdatedAt: number | null = null;
+    try {
+      if (fs.existsSync(paths.workspaceFile)) {
+        diskExists = true;
+        const parsed = JSON.parse(fs.readFileSync(paths.workspaceFile, 'utf8'));
+        diskUpdatedAt = Number(parsed?.updatedAt) || null;
+      }
+    } catch {}
+
+    res.json({
+      companyId,
+      storageEngine: isPostgresReady() ? 'postgres' : 'disk',
+      postgres: {
+        ...pgDiag,
+        configUpdatedAt: pgConfigUpdatedAt,
+        workspaceUpdatedAt: pgWorkspaceUpdatedAt,
+      },
+      disk: {
+        exists: diskExists,
+        updatedAt: diskUpdatedAt,
+      },
+      serverTime: Date.now(),
+    });
+  });
+
+  app.post('/api/workspace/test-persistence', async (_req: Request, res: Response) => {
+    if (hasPostgresConfig() && !isPostgresReady()) {
+      await initPostgresStore();
+    }
+    const testTs = Date.now();
+    if (isPostgresReady()) {
+      const writeOk = await pgSetRecord(
+        'persistence_healthcheck',
+        { checkedAt: testTs, ok: true },
+        testTs
+      );
+      const readBack = await pgGetRecord<{ checkedAt?: number }>('persistence_healthcheck');
+      const verified = Boolean(writeOk && readBack?.payload?.checkedAt === testTs);
+      res.json({
+        ok: verified,
+        storageEngine: 'postgres',
+        message: verified
+          ? 'Gravação e leitura no PostgreSQL (Railway) confirmadas com sucesso! Seus dados estão 100% seguros contra novos deploys.'
+          : 'A conexão com o PostgreSQL existe, mas o teste de escrita/leitura falhou.',
+        diagnostics: getPostgresDiagnostics(),
+      });
+      return;
+    }
+
+    const pgDiag = getPostgresDiagnostics();
+    res.json({
+      ok: false,
+      storageEngine: 'disk',
+      message: pgDiag.hasEnvVar
+        ? `O banco PostgreSQL não pôde ser conectado (${pgDiag.lastError || 'erro de conexão'}). No momento o servidor está gravando apenas no disco temporário do container.`
+        : 'A variável DATABASE_URL não está vinculada a este serviço Node.js na Railway. Por isso o container usa disco temporário que zera a cada deploy. Vincule DATABASE_URL na Railway ou use o botão de Backup JSON abaixo.',
+      diagnostics: pgDiag,
+    });
+  });
+
+  // --- SaaS Multi-Tenant Super Admin & Smart Login routes ---
+  registerSaasRoutes(
+    app,
+    requireSameOriginClient,
+    DATA_DIR,
+    BASE_AUTH_DIR,
+    (companyId: string) => {
+      const t = waTenants.get(sanitizeCompanyId(companyId));
+      return {
+        connected: t?.state.status === 'connected',
+        phoneNumber: t?.state.phoneNumber || null,
+      };
+    },
+    async (companyId: string) => {
+      const t = waTenants.get(sanitizeCompanyId(companyId));
+      if (t) {
+        await t.disconnectBaileysSession();
+        waTenants.delete(sanitizeCompanyId(companyId));
+      }
+    }
+  );
+
+  // --- Meta (Instagram Direct & Facebook Messenger) routes ---
+  registerMetaRoutes(app, requireSameOriginClient, DATA_DIR);
+
+  // --- Isolated Multi-Tenant WhatsApp Baileys API routes (per companyId) ---
+  app.get('/api/whatsapp/status', async (req: Request, res: Response) => {
+    const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+    tenant.state.contactsCount = tenant.getSortedContactsList('', 5000).length;
+    res.json(tenant.state);
+  });
+
+  app.post(
+    '/api/whatsapp/connect',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const forceFresh = Boolean(
+        (req.body as { forceFresh?: unknown } | undefined)?.forceFresh
+      );
+      if (tenant.state.status === 'connected' && !forceFresh) {
+        res.json(tenant.state);
+        return;
+      }
+      void tenant.startBaileysSession(forceFresh);
+      res.json({
+        ...tenant.state,
+        status: tenant.state.status === 'qr' && !forceFresh ? 'qr' : 'connecting',
+      });
+    }
+  );
+
+  app.post(
+    '/api/whatsapp/disconnect',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      await tenant.disconnectBaileysSession();
+      res.json(tenant.state);
+    }
+  );
+
+  app.get('/api/whatsapp/contacts', async (req: Request, res: Response) => {
+    const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+    const qRaw = typeof req.query.q === 'string' ? req.query.q.slice(0, 80) : '';
+    const limitRaw =
+      typeof req.query.limit === 'string' && /^\d+$/.test(req.query.limit)
+        ? Math.min(Math.max(Number(req.query.limit), 1), 1000)
+        : 600;
+    const contacts = tenant.getSortedContactsList(qRaw, limitRaw);
+    const total = tenant.getSortedContactsList('', 5000).length;
+    res.json({ contacts, total });
+  });
+
+  app.post(
+    '/api/whatsapp/sync-contacts',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      if (!tenant.sock || tenant.state.status !== 'connected') {
+        res
+          .status(409)
+          .json({ error: 'WhatsApp não está conectado no momento.' });
+        return;
+      }
+
+      const resetFirst = Boolean(
+        (req.body as { resetFirst?: unknown } | undefined)?.resetFirst
+      );
+      if (resetFirst) {
+        tenant.contactsStore.clear();
+        tenant.lidToPnMap.clear();
+        tenant.state.contactsCount = 0;
+        tenant.initialAppStateSynced = false;
+        try {
+          if (fs.existsSync(tenant.paths.contactsFile)) {
+            fs.rmSync(tenant.paths.contactsFile, { force: true });
+          }
+        } catch {}
+      }
+
+      await tenant.triggerAppStateContactSync(tenant.sock, true);
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+
+      const contacts = tenant.getSortedContactsList('', 600);
+      const total = tenant.getSortedContactsList('', 5000).length;
+      tenant.state.contactsCount = total;
+      tenant.state.lastSync = tenant.formatNowBr();
+      tenant.schedulePersistContacts();
+      res.json({ ok: true, contacts, total });
+    }
+  );
+
+  app.post(
+    '/api/whatsapp/clear-contacts',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      tenant.contactsStore.clear();
+      tenant.lidToPnMap.clear();
+      tenant.state.contactsCount = 0;
+      tenant.initialAppStateSynced = false;
+      try {
+        if (fs.existsSync(tenant.paths.contactsFile)) {
+          fs.rmSync(tenant.paths.contactsFile, { force: true });
+        }
+        if (fs.existsSync(tenant.paths.workspaceFile)) {
+          const rawWs = fs.readFileSync(tenant.paths.workspaceFile, 'utf8');
+          const parsedWs = JSON.parse(rawWs);
+          if (parsedWs && parsedWs.workspace) {
+            parsedWs.workspace.contacts = [];
+            parsedWs.workspace.contactsResetEpoch =
+              Math.max(Number(parsedWs.workspace.contactsResetEpoch) || 2, 2) + 1;
+            parsedWs.updatedAt = Date.now();
+            fs.writeFileSync(
+              tenant.paths.workspaceFile,
+              JSON.stringify(parsedWs),
+              'utf8'
+            );
+          }
+        }
+      } catch {}
+
+      if (tenant.sock && tenant.state.status === 'connected') {
+        await tenant.triggerAppStateContactSync(tenant.sock, true);
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const contacts = tenant.getSortedContactsList('', 600);
+        const total = tenant.getSortedContactsList('', 5000).length;
+        tenant.state.contactsCount = total;
+        tenant.state.lastSync = tenant.formatNowBr();
+        tenant.schedulePersistContacts();
+        res.json({ ok: true, contacts, total, resynced: true });
+        return;
+      }
+
+      res.json({ ok: true, contacts: [], total: 0, resynced: false });
+    }
+  );
+
+  app.post(
+    '/api/whatsapp/sync-chats',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      if (!tenant.sock || tenant.state.status !== 'connected') {
+        return res
+          .status(409)
+          .json({ error: 'WhatsApp não está conectado no momento.' });
+      }
+      try {
+        if (typeof tenant.sock.resyncAppState === 'function') {
+          await tenant.sock.resyncAppState(
+            [
+              'critical_block',
+              'critical_unblock_low',
+              'regular_high',
+              'regular_low',
+              'regular',
+            ],
+            true
+          ).catch(() => {});
+        }
+        await tenant.triggerAppStateContactSync(tenant.sock, true);
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const contacts = tenant.getSortedContactsList('', 600);
+        tenant.state.lastSync = tenant.formatNowBr();
+        res.json({
+          ok: true,
+          totalContacts: contacts.length,
+          message: 'Conversas e histórico antigos sincronizados com sucesso!',
+        });
+      } catch (err: any) {
+        res.status(500).json({
+          ok: false,
+          error: err?.message || 'Falha ao sincronizar conversas antigas.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/whatsapp/restart',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      try {
+        if (tenant.sock) {
+          try {
+            tenant.sock.end(undefined);
+          } catch {}
+          tenant.sock = null;
+        }
+        tenant.state.status = 'connecting';
+        tenant.state.lastError = null;
+        tenant.startBaileysSession(false).catch(() => {});
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        res.json({
+          ok: true,
+          status: tenant.state.status,
+          message: 'Reiniciando sessão do WhatsApp...',
+        });
+      } catch (err: any) {
+        res.status(500).json({
+          ok: false,
+          error: err?.message || 'Erro ao reiniciar sessão.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/whatsapp/send',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      if (!tenant.sock || tenant.state.status !== 'connected') {
+        res
+          .status(409)
+          .json({ error: 'WhatsApp não está conectado no momento.' });
+        return;
+      }
+
+      const body = req.body as
+        | { phone?: unknown; jid?: unknown; text?: unknown; dedupeKey?: unknown }
+        | undefined;
+      const rawPhone = typeof body?.phone === 'string' ? body.phone.trim() : '';
+      const rawJid = typeof body?.jid === 'string' ? body.jid.trim() : '';
+      const rawText = typeof body?.text === 'string' ? body.text.trim() : '';
+      const dedupeKey = typeof body?.dedupeKey === 'string' ? body.dedupeKey.trim() : '';
+
+      if (dedupeKey) {
+        const scopedDedupeKey = `${tenant.companyId}:${dedupeKey}`;
+        const now = Date.now();
+        const recentMap: Map<string, number> =
+          (globalThis as unknown as { __laemaSendDedupe?: Map<string, number> })
+            .__laemaSendDedupe || new Map<string, number>();
+        (globalThis as unknown as { __laemaSendDedupe?: Map<string, number> }).__laemaSendDedupe =
+          recentMap;
+
+        for (const [k, ts] of recentMap.entries()) {
+          if (now - ts > 120_000) recentMap.delete(k);
+        }
+        if (recentMap.has(scopedDedupeKey)) {
+          res.json({ ok: true, deduplicated: true, sentAt: now });
+          return;
+        }
+        recentMap.set(scopedDedupeKey, now);
+      }
+
+      if (rawJid && !tenant.isValidTargetJid(rawJid)) {
+        res.status(400).json({ error: 'Identificador JID inválido.' });
+        return;
+      }
+
+      const digits = rawPhone.replace(/\D/g, '');
+      if (!rawJid && (digits.length < 10 || digits.length > 15)) {
+        res.status(400).json({ error: 'Número de telefone inválido. Informe DDD + número.' });
+        return;
+      }
+
+      if (!rawText || rawText.length > 4096) {
+        res
+          .status(400)
+          .json({ error: 'A mensagem deve ter entre 1 e 4096 caracteres.' });
+        return;
+      }
+
+      try {
+        const resolvedTarget = await tenant.resolveSendTargetJid(
+          tenant.sock,
+          rawPhone,
+          rawJid
+        );
+        if (!resolvedTarget) {
+          res.status(404).json({
+            error:
+              'Número não encontrado no WhatsApp. Verifique o DDD e o número informado.',
+          });
+          return;
+        }
+
+        await tenant.sock.sendMessage(resolvedTarget.jid, { text: rawText });
+        await tenant.upsertContactRecord({
+          id: resolvedTarget.jid,
+          source: 'mensagem',
+        });
+
+        tenant.state.messagesToday += 1;
+        tenant.state.lastSync = tenant.formatNowBr();
+        res.json({
+          ok: true,
+          jid: resolvedTarget.jid,
+          phone: resolvedTarget.phone,
+          sentAt: Date.now(),
+        });
+      } catch (err) {
+        console.error('[Baileys] Error sending message:', err);
+        res.status(502).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Erro ao enviar mensagem via WhatsApp.',
+        });
+      }
+    }
+  );
+
+  app.get('/api/whatsapp/incoming', async (req: Request, res: Response) => {
+    const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+    const sinceRaw = req.query.since;
+    const since =
+      typeof sinceRaw === 'string' && /^\d+$/.test(sinceRaw)
+        ? Number(sinceRaw)
+        : 0;
+    const messages = tenant.incomingQueue.filter((m) => m.timestamp > since);
+    res.json({ messages });
+  });
+
+  // --- Automated Follow-Ups Scheduler API (Isolated per companyId) ---
+  app.get('/api/whatsapp/followups', async (req: Request, res: Response) => {
+    const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+    const jobs = Array.from(tenant.scheduledFollowUps.values()).sort(
+      (a, b) => b.updatedAt - a.updatedAt
+    );
+    res.json({ jobs });
+  });
+
+  app.post(
+    '/api/whatsapp/followups/schedule',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const body = req.body as
+        | {
+            id?: unknown;
+            contactId?: unknown;
+            contactName?: unknown;
+            phone?: unknown;
+            jid?: unknown;
+            message?: unknown;
+            scheduledAt?: unknown;
+          }
+        | undefined;
+
+      const id = typeof body?.id === 'string' ? body.id.trim() : '';
+      const contactId =
+        typeof body?.contactId === 'string' ? body.contactId.trim().slice(0, 100) : '';
+      const contactName =
+        typeof body?.contactName === 'string'
+          ? body.contactName.trim().slice(0, 140)
+          : '';
+      const phone = typeof body?.phone === 'string' ? body.phone.trim() : '';
+      const jid = typeof body?.jid === 'string' ? body.jid.trim() : '';
+      const message = typeof body?.message === 'string' ? body.message.trim() : '';
+      const scheduledAt =
+        typeof body?.scheduledAt === 'number' && Number.isFinite(body.scheduledAt)
+          ? body.scheduledAt
+          : NaN;
+
+      if (!/^[a-zA-Z0-9_-]{3,80}$/.test(id)) {
+        res.status(400).json({ error: 'ID de follow-up inválido.' });
+        return;
+      }
+      if (jid && !tenant.isValidTargetJid(jid)) {
+        res.status(400).json({ error: 'Identificador JID inválido.' });
+        return;
+      }
+      const digits = phone.replace(/\D/g, '');
+      if (!jid && (digits.length < 10 || digits.length > 15)) {
+        res.status(400).json({
+          error: 'Contato sem número de WhatsApp válido para envio automático.',
+        });
+        return;
+      }
+      if (!message || message.length > 4096) {
+        res.status(400).json({
+          error: 'A mensagem do follow-up deve ter entre 1 e 4096 caracteres.',
+        });
+        return;
+      }
+      if (!Number.isFinite(scheduledAt) || scheduledAt <= 0) {
+        res.status(400).json({ error: 'Data/horário de agendamento inválido.' });
+        return;
+      }
+
+      const existing = tenant.scheduledFollowUps.get(id);
+      if (
+        existing &&
+        existing.status === 'sent' &&
+        existing.scheduledAt === scheduledAt &&
+        existing.message === message
+      ) {
+        res.json({ ok: true, job: existing });
+        return;
+      }
+
+      const job: ScheduledFollowUpJob = {
+        id,
+        contactId,
+        contactName: contactName || phone,
+        phone,
+        jid: jid || undefined,
+        message,
+        scheduledAt,
+        status: 'pending',
+        updatedAt: Date.now(),
+      };
+
+      tenant.scheduledFollowUps.set(id, job);
+      tenant.persistFollowUps();
+
+      if (job.scheduledAt <= Date.now()) {
+        void tenant.processDueFollowUps();
+      }
+
+      res.json({ ok: true, job });
+    }
+  );
+
+  app.delete(
+    '/api/whatsapp/followups/:id',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+      if (!/^[a-zA-Z0-9_-]{3,80}$/.test(id)) {
+        res.status(400).json({ error: 'ID de follow-up inválido.' });
+        return;
+      }
+      tenant.scheduledFollowUps.delete(id);
+      tenant.persistFollowUps();
+      res.json({ ok: true });
+    }
+  );
+
+  // Run automated follow-up dispatcher every 10 seconds across all active company tenants
+  setInterval(() => {
+    for (const tenant of waTenants.values()) {
+      void tenant.processDueFollowUps();
+    }
+  }, 10_000);
+
+  // Mount Vite dev server in development or static dist in production
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[Laema CRM SaaS Multi-Tenant] Server running on http://0.0.0.0:${PORT}`);
+    // Auto-resume existing Baileys sessions for all registered companies that have creds.json persisted
+    void (async () => {
+      try {
+        const registry = await loadSaasRegistry(DATA_DIR);
+        for (const comp of registry) {
+          const tenant = await getOrInitWaTenant(comp.id);
+          if (fs.existsSync(path.join(tenant.paths.authDir, 'creds.json'))) {
+            void tenant.startBaileysSession(false);
+          }
+        }
+      } catch (err) {
+        console.error('[Baileys Multi-Tenant] Startup auto-resume warning:', err);
+      }
+    })();
+  });
+}
+
+void bootstrap();
+

@@ -1,0 +1,966 @@
+import type { Express, Request, Response, NextFunction } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { INITIAL_COMPANY } from '../src/data/seedData.ts';
+import type {
+  CompanyNiche,
+  CompanyWorkspace,
+  SaasCompanyStatus,
+  SaasCompanySummary,
+  SaasPlanId,
+  TeamUser,
+} from '../src/types/crm.ts';
+import {
+  DEFAULT_CLOSING_REASONS,
+  DEFAULT_MASTER_SECTIONS,
+} from '../src/types/crm.ts';
+import {
+  hasPostgresConfig,
+  initPostgresStore,
+  isPostgresReady,
+  pgDeleteRecord,
+  pgGetRecord,
+  pgSetRecord,
+} from './postgresStore.ts';
+
+export const DEFAULT_COMPANY_ID = 'dedetimax';
+const SAAS_REGISTRY_PG_KEY = 'saas_companies_registry';
+
+export function sanitizeCompanyId(raw?: unknown): string {
+  if (typeof raw !== 'string') return DEFAULT_COMPANY_ID;
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  if (cleaned.length < 2 || cleaned.length > 64) return DEFAULT_COMPANY_ID;
+  return cleaned;
+}
+
+export function extractCompanyIdFromReq(req: Request): string {
+  const fromHeader = req.get('x-company-id');
+  if (fromHeader && fromHeader.trim()) {
+    return sanitizeCompanyId(fromHeader);
+  }
+  const fromQuery = req.query?.companyId;
+  if (typeof fromQuery === 'string' && fromQuery.trim()) {
+    return sanitizeCompanyId(fromQuery);
+  }
+  const body = req.body as { companyId?: unknown; workspace?: { id?: unknown } } | undefined;
+  if (typeof body?.companyId === 'string' && body.companyId.trim()) {
+    return sanitizeCompanyId(body.companyId);
+  }
+  if (typeof body?.workspace?.id === 'string' && body.workspace.id.trim()) {
+    return sanitizeCompanyId(body.workspace.id);
+  }
+  return DEFAULT_COMPANY_ID;
+}
+
+export interface CompanyStoragePaths {
+  companyId: string;
+  authDir: string;
+  contactsFile: string;
+  followupsFile: string;
+  workspaceFile: string;
+  pgAuthKey: string;
+  pgContactsKey: string;
+  pgFollowupsKey: string;
+  pgWorkspaceKey: string;
+  pgConfigKey: string;
+}
+
+export function getCompanyStoragePaths(
+  rawCompanyId: string,
+  authBaseDir: string,
+  dataBaseDir: string
+): CompanyStoragePaths {
+  const companyId = sanitizeCompanyId(rawCompanyId);
+  const isDefault = companyId === DEFAULT_COMPANY_ID;
+  return {
+    companyId,
+    authDir: isDefault ? authBaseDir : path.join(authBaseDir, 'tenants', companyId),
+    contactsFile: isDefault
+      ? path.join(dataBaseDir, 'contacts.json')
+      : path.join(dataBaseDir, `contacts_${companyId}.json`),
+    followupsFile: isDefault
+      ? path.join(dataBaseDir, 'scheduled_followups.json')
+      : path.join(dataBaseDir, `scheduled_followups_${companyId}.json`),
+    workspaceFile: isDefault
+      ? path.join(dataBaseDir, 'workspace.json')
+      : path.join(dataBaseDir, `workspace_${companyId}.json`),
+    pgAuthKey: isDefault ? 'wa_baileys_auth' : `wa_baileys_auth:${companyId}`,
+    pgContactsKey: isDefault ? 'wa_contacts' : `wa_contacts:${companyId}`,
+    pgFollowupsKey: isDefault ? 'wa_followups' : `wa_followups:${companyId}`,
+    pgWorkspaceKey: isDefault ? 'company_workspace' : `company_workspace:${companyId}`,
+    pgConfigKey: isDefault ? 'company_config' : `company_config:${companyId}`,
+  };
+}
+
+export async function loadCompanyWorkspaceRecord(
+  rawCompanyId: string,
+  authBaseDir: string,
+  dataBaseDir: string
+): Promise<{
+  workspace: Record<string, unknown> | null;
+  config: Record<string, unknown> | null;
+  updatedAt: number;
+  configUpdatedAt: number;
+}> {
+  const paths = getCompanyStoragePaths(rawCompanyId, authBaseDir, dataBaseDir);
+  if (hasPostgresConfig() && !isPostgresReady()) {
+    await initPostgresStore();
+  }
+
+  if (isPostgresReady()) {
+    const [wsRec, cfgRec] = await Promise.all([
+      pgGetRecord<Record<string, unknown>>(paths.pgWorkspaceKey),
+      pgGetRecord<Record<string, unknown>>(paths.pgConfigKey),
+    ]);
+
+    if (wsRec?.payload || cfgRec?.payload) {
+      const mergedWorkspace = wsRec?.payload
+        ? {
+            ...wsRec.payload,
+            ...(cfgRec?.payload || {}),
+            id: paths.companyId,
+          }
+        : cfgRec?.payload
+        ? { ...cfgRec.payload, id: paths.companyId }
+        : null;
+      const updatedAt = Math.max(wsRec?.updatedAt || 0, cfgRec?.updatedAt || 0);
+      return {
+        workspace: mergedWorkspace,
+        config: cfgRec?.payload || null,
+        updatedAt,
+        configUpdatedAt: cfgRec?.updatedAt || updatedAt,
+      };
+    }
+  }
+
+  if (fs.existsSync(paths.workspaceFile)) {
+    try {
+      const raw = fs.readFileSync(paths.workspaceFile, 'utf8');
+      const parsed = JSON.parse(raw) as {
+        workspace?: Record<string, unknown> | null;
+        config?: Record<string, unknown> | null;
+        updatedAt?: number;
+        configUpdatedAt?: number;
+      };
+      const ws = parsed.workspace
+        ? { ...parsed.workspace, ...(parsed.config || {}), id: paths.companyId }
+        : null;
+      return {
+        workspace: ws,
+        config: parsed.config || null,
+        updatedAt: Number(parsed.updatedAt) || 0,
+        configUpdatedAt: Number(parsed.configUpdatedAt) || Number(parsed.updatedAt) || 0,
+      };
+    } catch {
+      // Ignore parse error
+    }
+  }
+
+  return {
+    workspace: null,
+    config: null,
+    updatedAt: 0,
+    configUpdatedAt: 0,
+  };
+}
+
+export async function saveCompanyWorkspaceRecord(
+  rawCompanyId: string,
+  authBaseDir: string,
+  dataBaseDir: string,
+  body: {
+    workspace?: Record<string, unknown>;
+    config?: Record<string, unknown>;
+    updatedAt?: number;
+  }
+): Promise<{ ok: boolean; pgSaved: boolean; updatedAt: number }> {
+  const paths = getCompanyStoragePaths(rawCompanyId, authBaseDir, dataBaseDir);
+  if (hasPostgresConfig() && !isPostgresReady()) {
+    await initPostgresStore();
+  }
+  const updatedAt = typeof body.updatedAt === 'number' ? body.updatedAt : Date.now();
+
+  const normalizedConfig =
+    body.config && typeof body.config === 'object' ? { ...body.config } : undefined;
+  const normalizedWorkspace =
+    body.workspace && typeof body.workspace === 'object'
+      ? { ...body.workspace, id: paths.companyId }
+      : undefined;
+
+  let pgSaved = false;
+  if (isPostgresReady()) {
+    const results: boolean[] = [];
+    if (normalizedConfig) {
+      results.push(await pgSetRecord(paths.pgConfigKey, normalizedConfig, updatedAt));
+    }
+    if (normalizedWorkspace) {
+      results.push(await pgSetRecord(paths.pgWorkspaceKey, normalizedWorkspace, updatedAt));
+    }
+    pgSaved = results.length > 0 && results.every(Boolean);
+  }
+
+  try {
+    fs.mkdirSync(dataBaseDir, { recursive: true });
+    let existingDisk: {
+      workspace?: Record<string, unknown> | null;
+      config?: Record<string, unknown> | null;
+      updatedAt?: number;
+      configUpdatedAt?: number;
+    } = {};
+    if (fs.existsSync(paths.workspaceFile)) {
+      try {
+        existingDisk = JSON.parse(fs.readFileSync(paths.workspaceFile, 'utf8'));
+      } catch {}
+    }
+    const nextConfig = normalizedConfig || existingDisk.config || null;
+    const nextWorkspace = normalizedWorkspace
+      ? { ...normalizedWorkspace, ...(nextConfig || {}), id: paths.companyId }
+      : existingDisk.workspace && nextConfig
+      ? { ...existingDisk.workspace, ...nextConfig, id: paths.companyId }
+      : existingDisk.workspace || null;
+
+    fs.writeFileSync(
+      paths.workspaceFile,
+      JSON.stringify({
+        workspace: nextWorkspace,
+        config: nextConfig,
+        updatedAt,
+        configUpdatedAt: normalizedConfig
+          ? updatedAt
+          : existingDisk.configUpdatedAt || updatedAt,
+      }),
+      'utf8'
+    );
+  } catch (diskErr) {
+    console.error(`[Workspace:${paths.companyId}] Disk cache write warning:`, diskErr);
+  }
+
+  return { ok: true, pgSaved, updatedAt };
+}
+
+function getDefaultPrimarySummary(): SaasCompanySummary {
+  const masterUser = INITIAL_COMPANY.users[0];
+  return {
+    id: DEFAULT_COMPANY_ID,
+    name: INITIAL_COMPANY.name,
+    cnpj: INITIAL_COMPANY.cnpj,
+    niche: INITIAL_COMPANY.niche,
+    status: 'ativo',
+    plan: 'enterprise',
+    monthlyPrice: 497,
+    maxUsers: 25,
+    usersCount: INITIAL_COMPANY.users.length,
+    masterName: masterUser?.name || 'Lázaro',
+    masterEmail: masterUser?.email || 'lazaro@lsguarato.com.br',
+    whatsappStatus: 'desconectado',
+    whatsappNumber: '',
+    expiresAt: '2027-12-31',
+    createdAt: '01/01/2026',
+  };
+}
+
+export async function loadSaasRegistry(
+  dataBaseDir: string
+): Promise<SaasCompanySummary[]> {
+  if (hasPostgresConfig() && !isPostgresReady()) {
+    await initPostgresStore();
+  }
+  const registryFile = path.join(dataBaseDir, 'saas_registry.json');
+
+  let items: SaasCompanySummary[] = [];
+  if (isPostgresReady()) {
+    const rec = await pgGetRecord<{ companies?: SaasCompanySummary[] }>(
+      SAAS_REGISTRY_PG_KEY
+    );
+    if (rec?.payload?.companies && Array.isArray(rec.payload.companies)) {
+      items = rec.payload.companies;
+    }
+  }
+
+  if (items.length === 0 && fs.existsSync(registryFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(registryFile, 'utf8')) as {
+        companies?: SaasCompanySummary[];
+      };
+      if (Array.isArray(parsed.companies)) {
+        items = parsed.companies;
+      }
+    } catch {}
+  }
+
+  if (!items.some((c) => c.id === DEFAULT_COMPANY_ID)) {
+    items = [getDefaultPrimarySummary(), ...items];
+  }
+
+  return items;
+}
+
+export async function saveSaasRegistry(
+  dataBaseDir: string,
+  companies: SaasCompanySummary[]
+): Promise<void> {
+  const registryFile = path.join(dataBaseDir, 'saas_registry.json');
+  const now = Date.now();
+  try {
+    fs.mkdirSync(dataBaseDir, { recursive: true });
+    fs.writeFileSync(
+      registryFile,
+      JSON.stringify({ companies, updatedAt: now }),
+      'utf8'
+    );
+  } catch (err) {
+    console.error('[SaaS Registry] Disk write warning:', err);
+  }
+  if (isPostgresReady()) {
+    await pgSetRecord(SAAS_REGISTRY_PG_KEY, { companies }, now);
+  }
+}
+
+export function buildNewTenantWorkspace(params: {
+  id: string;
+  name: string;
+  cnpj: string;
+  niche: CompanyNiche;
+  status: SaasCompanyStatus;
+  plan: SaasPlanId;
+  monthlyPrice: number;
+  maxUsers: number;
+  expiresAt?: string;
+  masterName: string;
+  masterEmail: string;
+  masterPassword: string;
+}): CompanyWorkspace {
+  const initials =
+    params.masterName
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((p) => p[0]?.toUpperCase() || '')
+      .join('') || 'MA';
+
+  const defaultSectors = [
+    {
+      id: 'sec-comercial',
+      name: 'Comercial',
+      color: '#6D28D9',
+      description: 'Vendas, orçamentos e novos clientes.',
+      hours: 'Seg a Sex, 08:00 – 18:00',
+    },
+    {
+      id: 'sec-financeiro',
+      name: 'Financeiro',
+      color: '#059669',
+      description: 'Boletos, 2ª via, notas fiscais e cobranças.',
+      hours: 'Seg a Sex, 08:00 – 18:00',
+    },
+    {
+      id: 'sec-suporte',
+      name: 'Suporte / Atendimento',
+      color: '#0284C7',
+      description: 'Dúvidas gerais e acompanhamento de clientes.',
+      hours: 'Seg a Sex, 08:00 – 18:00',
+    },
+  ];
+
+  // Filter out 'redes_sociais' from normal client company master sections so only the SaaS Super Admin sees the global SaaS admin panel by default
+  const clientMasterSections = DEFAULT_MASTER_SECTIONS.filter(
+    (s) => s !== 'redes_sociais'
+  );
+
+  const masterUser: TeamUser = {
+    id: `usr-master-${Date.now()}`,
+    name: params.masterName.trim(),
+    email: params.masterEmail.trim().toLowerCase(),
+    password: params.masterPassword,
+    role: 'master',
+    sectorIds: defaultSectors.map((s) => s.id),
+    status: 'online',
+    initials,
+    avatarBg: '#6D28D9',
+    allowedSections: clientMasterSections,
+  };
+
+  return {
+    ...INITIAL_COMPANY,
+    id: params.id,
+    name: params.name.trim(),
+    cnpj: params.cnpj.trim(),
+    logoUrl: undefined,
+    niche: params.niche,
+    whatsapp: {
+      status: 'desconectado',
+      number: '',
+      lastSync: '',
+      messagesToday: 0,
+      device: '',
+    },
+    sectors: defaultSectors,
+    users: [masterUser],
+    contacts: [],
+    conversations: [],
+    followups: [],
+    deals: [],
+    invoices: [],
+    invites: [],
+    auditLogs: [
+      {
+        id: `aud-init-${Date.now()}`,
+        actorName: 'Painel Super Admin SaaS',
+        action: 'Criou ambiente isolado da empresa',
+        target: params.name.trim(),
+        timestamp: new Date().toLocaleDateString('pt-BR'),
+      },
+    ],
+    dailyAttendances: [],
+    chatbot: {
+      ...INITIAL_COMPANY.chatbot,
+      welcomeMessage: `Olá! 👋 Bem-vindo à *${params.name.trim()}*. Para agilizar seu atendimento, responda com o número da opção desejada:`,
+      options: [
+        {
+          id: 'opt-1',
+          number: 1,
+          label: 'Comercial e Orçamentos',
+          replyText:
+            'Perfeito! Encaminhei seu atendimento para o setor Comercial. Em instantes um consultor falará com você.',
+          action: 'enviar_setor',
+          targetSectorId: 'sec-comercial',
+        },
+        {
+          id: 'opt-2',
+          number: 2,
+          label: 'Financeiro / 2ª via de boleto',
+          replyText:
+            'Certo! Encaminhei sua solicitação para o nosso setor Financeiro.',
+          action: 'enviar_setor',
+          targetSectorId: 'sec-financeiro',
+        },
+        {
+          id: 'opt-3',
+          number: 3,
+          label: 'Suporte e Atendimento',
+          replyText:
+            'Nosso setor de Suporte já recebeu sua mensagem e vai responder em breve.',
+          action: 'enviar_setor',
+          targetSectorId: 'sec-suporte',
+        },
+      ],
+    },
+    templates: [
+      {
+        id: 'tpl-1',
+        key: 'boas_vindas',
+        name: 'Boas-vindas',
+        content: `Olá {nome}! Sou {atendente} da ${params.name.trim()}. Como posso ajudar você hoje?`,
+      },
+      {
+        id: 'tpl-2',
+        key: 'orcamento_enviado',
+        name: 'Orçamento enviado',
+        content:
+          'Oi {nome}, acabei de enviar a proposta detalhada para você. Ficou alguma dúvida que eu possa esclarecer? – {atendente}',
+      },
+      {
+        id: 'tpl-3',
+        key: 'confirmacao_visita',
+        name: 'Confirmação de agendamento',
+        content:
+          'Olá {nome}! Confirmamos nosso atendimento agendado. Qualquer dúvida ou ajuste, responda por aqui.',
+      },
+      {
+        id: 'tpl-4',
+        key: 'lembrete_boleto',
+        name: 'Lembrete de boleto',
+        content:
+          'Olá {nome}, lembramos que seu boleto no valor de {valor} vence em {vencimento}. Acesse por aqui: {link_boleto}',
+      },
+      {
+        id: 'tpl-5',
+        key: 'retomar_contato',
+        name: 'Retomar contato',
+        content: `Olá {nome}! Aqui é {atendente} da ${params.name.trim()}. Passando para saber se ainda precisa de ajuda com o atendimento que conversamos.`,
+      },
+    ],
+    closingReasons: DEFAULT_CLOSING_REASONS,
+    contactsResetEpoch: 3,
+    disabledSections: ['redes_sociais'],
+    saasStatus: params.status,
+    saasPlan: params.plan,
+    saasMonthlyPrice: params.monthlyPrice,
+    saasMaxUsers: params.maxUsers,
+    saasExpiresAt: params.expiresAt,
+    saasCreatedAt: new Date().toLocaleDateString('pt-BR'),
+    saasMasterEmail: params.masterEmail.trim().toLowerCase(),
+  };
+}
+
+export function registerSaasRoutes(
+  app: Express,
+  requireSameOriginClient: (req: Request, res: Response, next: NextFunction) => void,
+  dataBaseDir: string,
+  authBaseDir: string,
+  getWaSummaryForCompany: (companyId: string) => {
+    connected: boolean;
+    phoneNumber: string | null;
+  },
+  cleanupWaForCompany: (companyId: string) => Promise<void>
+): void {
+  // List all SaaS tenant companies enriched with live workspace & WhatsApp info
+  app.get('/api/saas/companies', async (_req: Request, res: Response) => {
+    try {
+      const registry = await loadSaasRegistry(dataBaseDir);
+      const enriched: SaasCompanySummary[] = [];
+
+      for (const item of registry) {
+        const wsRecord = await loadCompanyWorkspaceRecord(
+          item.id,
+          authBaseDir,
+          dataBaseDir
+        );
+        const ws = (wsRecord.workspace || wsRecord.config) as Partial<CompanyWorkspace> | null;
+        const users = Array.isArray(ws?.users) ? ws!.users : [];
+        const master =
+          users.find((u) => u.role === 'master') || users[0] || null;
+        const waInfo = getWaSummaryForCompany(item.id);
+
+        enriched.push({
+          ...item,
+          name: (ws?.name && String(ws.name).trim()) || item.name,
+          cnpj: (ws?.cnpj && String(ws.cnpj).trim()) || item.cnpj,
+          niche: (ws?.niche as CompanyNiche) || item.niche || 'outro',
+          usersCount: users.length > 0 ? users.length : item.usersCount || 1,
+          masterName: master?.name || item.masterName,
+          masterEmail: master?.email || item.masterEmail,
+          whatsappStatus: waInfo.connected ? 'conectado' : 'desconectado',
+          whatsappNumber: waInfo.phoneNumber || item.whatsappNumber || '',
+        });
+      }
+
+      res.json({ ok: true, companies: enriched });
+    } catch (err) {
+      console.error('[SaaS] Error listing companies:', err);
+      res.status(500).json({ ok: false, error: 'Erro ao listar empresas do SaaS.' });
+    }
+  });
+
+  // Create or update a SaaS tenant company
+  app.post(
+    '/api/saas/companies',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      try {
+        const body = req.body as {
+          id?: string;
+          name?: string;
+          cnpj?: string;
+          niche?: CompanyNiche;
+          status?: SaasCompanyStatus;
+          plan?: SaasPlanId;
+          monthlyPrice?: number;
+          maxUsers?: number;
+          expiresAt?: string;
+          masterName?: string;
+          masterEmail?: string;
+          masterPassword?: string;
+        };
+
+        const name = (body?.name || '').trim();
+        const cnpj = (body?.cnpj || '').trim();
+        const masterName = (body?.masterName || 'Administrador').trim();
+        const masterEmail = (body?.masterEmail || '').trim().toLowerCase();
+        const masterPassword = (body?.masterPassword || '').trim();
+        const niche: CompanyNiche = body?.niche || 'outro';
+        const status: SaasCompanyStatus =
+          body?.status === 'bloqueado' ? 'bloqueado' : 'ativo';
+        const plan: SaasPlanId =
+          body?.plan === 'starter' || body?.plan === 'enterprise'
+            ? body.plan
+            : 'profissional';
+        const monthlyPrice =
+          typeof body?.monthlyPrice === 'number' && Number.isFinite(body.monthlyPrice)
+            ? body.monthlyPrice
+            : plan === 'starter'
+            ? 197
+            : plan === 'enterprise'
+            ? 497
+            : 297;
+        const maxUsers =
+          typeof body?.maxUsers === 'number' && body.maxUsers > 0
+            ? body.maxUsers
+            : plan === 'starter'
+            ? 5
+            : plan === 'enterprise'
+            ? 30
+            : 12;
+
+        if (!name || !masterEmail) {
+          res.status(400).json({
+            ok: false,
+            error: 'Informe o nome da empresa e o e-mail do usuário Master.',
+          });
+          return;
+        }
+
+        const registry = await loadSaasRegistry(dataBaseDir);
+        const isUpdate = Boolean(body?.id && registry.some((c) => c.id === body.id));
+        const companyId = isUpdate
+          ? sanitizeCompanyId(body.id)
+          : sanitizeCompanyId(
+              `emp-${name
+                .toLowerCase()
+                .normalize('NFD')
+                .replace(/[\u0300-\u036f]/g, '')
+                .replace(/[^a-z0-9]/g, '')
+                .slice(0, 14) || 'cliente'}-${Date.now().toString(36)}`
+            );
+
+        // Check if masterEmail conflicts with another company's user
+        for (const existingComp of registry) {
+          if (existingComp.id === companyId) continue;
+          const wsRec = await loadCompanyWorkspaceRecord(
+            existingComp.id,
+            authBaseDir,
+            dataBaseDir
+          );
+          const ws = (wsRec.workspace || wsRec.config) as Partial<CompanyWorkspace> | null;
+          const existingUsers = Array.isArray(ws?.users)
+            ? ws!.users
+            : existingComp.id === DEFAULT_COMPANY_ID
+            ? INITIAL_COMPANY.users
+            : [];
+          if (
+            existingUsers.some(
+              (u) => (u.email || '').trim().toLowerCase() === masterEmail
+            )
+          ) {
+            res.status(409).json({
+              ok: false,
+              error: `O e-mail "${masterEmail}" já está cadastrado na empresa "${existingComp.name}". No Login Inteligente cada e-mail identifica exclusivamente a empresa do usuário.`,
+            });
+            return;
+          }
+        }
+
+        if (isUpdate) {
+          const existingIdx = registry.findIndex((c) => c.id === companyId);
+          const currentSummary = registry[existingIdx];
+
+          const wsRec = await loadCompanyWorkspaceRecord(
+            companyId,
+            authBaseDir,
+            dataBaseDir
+          );
+          const baseWs = ((wsRec.workspace as unknown as CompanyWorkspace) ||
+            (companyId === DEFAULT_COMPANY_ID ? INITIAL_COMPANY : null));
+
+          let updatedWs: CompanyWorkspace | null = null;
+          if (baseWs) {
+            const nextUsers = Array.isArray(baseWs.users) ? [...baseWs.users] : [];
+            const masterIdx = nextUsers.findIndex((u) => u.role === 'master');
+            if (masterIdx >= 0) {
+              nextUsers[masterIdx] = {
+                ...nextUsers[masterIdx],
+                name: masterName || nextUsers[masterIdx].name,
+                email: masterEmail || nextUsers[masterIdx].email,
+                password:
+                  masterPassword.length >= 4
+                    ? masterPassword
+                    : nextUsers[masterIdx].password,
+              };
+            }
+            updatedWs = {
+              ...baseWs,
+              name,
+              cnpj,
+              niche,
+              users: nextUsers,
+              saasStatus: status,
+              saasPlan: plan,
+              saasMonthlyPrice: monthlyPrice,
+              saasMaxUsers: maxUsers,
+              saasExpiresAt: body.expiresAt ?? currentSummary.expiresAt,
+              saasMasterEmail: masterEmail,
+            };
+
+            await saveCompanyWorkspaceRecord(companyId, authBaseDir, dataBaseDir, {
+              workspace: updatedWs as unknown as Record<string, unknown>,
+              config: updatedWs as unknown as Record<string, unknown>,
+              updatedAt: Date.now(),
+            });
+          }
+
+          const updatedSummary: SaasCompanySummary = {
+            ...currentSummary,
+            name,
+            cnpj,
+            niche,
+            status,
+            plan,
+            monthlyPrice,
+            maxUsers,
+            expiresAt: body.expiresAt ?? currentSummary.expiresAt,
+            masterName,
+            masterEmail,
+            usersCount: updatedWs?.users?.length || currentSummary.usersCount || 1,
+          };
+          registry[existingIdx] = updatedSummary;
+          await saveSaasRegistry(dataBaseDir, registry);
+
+          res.json({
+            ok: true,
+            company: updatedSummary,
+            workspace: updatedWs,
+          });
+          return;
+        }
+
+        // Create brand-new tenant company workspace
+        const passwordToUse = masterPassword.length >= 4 ? masterPassword : '123456';
+        const newWorkspace = buildNewTenantWorkspace({
+          id: companyId,
+          name,
+          cnpj,
+          niche,
+          status,
+          plan,
+          monthlyPrice,
+          maxUsers,
+          expiresAt: body?.expiresAt || '2027-12-31',
+          masterName,
+          masterEmail,
+          masterPassword: passwordToUse,
+        });
+
+        await saveCompanyWorkspaceRecord(companyId, authBaseDir, dataBaseDir, {
+          workspace: newWorkspace as unknown as Record<string, unknown>,
+          config: newWorkspace as unknown as Record<string, unknown>,
+          updatedAt: Date.now(),
+        });
+
+        const newSummary: SaasCompanySummary = {
+          id: companyId,
+          name,
+          cnpj,
+          niche,
+          status,
+          plan,
+          monthlyPrice,
+          maxUsers,
+          usersCount: 1,
+          masterName,
+          masterEmail,
+          whatsappStatus: 'desconectado',
+          whatsappNumber: '',
+          expiresAt: body?.expiresAt || '2027-12-31',
+          createdAt: new Date().toLocaleDateString('pt-BR'),
+        };
+
+        const nextRegistry = [...registry, newSummary];
+        await saveSaasRegistry(dataBaseDir, nextRegistry);
+
+        res.json({
+          ok: true,
+          company: newSummary,
+          workspace: newWorkspace,
+        });
+      } catch (err) {
+        console.error('[SaaS] Error creating/updating company:', err);
+        res.status(500).json({
+          ok: false,
+          error: 'Erro ao salvar empresa no servidor SaaS.',
+        });
+      }
+    }
+  );
+
+  // Toggle or update tenant company status ('ativo' | 'bloqueado')
+  app.post(
+    '/api/saas/companies/:id/status',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      try {
+        const companyId = sanitizeCompanyId(req.params.id);
+        const status: SaasCompanyStatus =
+          (req.body as { status?: string })?.status === 'bloqueado'
+            ? 'bloqueado'
+            : 'ativo';
+
+        if (companyId === DEFAULT_COMPANY_ID && status === 'bloqueado') {
+          res.status(400).json({
+            ok: false,
+            error: 'A empresa matriz do Super Admin não pode ser bloqueada.',
+          });
+          return;
+        }
+
+        const registry = await loadSaasRegistry(dataBaseDir);
+        const idx = registry.findIndex((c) => c.id === companyId);
+        if (idx < 0) {
+          res.status(404).json({ ok: false, error: 'Empresa não encontrada.' });
+          return;
+        }
+
+        registry[idx] = { ...registry[idx], status };
+        await saveSaasRegistry(dataBaseDir, registry);
+
+        // Also update inside workspace record if present
+        const wsRec = await loadCompanyWorkspaceRecord(
+          companyId,
+          authBaseDir,
+          dataBaseDir
+        );
+        if (wsRec.workspace) {
+          const nextWs = { ...wsRec.workspace, saasStatus: status };
+          const nextCfg = wsRec.config ? { ...wsRec.config, saasStatus: status } : undefined;
+          await saveCompanyWorkspaceRecord(companyId, authBaseDir, dataBaseDir, {
+            workspace: nextWs,
+            config: nextCfg,
+            updatedAt: Date.now(),
+          });
+        }
+
+        res.json({ ok: true, company: registry[idx] });
+      } catch (err) {
+        console.error('[SaaS] Error updating status:', err);
+        res.status(500).json({ ok: false, error: 'Erro ao alterar status da empresa.' });
+      }
+    }
+  );
+
+  // Delete a client company and clean up its isolated Baileys & DB keys
+  app.delete(
+    '/api/saas/companies/:id',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      try {
+        const companyId = sanitizeCompanyId(req.params.id);
+        if (companyId === DEFAULT_COMPANY_ID) {
+          res.status(400).json({
+            ok: false,
+            error: 'A empresa principal (matriz) não pode ser excluída.',
+          });
+          return;
+        }
+
+        const registry = await loadSaasRegistry(dataBaseDir);
+        const nextRegistry = registry.filter((c) => c.id !== companyId);
+        await saveSaasRegistry(dataBaseDir, nextRegistry);
+
+        await cleanupWaForCompany(companyId);
+
+        const paths = getCompanyStoragePaths(companyId, authBaseDir, dataBaseDir);
+        try {
+          if (fs.existsSync(paths.workspaceFile)) {
+            fs.rmSync(paths.workspaceFile, { force: true });
+          }
+        } catch {}
+
+        if (isPostgresReady()) {
+          await Promise.all([
+            pgDeleteRecord(paths.pgWorkspaceKey),
+            pgDeleteRecord(paths.pgConfigKey),
+            pgDeleteRecord(paths.pgAuthKey),
+            pgDeleteRecord(paths.pgContactsKey),
+            pgDeleteRecord(paths.pgFollowupsKey),
+          ]);
+        }
+
+        res.json({ ok: true });
+      } catch (err) {
+        console.error('[SaaS] Error deleting company:', err);
+        res.status(500).json({ ok: false, error: 'Erro ao excluir empresa.' });
+      }
+    }
+  );
+
+  // Smart Multi-Tenant Login: automatically identifies which company the user belongs to
+  app.post('/api/saas/login', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as { emailOrName?: string; password?: string } | undefined;
+      const identifier = (body?.emailOrName || '').trim().toLowerCase();
+      const password = body?.password || '';
+
+      if (!identifier || !password) {
+        res.status(400).json({
+          ok: false,
+          error: 'Informe e-mail e senha para entrar.',
+        });
+        return;
+      }
+
+      const registry = await loadSaasRegistry(dataBaseDir);
+
+      for (const compSummary of registry) {
+        const wsRec = await loadCompanyWorkspaceRecord(
+          compSummary.id,
+          authBaseDir,
+          dataBaseDir
+        );
+        const wsData = (wsRec.workspace || wsRec.config) as Partial<CompanyWorkspace> | null;
+        const users: TeamUser[] =
+          Array.isArray(wsData?.users) && wsData!.users.length > 0
+            ? wsData!.users
+            : compSummary.id === DEFAULT_COMPANY_ID
+            ? INITIAL_COMPANY.users
+            : [];
+
+        const matchedUser = users.find(
+          (u) =>
+            (u.email || '').trim().toLowerCase() === identifier ||
+            (u.name || '').trim().toLowerCase() === identifier
+        );
+
+        if (matchedUser) {
+          const expectedPass = matchedUser.password || '123456';
+          if (password !== expectedPass) {
+            // Keep searching in case another company has same first name, or fail if email matched
+            if ((matchedUser.email || '').trim().toLowerCase() === identifier) {
+              res.status(401).json({
+                ok: false,
+                error: 'E-mail ou senha incorretos. Verifique os dados informados.',
+              });
+              return;
+            }
+            continue;
+          }
+
+          const isSuperAdmin =
+            compSummary.id === DEFAULT_COMPANY_ID && matchedUser.role === 'master';
+
+          if (compSummary.status === 'bloqueado' && !isSuperAdmin) {
+            res.status(403).json({
+              ok: false,
+              blocked: true,
+              companyName: compSummary.name,
+              error: `O acesso da empresa "${compSummary.name}" está temporariamente bloqueado. Entre em contato com a administração Laema.`,
+            });
+            return;
+          }
+
+          res.json({
+            ok: true,
+            companyId: compSummary.id,
+            companySummary: compSummary,
+            user: matchedUser,
+            isSuperAdmin,
+            workspace: wsRec.workspace,
+            config: wsRec.config,
+            updatedAt: wsRec.updatedAt,
+            configUpdatedAt: wsRec.configUpdatedAt,
+          });
+          return;
+        }
+      }
+
+      res.status(401).json({
+        ok: false,
+        error: 'E-mail ou senha incorretos. Verifique os dados informados.',
+      });
+    } catch (err) {
+      console.error('[SaaS] Smart login error:', err);
+      res.status(500).json({
+        ok: false,
+        error: 'Erro ao validar credenciais no servidor.',
+      });
+    }
+  });
+}

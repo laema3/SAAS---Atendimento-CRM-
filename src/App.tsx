@@ -1,0 +1,74 @@
+import React from 'react';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { LayoutShell } from './components/LayoutShell';
+import { CrmProvider, useCrm } from './context/CrmContext';
+import { CaixaEntradaScreen } from './screens/CaixaEntradaScreen';
+import { ChatbotScreen } from './screens/ChatbotScreen';
+import { CobrancasScreen } from './screens/CobrancasScreen';
+import { ConexaoWhatsAppScreen } from './screens/ConexaoWhatsAppScreen';
+import { ConfiguracoesScreen } from './screens/ConfiguracoesScreen';
+import { ContatosScreen } from './screens/ContatosScreen';
+import { FollowUpsScreen } from './screens/FollowUpsScreen';
+import { FunilVendasScreen } from './screens/FunilVendasScreen';
+import { LoginScreen } from './screens/LoginScreen';
+import { PainelScreen } from './screens/PainelScreen';
+import { RedesSociaisScreen } from './screens/RedesSociaisScreen';
+import { RelatoriosScreen } from './screens/RelatoriosScreen';
+import { SetoresUsuariosScreen } from './screens/SetoresUsuariosScreen';
+
+const ActiveScreenRouter: React.FC = () => {
+  const { activeSection } = useCrm();
+
+  switch (activeSection) {
+    case 'painel':
+      return <PainelScreen />;
+    case 'caixa':
+      return <CaixaEntradaScreen />;
+    case 'chatbot':
+      return <ChatbotScreen />;
+    case 'followups':
+      return <FollowUpsScreen />;
+    case 'funil':
+      return <FunilVendasScreen />;
+    case 'contatos':
+      return <ContatosScreen />;
+    case 'cobrancas':
+      return <CobrancasScreen />;
+    case 'relatorios':
+      return <RelatoriosScreen />;
+    case 'setores':
+      return <SetoresUsuariosScreen />;
+    case 'whatsapp':
+      return <ConexaoWhatsAppScreen />;
+    case 'redes_sociais':
+      return <RedesSociaisScreen />;
+    case 'configuracoes':
+      return <ConfiguracoesScreen />;
+    default:
+      return <PainelScreen />;
+  }
+};
+
+const MainApp: React.FC = () => {
+  const { isAuthenticated } = useCrm();
+
+  if (!isAuthenticated) {
+    return <LoginScreen />;
+  }
+
+  return (
+    <LayoutShell>
+      <ActiveScreenRouter />
+    </LayoutShell>
+  );
+};
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <CrmProvider>
+        <MainApp />
+      </CrmProvider>
+    </ErrorBoundary>
+  );
+}

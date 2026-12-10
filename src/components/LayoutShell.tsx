@@ -1,0 +1,911 @@
+import React, { useMemo, useRef, useState, useEffect } from 'react';
+import {
+  ArrowRightLeft,
+  BarChart3,
+  Bell,
+  Bot,
+  CalendarClock,
+  CheckCheck,
+  ChevronDown,
+  Cloud,
+  CloudOff,
+  CreditCard,
+  Kanban,
+  KeyRound,
+  LayoutDashboard,
+  Lock,
+  LogOut,
+  Menu,
+  MessageSquare,
+  MessageSquareText,
+  Settings,
+  Share2,
+  Smartphone,
+  Users,
+  UsersRound,
+  Volume2,
+  X,
+} from 'lucide-react';
+import { useCrm } from '../context/CrmContext';
+import { NICHE_META } from '../data/seedData';
+import {
+  SectionId,
+  getMenuSectionLabel,
+  isSectionAllowedForUser,
+  isSectionEnabledForCompany,
+} from '../types/crm';
+
+export interface NavItemDef {
+  id: SectionId;
+  label: string;
+  icon: React.ComponentType<{ className?: string; style?: React.CSSProperties }>;
+  dotColor: string;
+  badgeBg?: string;
+  masterOnly?: boolean;
+}
+
+export const NAV_ITEMS: NavItemDef[] = [
+  {
+    id: 'painel',
+    label: 'Painel',
+    icon: LayoutDashboard,
+    dotColor: '#3B82F6',
+  },
+  {
+    id: 'caixa',
+    label: 'Caixa de entrada',
+    icon: MessageSquare,
+    dotColor: '#16A34A',
+    badgeBg: '#15803D',
+  },
+  {
+    id: 'chatbot',
+    label: 'Atendimento automático',
+    icon: Bot,
+    dotColor: '#8B5CF6',
+  },
+  {
+    id: 'followups',
+    label: 'Follow-ups',
+    icon: CalendarClock,
+    dotColor: '#EA580C',
+    badgeBg: '#9A3412',
+  },
+  {
+    id: 'funil',
+    label: 'Funil de vendas',
+    icon: Kanban,
+    dotColor: '#A855F7',
+  },
+  {
+    id: 'contatos',
+    label: 'Contatos',
+    icon: Users,
+    dotColor: '#06B6D4',
+  },
+  {
+    id: 'cobrancas',
+    label: 'Cobranças',
+    icon: CreditCard,
+    dotColor: '#EF4444',
+    badgeBg: '#991B1B',
+    masterOnly: true,
+  },
+  {
+    id: 'relatorios',
+    label: 'Relatórios',
+    icon: BarChart3,
+    dotColor: '#EC4899',
+    masterOnly: true,
+  },
+  {
+    id: 'setores',
+    label: 'Setores e usuários',
+    icon: UsersRound,
+    dotColor: '#EAB308',
+    masterOnly: true,
+  },
+  {
+    id: 'whatsapp',
+    label: 'Conexão WhatsApp',
+    icon: Smartphone,
+    dotColor: '#10B981',
+    masterOnly: true,
+  },
+  {
+    id: 'configuracoes',
+    label: 'Configurações',
+    icon: Settings,
+    dotColor: '#64748B',
+    masterOnly: true,
+  },
+  {
+    id: 'redes_sociais',
+    label: 'Painel Laema (admin)',
+    icon: Share2,
+    dotColor: '#14B8A6',
+    masterOnly: true,
+  },
+];
+
+export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const {
+    activeCompany,
+    activeUser,
+    activeSection,
+    setActiveSection,
+    setActiveUserId,
+    notifications,
+    addNotification,
+    markNotificationRead,
+    markAllNotificationsRead,
+    setSelectedConversationId,
+    toast,
+    showToast,
+    firebaseUser,
+    cloudSyncStatus,
+    signInWithGoogle,
+    signOutGoogle,
+    syncActiveCompanyToCloud,
+    metaStatus,
+    logout,
+    updateActiveCompany,
+    isSuperAdmin,
+    saasCompanies,
+    switchActiveCompanyById,
+  } = useCrm();
+
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [passwordPromptUser, setPasswordPromptUser] = useState<any | null>(null);
+  const [switchPasswordInput, setSwitchPasswordInput] = useState('');
+  const [changePassModalOpen, setChangePassModalOpen] = useState(false);
+  const [ownNewPass, setOwnNewPass] = useState('');
+  const [ownConfirmPass, setOwnConfirmPass] = useState('');
+  const notifRef = useRef<HTMLDivElement>(null);
+
+  const isAdminOrMaster =
+    activeUser.role === 'master' || activeUser.role === 'administrativo';
+  const dropdownUsers = isAdminOrMaster
+    ? activeCompany.users
+    : activeCompany.users.filter((u) => u.id === activeUser.id);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (notifRef.current && !notifRef.current.contains(e.target as Node)) {
+        setNotifOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  const currentNav = useMemo(
+    () => NAV_ITEMS.find((item) => item.id === activeSection) || NAV_ITEMS[0],
+    [activeSection]
+  );
+
+  // Compute pending counters across all company conversations so all attendants see incoming messages
+  const visibleConversations = useMemo(() => {
+    return activeCompany.conversations;
+  }, [activeCompany.conversations]);
+
+  const unreadInboxCount = useMemo(
+    () => visibleConversations.filter((c) => c.status !== 'finalizada' && c.unanswered).length,
+    [visibleConversations]
+  );
+
+  const pendingFollowupsCount = useMemo(
+    () =>
+      activeCompany.followups.filter(
+        (f) => f.status === 'pendente' && (f.group === 'atrasados' || f.group === 'hoje')
+      ).length,
+    [activeCompany.followups]
+  );
+
+  const overdueInvoicesCount = useMemo(
+    () => activeCompany.invoices.filter((i) => i.status === 'vencido').length,
+    [activeCompany.invoices]
+  );
+
+  const unreadNotifsCount = useMemo(
+    () => notifications.filter((n) => !n.read).length,
+    [notifications]
+  );
+
+  const visibleNavItems = useMemo(() => {
+    return NAV_ITEMS.filter((item) => {
+      if (item.id === 'redes_sociais' && isSuperAdmin) {
+        return true;
+      }
+      return (
+        isSectionEnabledForCompany(activeCompany, item.id) &&
+        isSectionAllowedForUser(activeUser, item.id)
+      );
+    });
+  }, [activeCompany, activeUser, isSuperAdmin]);
+
+  useEffect(() => {
+    if (
+      visibleNavItems.length > 0 &&
+      !visibleNavItems.some((item) => item.id === activeSection)
+    ) {
+      setActiveSection(visibleNavItems[0].id);
+    }
+  }, [visibleNavItems, activeSection, setActiveSection]);
+
+  const getBadgeCount = (id: SectionId): number => {
+    if (id === 'caixa') return unreadInboxCount;
+    if (id === 'followups') return pendingFollowupsCount;
+    if (id === 'cobrancas') return overdueInvoicesCount;
+    return 0;
+  };
+
+  const handleSelectSection = (id: SectionId) => {
+    setActiveSection(id);
+    setMobileMenuOpen(false);
+  };
+
+  const handleNotificationClick = (n: (typeof notifications)[0]) => {
+    markNotificationRead(n.id);
+    if (n.targetSection === 'caixa') {
+      if (n.targetId && activeCompany.conversations.some((c) => c.id === n.targetId)) {
+        setSelectedConversationId(n.targetId);
+      } else if (activeCompany.conversations[0]?.id) {
+        setSelectedConversationId(activeCompany.conversations[0].id);
+      }
+    }
+    setActiveSection(n.targetSection);
+    setNotifOpen(false);
+  };
+
+  const handleSimulateNotification = () => {
+    addNotification({
+      type: 'mensagem',
+      title: 'Nova mensagem no WhatsApp',
+      description: 'Cliente Patrícia Almeida perguntou sobre disponibilidade amanhã às 09h.',
+      time: 'agora',
+      targetSection: 'caixa',
+      targetId: activeCompany.conversations[0]?.id,
+    });
+  };
+
+  const renderSidebarContent = () => (
+    <div className="flex flex-col h-full bg-white">
+      {/* Brand Header */}
+      <div className="px-5 pt-5 pb-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#6D28D9] text-white font-display font-bold text-lg flex items-center justify-center shrink-0 shadow-xs overflow-hidden">
+              {activeCompany.logoUrl ? (
+                <img src={activeCompany.logoUrl} alt={activeCompany.name} className="w-full h-full object-cover" />
+              ) : (
+                <span>{activeCompany.name ? activeCompany.name.charAt(0).toUpperCase() : 'L'}</span>
+              )}
+            </div>
+            <div className="min-w-0">
+              <div className="font-display font-bold text-base text-slate-900 leading-tight truncate">
+                Laema
+              </div>
+              <div className="text-[11px] text-slate-400 font-normal truncate mt-0.5">
+                Produtos e Serviços Digitais
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(false)}
+            className="lg:hidden p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+            aria-label="Fechar menu"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Company & User Selector Box */}
+        <div className="mt-4 p-3 rounded-2xl bg-[#F5F6F9] border border-slate-100/80">
+          <div className="flex items-center justify-between gap-1 mb-1">
+            <span className="text-[10px] font-medium text-slate-400 leading-none">
+              Empresa Ativa
+            </span>
+            {isSuperAdmin && (
+              <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-purple-100 text-[#6D28D9]">
+                SUPER ADMIN
+              </span>
+            )}
+          </div>
+          {isSuperAdmin && saasCompanies.length > 1 ? (
+            <select
+              value={activeCompany.id}
+              onChange={(e) => {
+                void switchActiveCompanyById(e.target.value);
+              }}
+              className="w-full px-2 py-1.5 rounded-lg border border-purple-200 bg-white text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/20"
+              title="Trocar ambiente de empresa (Super Admin SaaS)"
+            >
+              {saasCompanies.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} {c.status === 'bloqueado' ? '(Bloqueada)' : ''}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <div className="text-xs font-bold text-slate-900 leading-snug line-clamp-2">
+              {activeCompany.name}
+            </div>
+          )}
+
+          <div className="text-[10px] font-medium text-slate-400 leading-none mt-2.5 mb-1.5">
+            Usuário logado
+          </div>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setUserMenuOpen((v) => !v)}
+              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 transition-colors text-left shadow-2xs"
+            >
+              <span className="text-xs font-medium text-slate-800 truncate">
+                {activeUser.name} · {activeUser.role === 'master' ? 'Master' : activeUser.role === 'administrativo' ? 'Administrativo' : 'Atendente normal'}
+              </span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-slate-500 shrink-0 transition-transform ${
+                  userMenuOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {userMenuOpen && (
+              <div className="absolute left-0 right-0 mt-1 bg-white border border-slate-200 rounded-xl shadow-lg z-30 py-1 max-h-60 overflow-y-auto">
+                <div className="px-3 py-1.5 border-b border-slate-100">
+                  <div className="text-[10px] font-medium text-slate-400">
+                    {isAdminOrMaster ? 'Trocar de atendente' : 'Meu usuário'}
+                  </div>
+                </div>
+                {dropdownUsers.map((u) => (
+                  <button
+                    key={u.id}
+                    type="button"
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      if (u.id === activeUser.id) return;
+                      setPasswordPromptUser(u);
+                      setSwitchPasswordInput('');
+                    }}
+                    className={`w-full flex items-center justify-between px-3 py-1.5 text-left text-xs ${
+                      u.id === activeUser.id ? 'bg-purple-50 text-[#6D28D9] font-semibold' : 'text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="truncate">{u.name} ({u.role === 'master' ? 'Master' : u.role === 'administrativo' ? 'Administrativo' : 'Atendente normal'})</span>
+                    {u.id === activeUser.id && <span className="text-[10px] text-emerald-600 font-bold">Ativo</span>}
+                  </button>
+                ))}
+                <div className="border-t border-slate-100 pt-1 mt-1 space-y-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      setOwnNewPass('');
+                      setOwnConfirmPass('');
+                      setChangePassModalOpen(true);
+                    }}
+                    className="w-full flex items-center gap-2 px-3 py-2 text-left text-xs text-[#6D28D9] hover:bg-purple-50 font-semibold transition-colors"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>Alterar minha senha</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      logout();
+                    }}
+                    className="w-full flex items-center gap-2 px-3 py-2 text-left text-xs text-rose-600 hover:bg-rose-50 font-medium transition-colors"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>Sair do sistema</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Navigation Links (Filtered by User Permissions) */}
+      <nav className="flex-1 overflow-y-auto px-3 py-1 space-y-0.5">
+        {visibleNavItems.length > 0 ? (
+          visibleNavItems.map((item) => {
+            const isActive = activeSection === item.id;
+            const badge = getBadgeCount(item.id);
+            const Icon = item.icon;
+
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleSelectSection(item.id)}
+                className={`w-full flex items-center gap-2.5 px-3.5 py-2 rounded-xl text-xs sm:text-[13px] transition-colors ${
+                  isActive
+                    ? 'bg-[#DCFCE7] text-[#065F46] font-semibold'
+                    : 'text-slate-700 hover:bg-slate-100/70 hover:text-slate-900 font-medium'
+                }`}
+              >
+                <Icon
+                  className="w-4 h-4 shrink-0"
+                  style={{ color: item.dotColor }}
+                />
+                <span className="truncate flex-1 text-left">
+                  {getMenuSectionLabel(item.id, activeCompany.customMenuLabels)}
+                </span>
+                {badge > 0 && (
+                  <span
+                    className={`tabular-nums text-xs font-bold px-2 py-0.5 rounded-full text-white shrink-0 leading-none ${
+                      item.id === 'caixa'
+                        ? 'bg-emerald-600 animate-pulse shadow-xs ring-2 ring-emerald-300'
+                        : isActive
+                        ? 'bg-[#15803D]'
+                        : item.badgeBg || 'bg-slate-500'
+                    }`}
+                  >
+                    {badge}
+                  </span>
+                )}
+              </button>
+            );
+          })
+        ) : (
+          <div className="p-3 text-center text-xs text-slate-400">
+            Nenhum menu liberado para este perfil.
+          </div>
+        )}
+      </nav>
+
+      {/* Cloud Sync & Minimal WhatsApp connection footer */}
+      <div className="p-3 border-t border-slate-100 space-y-2">
+        <button
+          type="button"
+          onClick={syncActiveCompanyToCloud}
+          disabled={cloudSyncStatus === 'syncing'}
+          className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-semibold transition-colors shadow-2xs"
+          title="Salvar e sincronizar usuários e dados em todos os computadores"
+        >
+          <Cloud className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">
+            {cloudSyncStatus === 'syncing'
+              ? 'Sincronizando na nuvem...'
+              : 'Sincronizar em nuvem'}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            if (isSectionAllowedForUser(activeUser, 'whatsapp')) {
+              handleSelectSection('whatsapp');
+            } else if (visibleNavItems.length > 0) {
+              handleSelectSection(visibleNavItems[0].id);
+            }
+          }}
+          className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#F8F9FB] hover:bg-slate-100 transition-colors"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                activeCompany.whatsapp.status === 'conectado'
+                  ? 'bg-emerald-500'
+                  : 'bg-red-500'
+              }`}
+            />
+            <span className="text-xs font-medium text-slate-700 truncate">
+              WhatsApp {activeCompany.whatsapp.status === 'conectado' ? 'conectado' : 'desconectado'}
+            </span>
+          </div>
+          <span className="text-[10px] text-slate-400 tabular-nums">
+            {activeCompany.whatsapp.number.slice(-4)}
+          </span>
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen flex bg-[#F8F9FB] text-slate-900">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:block w-[260px] shrink-0 border-r border-slate-200/70 bg-white sticky top-0 h-screen">
+        {renderSidebarContent()}
+      </aside>
+
+      {/* Mobile Drawer Overlay */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px]"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+          <aside className="relative w-[272px] max-w-[85vw] h-full shadow-2xl z-10">
+            {renderSidebarContent()}
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      <div className="flex-1 flex flex-col min-w-0 min-h-screen">
+        {/* Top Header Bar matching screenshot: Green Accent Bar + Bell Button */}
+        <header className="px-6 pt-5 pb-3 flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-3 flex-1 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden p-2 rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+              aria-label="Abrir menu"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
+
+            {/* Horizontal Green Accent Bar from Screenshot */}
+            <div className="flex-1 h-2 bg-[#22C55E] rounded-full max-w-full" />
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            {/* Cloud Sync Status (Always active across all computers) */}
+            <button
+              type="button"
+              onClick={syncActiveCompanyToCloud}
+              disabled={cloudSyncStatus === 'syncing'}
+              className="px-3 h-9 rounded-full border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100 flex items-center gap-1.5 text-emerald-700 text-xs font-semibold transition-colors shadow-2xs"
+              title="Sincronizar usuários, contatos e conversas com todos os computadores"
+            >
+              <Cloud className="w-4 h-4" />
+              <span className="hidden sm:inline">
+                {cloudSyncStatus === 'syncing' ? 'Sincronizando...' : 'Sincronizado na Nuvem'}
+              </span>
+            </button>
+
+            {/* Notification Bell + Dropdown */}
+            <div className="relative" ref={notifRef}>
+              <button
+                type="button"
+                onClick={() => setNotifOpen((o) => !o)}
+                className="w-9 h-9 rounded-full border border-slate-200 bg-white hover:bg-slate-50 flex items-center justify-center relative shadow-2xs text-slate-700 transition-colors"
+                aria-label="Notificações"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadNotifsCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums shadow-xs">
+                    {unreadNotifsCount}
+                  </span>
+                )}
+              </button>
+
+              {notifOpen && (
+                <div className="absolute right-0 mt-2 w-[340px] max-w-[92vw] bg-white border border-slate-200 rounded-2xl shadow-xl z-40 overflow-hidden">
+                  <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-semibold text-slate-900">
+                        Notificações
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {unreadNotifsCount} não lidas
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleSimulateNotification}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[#6D28D9] hover:underline"
+                        title="Simular som e aviso de nova mensagem"
+                      >
+                        <Volume2 className="w-3.5 h-3.5" />
+                        Testar
+                      </button>
+                      {unreadNotifsCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={markAllNotificationsRead}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-800"
+                        >
+                          <CheckCheck className="w-3.5 h-3.5" />
+                          Lidas
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="max-h-[340px] overflow-y-auto divide-y divide-slate-100">
+                    {notifications.length === 0 ? (
+                      <div className="p-6 text-center text-xs text-slate-500">
+                        Nenhuma notificação recente.
+                      </div>
+                    ) : (
+                      notifications.map((n) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => handleNotificationClick(n)}
+                          className={`w-full text-left px-4 py-3 hover:bg-slate-50 transition-colors flex items-start gap-3 ${
+                            !n.read ? 'bg-purple-50/40' : 'bg-white'
+                          }`}
+                        >
+                          <div
+                            className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                              n.type === 'mensagem'
+                                ? 'bg-emerald-50 text-emerald-600'
+                                : n.type === 'transferencia'
+                                ? 'bg-amber-50 text-amber-600'
+                                : 'bg-red-50 text-red-600'
+                            }`}
+                          >
+                            {n.type === 'mensagem' ? (
+                              <MessageSquareText className="w-4 h-4" />
+                            ) : n.type === 'transferencia' ? (
+                              <ArrowRightLeft className="w-4 h-4" />
+                            ) : (
+                              <CalendarClock className="w-4 h-4" />
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-slate-900 truncate">
+                                {n.title}
+                              </span>
+                              <span className="text-[11px] text-slate-400 shrink-0 tabular-nums">
+                                {n.time}
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-600 mt-0.5 line-clamp-2">
+                              {n.description}
+                            </p>
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </header>
+
+        {/* Section Heading matching Screenshot */}
+        <div className="px-6 pt-1 pb-3">
+          <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
+            {currentNav.label}
+          </h1>
+        </div>
+
+        {/* Active Screen Viewport */}
+        <main className="flex-1 min-w-0 px-6 pb-6">{children}</main>
+      </div>
+
+      {/* Global Toast Feedback */}
+      {toast && (
+        <div
+          role="status"
+          className={`fixed bottom-5 right-5 z-50 max-w-sm px-4 py-3 rounded-[12px] shadow-lg border text-sm font-medium flex items-center gap-2.5 ${
+            toast.tone === 'success'
+              ? 'bg-slate-900 text-white border-slate-800'
+              : toast.tone === 'warning'
+              ? 'bg-amber-50 text-amber-900 border-amber-300'
+              : 'bg-white text-slate-800 border-slate-200'
+          }`}
+        >
+          <span>{toast.text}</span>
+        </div>
+      )}
+
+      {/* Modal: Alerta de atendimento transferido para o usuário logado */}
+      {activeCompany.pendingTransferAlert &&
+        activeCompany.pendingTransferAlert.userId === activeUser.id && (
+          <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-[20px] border border-emerald-200 shadow-2xl w-full max-w-md p-6 space-y-5 animate-in fade-in zoom-in-95 duration-200">
+              <div className="flex items-start gap-4">
+                <div className="w-12 h-12 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0 shadow-inner">
+                  <ArrowRightLeft className="w-6 h-6" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <span className="inline-block text-[10px] font-bold tracking-wider uppercase px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 mb-1 border border-emerald-200">
+                    Novo atendimento transferido
+                  </span>
+                  <h3 className="font-display font-bold text-lg text-slate-900">
+                    Atendimento na sua fila!
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                    O usuário <strong className="text-slate-900">{activeCompany.pendingTransferAlert.fromUser}</strong> transferiu a conversa com o cliente{' '}
+                    <strong className="text-slate-900">&ldquo;{activeCompany.pendingTransferAlert.contactName}&rdquo;</strong> para o setor <strong className="text-slate-900">{activeCompany.pendingTransferAlert.sectorName}</strong>.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateActiveCompany((comp) => ({
+                      ...comp,
+                      pendingTransferAlert: undefined,
+                    }));
+                  }}
+                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 transition-colors"
+                >
+                  Fechar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const convId = activeCompany.pendingTransferAlert?.conversationId;
+                    updateActiveCompany((comp) => ({
+                      ...comp,
+                      pendingTransferAlert: undefined,
+                    }));
+                    if (convId) {
+                      setSelectedConversationId(convId);
+                    }
+                    setActiveSection('caixa');
+                  }}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-md shadow-emerald-600/20 transition-colors inline-flex items-center gap-1.5"
+                >
+                  <MessageSquareText className="w-4 h-4" />
+                  Atender cliente agora
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      
+
+      {/* Password Prompt Modal for Switching Users */}
+      {passwordPromptUser && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6 space-y-4 border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Lock className="w-4 h-4 text-[#6D28D9]" />
+                Autenticação necessária
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPasswordPromptUser(null)}
+                className="text-slate-400 hover:text-slate-600 p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Digite a senha de <span className="font-semibold text-slate-900">{passwordPromptUser.name}</span> para trocar de atendente.
+            </p>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const expectedPass = passwordPromptUser.password || '123456';
+                if (switchPasswordInput === expectedPass) {
+                  setActiveUserId(passwordPromptUser.id);
+                  setPasswordPromptUser(null);
+                  setSwitchPasswordInput('');
+                } else {
+                  showToast('Senha incorreta.', 'warning');
+                }
+              }}
+              className="space-y-3"
+            >
+              <input
+                type="password"
+                required
+                autoFocus
+                value={switchPasswordInput}
+                onChange={(e) => setSwitchPasswordInput(e.target.value)}
+                placeholder="Senha (ex: 123456)"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
+              />
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPasswordPromptUser(null)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="px-3 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold"
+                >
+                  Confirmar e Trocar
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Alterar própria senha */}
+      {changePassModalOpen && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6 space-y-4 border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-[#6D28D9]" />
+                Alterar minha senha
+              </h3>
+              <button
+                type="button"
+                onClick={() => setChangePassModalOpen(false)}
+                className="text-slate-400 hover:text-slate-600 p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Defina uma nova senha de acesso para <span className="font-semibold text-slate-900">{activeUser.name}</span>.
+            </p>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const trimmed = ownNewPass.trim();
+                if (trimmed.length < 4) {
+                  showToast('A nova senha deve ter pelo menos 4 caracteres.', 'warning');
+                  return;
+                }
+                if (trimmed !== ownConfirmPass.trim()) {
+                  showToast('A confirmação da senha não confere.', 'warning');
+                  return;
+                }
+                updateActiveCompany((comp) => ({
+                  ...comp,
+                  users: comp.users.map((u) =>
+                    u.id === activeUser.id ? { ...u, password: trimmed } : u
+                  ),
+                }));
+                showToast('Sua senha foi alterada com sucesso!', 'success');
+                setChangePassModalOpen(false);
+              }}
+              className="space-y-3"
+            >
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Nova senha
+                </label>
+                <input
+                  type="password"
+                  required
+                  autoFocus
+                  value={ownNewPass}
+                  onChange={(e) => setOwnNewPass(e.target.value)}
+                  placeholder="Digite a nova senha"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Confirmar nova senha
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={ownConfirmPass}
+                  onChange={(e) => setOwnConfirmPass(e.target.value)}
+                  placeholder="Repita a nova senha"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setChangePassModalOpen(false)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="px-3 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold"
+                >
+                  Salvar senha
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
