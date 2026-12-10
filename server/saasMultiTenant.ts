@@ -963,4 +963,118 @@ export function registerSaasRoutes(
       });
     }
   });
+
+  // --- Custom SaaS Segments / Niches Registry ---
+  const SAAS_SEGMENTS_PG_KEY = 'saas_segments_registry';
+  const DEFAULT_SEGMENTS: Array<{ id: string; label: string }> = [
+    { id: 'controle_de_pragas', label: 'Controle de Pragas / Serviços' },
+    { id: 'madeireira', label: 'Madeireira / Materiais' },
+    { id: 'supermercado', label: 'Supermercado / Varejo' },
+    { id: 'outro', label: 'Outro Segmento / Geral' },
+  ];
+
+  const loadSaasSegments = async (): Promise<Array<{ id: string; label: string }>> => {
+    const filePath = path.join(dataBaseDir, 'saas_segments.json');
+    if (hasPostgresConfig()) {
+      await initPostgresStore();
+      if (isPostgresReady()) {
+        const rec = await pgGetRecord<Array<{ id: string; label: string }>>(
+          SAAS_SEGMENTS_PG_KEY
+        );
+        if (rec && Array.isArray(rec.payload) && rec.payload.length > 0) {
+          return rec.payload;
+        }
+      }
+    }
+    try {
+      if (fs.existsSync(filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_SEGMENTS;
+  };
+
+  const saveSaasSegments = async (
+    segments: Array<{ id: string; label: string }>
+  ): Promise<void> => {
+    const filePath = path.join(dataBaseDir, 'saas_segments.json');
+    try {
+      fs.mkdirSync(dataBaseDir, { recursive: true });
+      fs.writeFileSync(filePath, JSON.stringify(segments, null, 2), 'utf-8');
+    } catch {
+      // ignore
+    }
+    if (hasPostgresConfig()) {
+      await initPostgresStore();
+      if (isPostgresReady()) {
+        await pgSetRecord(SAAS_SEGMENTS_PG_KEY, segments);
+      }
+    }
+  };
+
+  app.get('/api/saas/segments', async (_req: Request, res: Response) => {
+    try {
+      const segments = await loadSaasSegments();
+      res.json({ ok: true, segments });
+    } catch {
+      res.json({ ok: true, segments: DEFAULT_SEGMENTS });
+    }
+  });
+
+  app.post(
+    '/api/saas/segments',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      try {
+        const body = req.body as { label?: string; id?: string } | undefined;
+        const label = (body?.label || '').trim();
+        if (!label) {
+          res.status(400).json({ ok: false, error: 'Informe o nome do segmento.' });
+          return;
+        }
+        const rawId =
+          (body?.id || label)
+            .toLowerCase()
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/[^a-z0-9]+/g, '_')
+            .replace(/^_+|_+$/g, '') || `seg_${Date.now()}`;
+
+        const current = await loadSaasSegments();
+        const existingIdx = current.findIndex(
+          (s) => s.id === rawId || s.label.toLowerCase() === label.toLowerCase()
+        );
+        if (existingIdx >= 0) {
+          current[existingIdx] = { id: current[existingIdx].id, label };
+        } else {
+          current.push({ id: rawId, label });
+        }
+        await saveSaasSegments(current);
+        res.json({ ok: true, segments: current, created: { id: rawId, label } });
+      } catch {
+        res.status(500).json({ ok: false, error: 'Erro ao salvar segmento.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/saas/segments/:id',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      try {
+        const id = (req.params.id || '').trim();
+        const current = await loadSaasSegments();
+        const next = current.filter((s) => s.id !== id);
+        await saveSaasSegments(next.length > 0 ? next : DEFAULT_SEGMENTS);
+        res.json({ ok: true, segments: next.length > 0 ? next : DEFAULT_SEGMENTS });
+      } catch {
+        res.status(500).json({ ok: false, error: 'Erro ao remover segmento.' });
+      }
+    }
+  );
 }

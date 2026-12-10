@@ -20,9 +20,15 @@ export type CompanyNiche =
   | 'controle_de_pragas'
   | 'madeireira'
   | 'supermercado'
-  | 'outro';
+  | 'outro'
+  | string;
 
 export type NicheType = CompanyNiche;
+
+export interface SaasSegmentItem {
+  id: string;
+  label: string;
+}
 
 export interface TeamUser {
   id: string;

@@ -46,7 +46,10 @@ export const ContatosScreen: React.FC = () => {
   const [selectedTag, setSelectedTag] = useState(activeCompany.tags[0]?.name || '');
   const [assigneeId, setAssigneeId] = useState(activeUser.id);
 
-  const nicheMeta = NICHE_META[activeCompany.niche];
+  const nicheMeta = NICHE_META[activeCompany.niche] || {
+    ...NICHE_META.outro,
+    label: activeCompany.niche || NICHE_META.outro.label,
+  };
 
   const filteredContacts = useMemo(() => {
     return activeCompany.contacts.filter((c) => {

@@ -371,7 +371,10 @@ export const CaixaEntradaScreen: React.FC = () => {
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  const nicheMeta = NICHE_META[activeCompany.niche];
+  const nicheMeta = NICHE_META[activeCompany.niche] || {
+    ...NICHE_META.outro,
+    label: activeCompany.niche || NICHE_META.outro.label,
+  };
 
   const resolveContact = (contactId: string) => {
     const existing = activeCompany.contacts.find((c) => c.id === contactId);
