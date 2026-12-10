@@ -1,11 +1,11 @@
 import {
-  CompanyNiche,
-  CompanyWorkspace,
+  type CompanyNiche,
+  type CompanyWorkspace,
   DEFAULT_ADMIN_SECTIONS,
   DEFAULT_ATENDENTE_SECTIONS,
   DEFAULT_MASTER_SECTIONS,
-  NotificationItem,
-} from '../types/crm';
+  type NotificationItem,
+} from '../types/crm.ts';
 
 export const KITCHEN_IMG_URL =
   '/src/assets/images/whatsapp_kitchen_inspection_1796688408687.jpg';
