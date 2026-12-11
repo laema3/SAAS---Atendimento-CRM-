@@ -121,6 +121,100 @@ export function ensureMessageTimestampWithDate(
   return `${datePart} · ${trimmed}`;
 }
 
+export function parseMessageTimestampMs(
+  rawTimestamp?: string,
+  msgId?: string,
+  convFallbackDate?: string
+): number {
+  let idEpochMs = 0;
+  if (msgId) {
+    const epochMatch = msgId.match(/(?:^|-)(\d{13})(?:-|$)/);
+    if (epochMatch) {
+      const ms = Number(epochMatch[1]);
+      if (ms > 1_600_000_000_000 && ms < 4_000_000_000_000) {
+        idEpochMs = ms;
+      }
+    }
+  }
+
+  const trimmed = (rawTimestamp || '').trim();
+  const lower = trimmed.toLowerCase();
+
+  if (lower === 'agora') {
+    return idEpochMs || Date.now();
+  }
+
+  // Handle "Ontem" explicitly before ensureMessageTimestampWithDate defaults to today
+  if (lower.startsWith('ontem')) {
+    const dt = new Date();
+    dt.setDate(dt.getDate() - 1);
+    const timeMatch = trimmed.match(/\b(\d{1,2}):(\d{2})\b/);
+    if (timeMatch) {
+      dt.setHours(Number(timeMatch[1]), Number(timeMatch[2]), 0, 0);
+    } else {
+      dt.setHours(12, 0, 0, 0);
+    }
+    return dt.getTime();
+  }
+
+  const normalized = ensureMessageTimestampWithDate(trimmed, msgId, convFallbackDate);
+  const fullMatch = normalized.match(
+    /(\d{2})\/(\d{2})(?:\/(\d{2,4}))?(?:\D+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/
+  );
+  if (fullMatch) {
+    const day = Number(fullMatch[1]);
+    const month = Number(fullMatch[2]) - 1;
+    const rawYear = fullMatch[3];
+    const year = rawYear
+      ? rawYear.length === 2
+        ? 2000 + Number(rawYear)
+        : Number(rawYear)
+      : new Date().getFullYear();
+    const hour = fullMatch[4] ? Number(fullMatch[4]) : 0;
+    const minute = fullMatch[5] ? Number(fullMatch[5]) : 0;
+    const second = fullMatch[6] ? Number(fullMatch[6]) : 0;
+    const parsedMs = new Date(year, month, day, hour, minute, second, 0).getTime();
+    if (Number.isFinite(parsedMs)) {
+      // If msgId carries exact ms within the same minute, prefer its sub-minute precision
+      if (idEpochMs > 0 && Math.abs(idEpochMs - parsedMs) < 90_000) {
+        return idEpochMs;
+      }
+      return parsedMs;
+    }
+  }
+
+  return idEpochMs;
+}
+
+export function getConversationLatestTimestampMs(
+  conv: {
+    lastMessageTime?: string;
+    messages?: Array<{ id?: string; timestamp?: string }>;
+  },
+  contactCreatedAt?: string
+): number {
+  let latest = 0;
+  if (conv.lastMessageTime) {
+    const lastMsg =
+      conv.messages && conv.messages.length > 0
+        ? conv.messages[conv.messages.length - 1]
+        : undefined;
+    const ts = parseMessageTimestampMs(
+      conv.lastMessageTime,
+      lastMsg?.id,
+      contactCreatedAt
+    );
+    if (ts > latest) latest = ts;
+  }
+  if (Array.isArray(conv.messages)) {
+    for (const m of conv.messages) {
+      const ts = parseMessageTimestampMs(m.timestamp, m.id, contactCreatedAt);
+      if (ts > latest) latest = ts;
+    }
+  }
+  return latest;
+}
+
 export function formatDateTimeNow(): string {
   const now = new Date();
   const d = now.toLocaleDateString('pt-BR');

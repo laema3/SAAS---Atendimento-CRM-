@@ -39,11 +39,13 @@ import {
   downloadFile,
   ensureMessageTimestampWithDate,
   formatCurrentTime,
+  getConversationLatestTimestampMs,
   getInitials,
   getLocalIsoDate,
   getTimeWithOffset,
   interpolateTemplate,
   maskPhoneForRole,
+  parseMessageTimestampMs,
 } from '../utils/crmHelpers';
 import {
   sendWhatsAppMessage,
@@ -638,6 +640,7 @@ export const CaixaEntradaScreen: React.FC = () => {
     setCallTimerSeconds(0);
   };
 
+  const messagesTopRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const nicheMeta = NICHE_META[activeCompany.niche] || {
@@ -745,6 +748,12 @@ export const CaixaEntradaScreen: React.FC = () => {
         if (!match) return false;
       }
       return true;
+    }).sort((a, b) => {
+      const contactA = resolveContact(a.contactId);
+      const contactB = resolveContact(b.contactId);
+      const tsA = getConversationLatestTimestampMs(a, contactA.createdAt);
+      const tsB = getConversationLatestTimestampMs(b, contactB.createdAt);
+      return tsB - tsA;
     });
   }, [
     permittedConversations,
@@ -768,6 +777,23 @@ export const CaixaEntradaScreen: React.FC = () => {
     if (!activeConversation) return null;
     return resolveContact(activeConversation.contactId);
   }, [activeConversation, activeCompany.contacts]);
+
+  // Sort messages inside the active conversation from newest to oldest (today on top, yesterday below, etc.)
+  const orderedActiveMessages = useMemo(() => {
+    if (!activeConversation) return [];
+    const fallbackDate = activeContact?.createdAt;
+    return activeConversation.messages
+      .map((msg, originalIdx) => ({
+        msg,
+        originalIdx,
+        ts: parseMessageTimestampMs(msg.timestamp, msg.id, fallbackDate),
+      }))
+      .sort((a, b) => {
+        if (b.ts !== a.ts) return b.ts - a.ts;
+        return b.originalIdx - a.originalIdx;
+      })
+      .map((entry) => entry.msg);
+  }, [activeConversation?.messages, activeContact?.createdAt]);
 
   // Apply prefilled draft message from Follow-ups / Cobranças
   useEffect(() => {
@@ -869,8 +895,8 @@ export const CaixaEntradaScreen: React.FC = () => {
   }, [activeConversation?.id]);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeConversation?.messages.length]);
+    messagesTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, [activeConversation?.id, activeConversation?.messages.length]);
 
   // Automatically sync any local data: media to server & heal missing mediaUrl for files/images in the open conversation
   useEffect(() => {
@@ -1701,6 +1727,27 @@ export const CaixaEntradaScreen: React.FC = () => {
                 activeUser.role,
                 activeCompany.settings.lgpdMaskPhone
               );
+              let newestConvMsg = conv.messages[conv.messages.length - 1];
+              let newestConvMsgTs = newestConvMsg
+                ? parseMessageTimestampMs(
+                    newestConvMsg.timestamp,
+                    newestConvMsg.id,
+                    contact.createdAt
+                  )
+                : 0;
+              for (const m of conv.messages) {
+                const ts = parseMessageTimestampMs(m.timestamp, m.id, contact.createdAt);
+                if (ts >= newestConvMsgTs) {
+                  newestConvMsgTs = ts;
+                  newestConvMsg = m;
+                }
+              }
+              const displayLastTime = ensureMessageTimestampWithDate(
+                newestConvMsg?.timestamp || conv.lastMessageTime,
+                newestConvMsg?.id,
+                contact.createdAt
+              );
+              const displayLastMessage = newestConvMsg?.text || conv.lastMessage;
 
               return (
                 <button
@@ -1731,18 +1778,14 @@ export const CaixaEntradaScreen: React.FC = () => {
                         {contact.name}
                       </span>
                       <span className="text-[10px] text-red-600 tabular-nums shrink-0 font-semibold ml-auto">
-                        {ensureMessageTimestampWithDate(
-                          conv.lastMessageTime,
-                          conv.messages[conv.messages.length - 1]?.id,
-                          contact.createdAt
-                        )}
+                        {displayLastTime}
                       </span>
                     </div>
                     <div className="text-xs text-slate-500 tabular-nums mt-0.5 leading-tight">
                       {displayPhone}
                     </div>
                     <div className="text-xs text-slate-600 truncate mt-1 leading-normal">
-                      {conv.lastMessage}
+                      {displayLastMessage}
                     </div>
                     {primaryTag && (
                       <span
@@ -1954,9 +1997,10 @@ export const CaixaEntradaScreen: React.FC = () => {
               </form>
             )}
 
-            {/* Messages Feed (Soft warm background matching screenshot) */}
+            {/* Messages Feed (Newest messages at the top, older days below) */}
             <div className="flex-1 overflow-y-auto bg-[#FAF8F5] px-5 py-4 space-y-3">
-              {activeConversation.messages.map((msg, idx) => {
+              <div ref={messagesTopRef} />
+              {orderedActiveMessages.map((msg, idx) => {
                 const fullMsgTimestamp = ensureMessageTimestampWithDate(
                   msg.timestamp,
                   msg.id,
@@ -1964,7 +2008,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                 );
                 const currentDateOnly =
                   fullMsgTimestamp.match(/\d{2}\/\d{2}\/\d{4}/)?.[0] || '';
-                const prevMsg = idx > 0 ? activeConversation.messages[idx - 1] : null;
+                const prevMsg = idx > 0 ? orderedActiveMessages[idx - 1] : null;
                 const prevDateOnly = prevMsg
                   ? ensureMessageTimestampWithDate(
                       prevMsg.timestamp,

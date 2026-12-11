@@ -58,8 +58,10 @@ import {
   evaluateBusinessHours,
   formatCurrentTime,
   formatDateTimeNow,
+  getConversationLatestTimestampMs,
   interpolateTemplate,
   parseDueDateTimeMs,
+  parseMessageTimestampMs,
   playNotificationChime,
   triggerBrowserAlert,
 } from '../utils/crmHelpers';
@@ -1722,6 +1724,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             msgIndexById.set(m.id, mergedMsgs.length);
             mergedMsgs.push(m);
           }
+          mergedMsgs.sort((a, b) => {
+            const ta = parseMessageTimestampMs(a.timestamp, a.id);
+            const tb = parseMessageTimestampMs(b.timestamp, b.id);
+            return ta - tb;
+          });
           const lastMsgObj = mergedMsgs[mergedMsgs.length - 1];
           const preferRemoteMeta =
             (rc.transfersCount || 0) >= (lc.transfersCount || 0);
@@ -1741,6 +1748,15 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ? extractCompanyConfig(prev)
         : {};
 
+      const sortedMergedConversations = Array.from(convMap.values()).sort((a, b) => {
+        const ca = contactMap.get(a.contactId)?.createdAt;
+        const cb = contactMap.get(b.contactId)?.createdAt;
+        return (
+          getConversationLatestTimestampMs(b, cb) -
+          getConversationLatestTimestampMs(a, ca)
+        );
+      });
+
       const nextWorkspace = upgradeToLSGuaratoWorkspace({
         ...remoteCompany,
         ...configOverlay,
@@ -1748,7 +1764,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? prev.users
           : [...remoteUsers, ...localUsers],
         contacts: Array.from(contactMap.values()),
-        conversations: Array.from(convMap.values()),
+        conversations: sortedMergedConversations,
         appointments: Array.isArray(remoteCompany.appointments)
           ? remoteCompany.appointments
           : prev.appointments || [],
@@ -2419,22 +2435,33 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                         }
                       : m
                   )
-                : [...existingConv.messages, chatMsg];
+                : [...existingConv.messages, chatMsg].sort((a, b) => {
+                    const ta = parseMessageTimestampMs(a.timestamp, a.id, resolvedContact.createdAt);
+                    const tb = parseMessageTimestampMs(b.timestamp, b.id, resolvedContact.createdAt);
+                    return ta - tb;
+                  });
+              const newestMsgInConv = nextMessages[nextMessages.length - 1] || chatMsg;
+              const incomingIsNewest = newestMsgInConv.id === chatMsg.id;
               const updatedConv = {
                 ...existingConv,
                 status: alreadyHasMsg ? existingConv.status : ('aberta' as const),
-                unanswered: alreadyHasMsg ? existingConv.unanswered : true,
+                unanswered: alreadyHasMsg ? existingConv.unanswered : incomingIsNewest ? true : existingConv.unanswered,
                 unreadCount: alreadyHasMsg ? existingConv.unreadCount : existingConv.unreadCount + 1,
-                lastMessage: alreadyHasMsg ? existingConv.lastMessage : msg.text,
-                lastMessageTime: alreadyHasMsg ? existingConv.lastMessageTime : timeStr,
+                lastMessage: newestMsgInConv.text || existingConv.lastMessage,
+                lastMessageTime: newestMsgInConv.timestamp || existingConv.lastMessageTime,
                 messages: nextMessages,
               };
-              nextConversations = alreadyHasMsg
-                ? comp.conversations.map((c) => (c.id === existingConv.id ? updatedConv : c))
-                : [
-                    updatedConv,
-                    ...comp.conversations.filter((c) => c.id !== existingConv.id),
-                  ];
+              nextConversations = [
+                updatedConv,
+                ...comp.conversations.filter((c) => c.id !== existingConv.id),
+              ].sort((a, b) => {
+                const ca = nextContacts.find((c) => c.id === a.contactId)?.createdAt;
+                const cb = nextContacts.find((c) => c.id === b.contactId)?.createdAt;
+                return (
+                  getConversationLatestTimestampMs(b, cb) -
+                  getConversationLatestTimestampMs(a, ca)
+                );
+              });
             } else {
               const newConv: Conversation = {
                 id: `conv-wa-${deterministicKey}`,
@@ -2452,7 +2479,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 transfersCount: 0,
                 messages: [chatMsg],
               };
-              nextConversations = [newConv, ...comp.conversations];
+              nextConversations = [newConv, ...comp.conversations].sort((a, b) => {
+                const ca = nextContacts.find((c) => c.id === a.contactId)?.createdAt;
+                const cb = nextContacts.find((c) => c.id === b.contactId)?.createdAt;
+                return (
+                  getConversationLatestTimestampMs(b, cb) -
+                  getConversationLatestTimestampMs(a, ca)
+                );
+              });
             }
 
             return {
