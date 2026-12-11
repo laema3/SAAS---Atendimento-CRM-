@@ -48,11 +48,77 @@ export function formatTodayPtBr(): string {
   return formatted.charAt(0).toUpperCase() + formatted.slice(1);
 }
 
-export function formatCurrentTime(): string {
-  return new Date().toLocaleTimeString('pt-BR', {
+export function formatCurrentTime(epochMs?: number): string {
+  const dt =
+    typeof epochMs === 'number' && Number.isFinite(epochMs) && epochMs > 0
+      ? new Date(epochMs)
+      : new Date();
+  const d = dt.toLocaleDateString('pt-BR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  });
+  const t = dt.toLocaleTimeString('pt-BR', {
     hour: '2-digit',
     minute: '2-digit',
   });
+  return `${d} · ${t}`;
+}
+
+export function ensureMessageTimestampWithDate(
+  rawTimestamp?: string,
+  msgId?: string,
+  convFallbackDate?: string
+): string {
+  const trimmed = (rawTimestamp || '').trim();
+  // Already has DD/MM/YYYY or DD/MM
+  if (/\d{2}\/\d{2}(\/\d{2,4})?/.test(trimmed)) {
+    return trimmed;
+  }
+
+  // Try to extract epoch ms from message ID (e.g., msg-1765456789123, sys-1765456789123, m-1765456789123)
+  let datePart = '';
+  if (msgId) {
+    const epochMatch = msgId.match(/(?:^|-)(\d{13})(?:-|$)/);
+    if (epochMatch) {
+      const ms = Number(epochMatch[1]);
+      if (ms > 1_600_000_000_000 && ms < 4_000_000_000_000) {
+        datePart = new Date(ms).toLocaleDateString('pt-BR', {
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+        });
+      }
+    }
+  }
+
+  if (!datePart && convFallbackDate && /\d{2}\/\d{2}\/\d{4}/.test(convFallbackDate)) {
+    datePart = convFallbackDate.match(/\d{2}\/\d{2}\/\d{4}/)?.[0] || '';
+  }
+
+  if (!datePart) {
+    datePart = new Date().toLocaleDateString('pt-BR', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    });
+  }
+
+  if (!trimmed || trimmed.toLowerCase() === 'agora' || trimmed.toLowerCase() === 'hoje') {
+    const nowTime = new Date().toLocaleTimeString('pt-BR', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    return `${datePart} · ${nowTime}`;
+  }
+
+  // Extract HH:mm if present (e.g. "14:32" or "Hoje, 14:32")
+  const timeMatch = trimmed.match(/\b(\d{1,2}:\d{2})\b/);
+  if (timeMatch) {
+    return `${datePart} · ${timeMatch[1]}`;
+  }
+
+  return `${datePart} · ${trimmed}`;
 }
 
 export function formatDateTimeNow(): string {

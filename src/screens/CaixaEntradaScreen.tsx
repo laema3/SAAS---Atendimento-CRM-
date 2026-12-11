@@ -27,11 +27,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
-import {
-  KITCHEN_IMG_URL,
-  NICHE_META,
-  SERVICE_VIDEO_THUMB_URL,
-} from '../data/seedData';
+import { NICHE_META } from '../data/seedData';
 import {
   ChannelType,
   ChatMessage,
@@ -40,6 +36,7 @@ import {
 import {
   computeFollowUpGroup,
   downloadFile,
+  ensureMessageTimestampWithDate,
   formatCurrentTime,
   getInitials,
   getLocalIsoDate,
@@ -558,8 +555,8 @@ export const CaixaEntradaScreen: React.FC = () => {
           unreadCount: 0,
           unanswered: false,
           lastMessage: 'Chamada iniciada manualmente',
-          lastMessageTime: 'Agora',
-          startedAt: 'Hoje',
+          lastMessageTime: formatCurrentTime(),
+          startedAt: formatCurrentTime(),
           durationMinutes: 0,
           firstResponseMinutes: 0,
           transfersCount: 0,
@@ -570,7 +567,7 @@ export const CaixaEntradaScreen: React.FC = () => {
               sender: 'system',
               type: 'system',
               text: `Conversa/chamada iniciada manualmente por ${activeUser.name}`,
-              timestamp: 'Agora',
+              timestamp: formatCurrentTime(),
             },
           ],
         });
@@ -735,6 +732,41 @@ export const CaixaEntradaScreen: React.FC = () => {
     }
   };
 
+  const compressImageDataUrl = (rawDataUrl: string): Promise<string> =>
+    new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 1280;
+          let { width, height } = img;
+          if (width > maxDim || height > maxDim) {
+            if (width >= height) {
+              height = Math.round((height * maxDim) / width);
+              width = maxDim;
+            } else {
+              width = Math.round((width * maxDim) / height);
+              height = maxDim;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(rawDataUrl);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, width, height);
+          const compressed = canvas.toDataURL('image/jpeg', 0.85);
+          resolve(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
+        } catch {
+          resolve(rawDataUrl);
+        }
+      };
+      img.onerror = () => resolve(rawDataUrl);
+      img.src = rawDataUrl;
+    });
+
   const handleRealFileSelected = (
     kind: 'image' | 'video' | 'audio' | 'pdf',
     file: File
@@ -745,8 +777,10 @@ export const CaixaEntradaScreen: React.FC = () => {
       return;
     }
     const reader = new FileReader();
-    reader.onload = (e) => {
-      const dataUrl = e.target?.result as string;
+    reader.onload = async (e) => {
+      const rawDataUrl = e.target?.result as string;
+      const dataUrl =
+        kind === 'image' ? await compressImageDataUrl(rawDataUrl) : rawDataUrl;
       const now = formatCurrentTime();
       let msg: ChatMessage;
 
@@ -756,8 +790,9 @@ export const CaixaEntradaScreen: React.FC = () => {
           sender: 'agent',
           senderName: activeUser.name,
           type: 'image',
-          text: file.name ? `[Imagem] ${file.name}` : 'Imagem enviada',
+          text: file.name ? `[Imagem] ${file.name}` : '[Imagem enviada]',
           mediaUrl: dataUrl,
+          fileName: file.name || 'imagem.jpg',
           timestamp: now,
           read: true,
         };
@@ -767,8 +802,9 @@ export const CaixaEntradaScreen: React.FC = () => {
           sender: 'agent',
           senderName: activeUser.name,
           type: 'video',
-          text: file.name ? `[Vídeo] ${file.name}` : 'Vídeo enviado',
+          text: file.name ? `[Vídeo] ${file.name}` : '[Vídeo enviado]',
           mediaUrl: dataUrl,
+          fileName: file.name || 'video.mp4',
           duration: '0:30',
           timestamp: now,
           read: true,
@@ -779,8 +815,9 @@ export const CaixaEntradaScreen: React.FC = () => {
           sender: 'agent',
           senderName: activeUser.name,
           type: 'audio',
-          text: 'Áudio enviado',
+          text: '[Áudio enviado]',
           mediaUrl: dataUrl,
+          fileName: file.name || 'audio.mp3',
           duration: '0:15',
           timestamp: now,
           read: true,
@@ -801,7 +838,33 @@ export const CaixaEntradaScreen: React.FC = () => {
       }
 
       appendMessage(msg, false);
-      showToast(`Arquivo "${file.name}" enviado com sucesso.`, 'success');
+
+      if (
+        activeCompany.whatsapp.status === 'conectado' &&
+        activeContact?.phone
+      ) {
+        const sendRes = await sendWhatsAppMessage(
+          activeContact.phone,
+          '',
+          activeContact.whatsappJid,
+          undefined,
+          {
+            mediaUrl: dataUrl,
+            mediaType: kind,
+            fileName: file.name || undefined,
+          }
+        );
+        if (!sendRes.ok) {
+          showToast(
+            `Anexo salvo na conversa, mas o WhatsApp retornou: ${
+              sendRes.error || 'erro ao enviar mídia'
+            }`,
+            'warning'
+          );
+          return;
+        }
+      }
+      showToast(`Arquivo "${file.name || 'anexo'}" enviado com sucesso.`, 'success');
     };
     reader.onerror = () => {
       showToast('Erro ao ler o arquivo selecionado.', 'warning');
@@ -1273,8 +1336,12 @@ export const CaixaEntradaScreen: React.FC = () => {
                       <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
                         {contact.name}
                       </span>
-                      <span className="text-[11px] text-slate-400 tabular-nums shrink-0 font-medium ml-auto">
-                        {conv.lastMessageTime}
+                      <span className="text-[10px] text-slate-400 tabular-nums shrink-0 font-medium ml-auto">
+                        {ensureMessageTimestampWithDate(
+                          conv.lastMessageTime,
+                          conv.messages[conv.messages.length - 1]?.id,
+                          contact.createdAt
+                        )}
                       </span>
                     </div>
                     <div className="text-xs text-slate-500 tabular-nums mt-0.5 leading-tight">
@@ -1495,216 +1562,262 @@ export const CaixaEntradaScreen: React.FC = () => {
 
             {/* Messages Feed (Soft warm background matching screenshot) */}
             <div className="flex-1 overflow-y-auto bg-[#FAF8F5] px-5 py-4 space-y-3">
-              {activeConversation.messages.map((msg) => {
+              {activeConversation.messages.map((msg, idx) => {
+                const fullMsgTimestamp = ensureMessageTimestampWithDate(
+                  msg.timestamp,
+                  msg.id,
+                  activeContact.createdAt
+                );
+                const currentDateOnly =
+                  fullMsgTimestamp.match(/\d{2}\/\d{2}\/\d{4}/)?.[0] || '';
+                const prevMsg = idx > 0 ? activeConversation.messages[idx - 1] : null;
+                const prevDateOnly = prevMsg
+                  ? ensureMessageTimestampWithDate(
+                      prevMsg.timestamp,
+                      prevMsg.id,
+                      activeContact.createdAt
+                    ).match(/\d{2}\/\d{2}\/\d{4}/)?.[0] || ''
+                  : '';
+                const showDateDivider =
+                  Boolean(currentDateOnly) && currentDateOnly !== prevDateOnly;
+
+                const dateDividerNode = showDateDivider ? (
+                  <div className="flex justify-center my-2">
+                    <span className="bg-slate-200/80 text-slate-700 text-[10px] font-bold px-3 py-1 rounded-full shadow-2xs tabular-nums">
+                      {currentDateOnly}
+                    </span>
+                  </div>
+                ) : null;
+
                 if (msg.sender === 'system') {
                   return (
-                    <div key={msg.id} className="flex justify-center my-2">
-                      <div className="bg-amber-50/95 border border-amber-200/80 text-amber-900 text-[11px] px-3 py-1.5 rounded-lg max-w-lg text-center shadow-2xs">
-                        {msg.text} · <span className="tabular-nums">{msg.timestamp}</span>
+                    <React.Fragment key={msg.id}>
+                      {dateDividerNode}
+                      <div className="flex justify-center my-2">
+                        <div className="bg-amber-50/95 border border-amber-200/80 text-amber-900 text-[11px] px-3 py-1.5 rounded-lg max-w-lg text-center shadow-2xs">
+                          {msg.text} · <span className="tabular-nums">{fullMsgTimestamp}</span>
+                        </div>
                       </div>
-                    </div>
+                    </React.Fragment>
                   );
                 }
 
                 const isAgent = msg.sender === 'agent';
                 const isPlaying = playingMediaId === msg.id;
 
-                const isImage = msg.type === 'image' || msg.text?.startsWith('[Imagem recebida]') || msg.text?.startsWith('[Imagem]');
-                const isVideo = msg.type === 'video' || msg.text?.startsWith('[Vídeo recebido]') || msg.text?.startsWith('[Vídeo]');
-                const isAudio = msg.type === 'audio' || msg.text?.startsWith('[Áudio recebido]') || msg.text?.startsWith('[Áudio]');
+                const isImage =
+                  msg.type === 'image' ||
+                  msg.text?.startsWith('[Imagem recebida]') ||
+                  msg.text?.startsWith('[Imagem enviada]') ||
+                  msg.text?.startsWith('[Imagem]');
+                const isVideo =
+                  msg.type === 'video' ||
+                  msg.text?.startsWith('[Vídeo recebido]') ||
+                  msg.text?.startsWith('[Vídeo enviado]') ||
+                  msg.text?.startsWith('[Vídeo]');
+                const isAudio =
+                  msg.type === 'audio' ||
+                  msg.text?.startsWith('[Áudio recebido]') ||
+                  msg.text?.startsWith('[Áudio enviado]') ||
+                  msg.text?.startsWith('[Áudio]');
                 const isPdf = msg.type === 'pdf' || msg.text?.startsWith('[Arquivo]');
 
                 const isGenericPlaceholder =
                   msg.text === '[Vídeo recebido]' ||
+                  msg.text === '[Vídeo enviado]' ||
                   msg.text === '[Imagem recebida]' ||
+                  msg.text === '[Imagem enviada]' ||
                   msg.text === '[Áudio recebido]' ||
+                  msg.text === '[Áudio enviado]' ||
                   msg.text === '[Arquivo recebido]';
                 const captionText = isGenericPlaceholder ? null : msg.text;
+                const hasRealImage =
+                  Boolean(msg.mediaUrl) && !msg.mediaUrl!.includes('whatsapp_kitchen');
 
                 return (
-                  <div
-                    key={msg.id}
-                    className={`flex ${isAgent ? 'justify-end' : 'justify-start'}`}
-                  >
-                    <div
-                      className={`max-w-[85%] sm:max-w-[72%] rounded-2xl p-4 shadow-xs transition-all ${
-                        isAgent
-                          ? 'bg-[#DCFCE7] text-slate-900'
-                          : 'bg-white border border-slate-100/90 text-slate-900'
-                      }`}
-                    >
-                      {/* IMAGE MESSAGE */}
-                      {isImage && (
-                        <div className="mb-2">
-                          <button
-                            type="button"
-                            onClick={() => setLightboxImage(msg.mediaUrl || KITCHEN_IMG_URL)}
-                            className="rounded-xl overflow-hidden hover:opacity-95 transition-opacity max-w-full cursor-pointer text-left block group border border-amber-300/40"
-                            title="Clique para ampliar"
-                          >
-                            {msg.mediaUrl && !msg.mediaUrl.includes('whatsapp_kitchen') ? (
-                              <div className="relative">
-                                <img
-                                  src={msg.mediaUrl}
-                                  alt={msg.fileName || 'Imagem recebida'}
-                                  className="max-h-64 rounded-xl object-cover w-full shadow-2xs"
-                                />
-                                <div className="absolute inset-0 bg-black/25 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white text-xs font-semibold rounded-xl gap-1">
-                                  <ZoomIn className="w-4 h-4" /> Ampliar foto
+                  <React.Fragment key={msg.id}>
+                    {dateDividerNode}
+                    <div className={`flex ${isAgent ? 'justify-end' : 'justify-start'}`}>
+                      <div
+                        className={`max-w-[85%] sm:max-w-[72%] rounded-2xl p-4 shadow-xs transition-all ${
+                          isAgent
+                            ? 'bg-[#DCFCE7] text-slate-900'
+                            : 'bg-white border border-slate-100/90 text-slate-900'
+                        }`}
+                      >
+                        {/* IMAGE MESSAGE */}
+                        {isImage && (
+                          <div className="mb-2">
+                            {hasRealImage ? (
+                              <button
+                                type="button"
+                                onClick={() => setLightboxImage(msg.mediaUrl!)}
+                                className="rounded-xl overflow-hidden hover:opacity-95 transition-opacity max-w-full cursor-pointer text-left block group border border-slate-200/80"
+                                title="Clique para ampliar"
+                              >
+                                <div className="relative">
+                                  <img
+                                    src={msg.mediaUrl}
+                                    alt={msg.fileName || 'Imagem'}
+                                    className="max-h-72 rounded-xl object-contain bg-slate-950/5 w-full shadow-2xs"
+                                  />
+                                  <div className="absolute inset-0 bg-black/25 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white text-xs font-semibold rounded-xl gap-1">
+                                    <ZoomIn className="w-4 h-4" /> Ampliar imagem
+                                  </div>
+                                </div>
+                              </button>
+                            ) : (
+                              <div className="bg-slate-100 border border-slate-200 rounded-xl p-4 flex items-center gap-3 text-slate-700 w-64 max-w-full">
+                                <ImageIcon className="w-6 h-6 text-slate-500 shrink-0" />
+                                <div className="min-w-0">
+                                  <div className="text-xs font-semibold truncate">
+                                    {msg.fileName || 'Imagem do WhatsApp'}
+                                  </div>
+                                  <div className="text-[10px] text-slate-500">
+                                    Pré-visualização não disponível para mensagens antigas
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* VIDEO MESSAGE */}
+                        {isVideo && (
+                          <div className="mb-2">
+                            {msg.mediaUrl ? (
+                              <div
+                                onClick={() =>
+                                  setLightboxVideo({
+                                    url: msg.mediaUrl!,
+                                    title: msg.fileName || 'Vídeo',
+                                  })
+                                }
+                                className="bg-[#1E293B] rounded-xl text-white p-4 relative w-72 max-w-full h-44 flex flex-col justify-between overflow-hidden shadow-xs cursor-pointer group"
+                                title="Clique para assistir ao vídeo"
+                              >
+                                <div className="absolute inset-0 flex items-center justify-center">
+                                  <div className="w-12 h-12 rounded-full bg-white text-slate-900 flex items-center justify-center shadow-lg group-hover:scale-110 transition-transform">
+                                    <Play className="w-5 h-5 ml-0.5 fill-slate-900 text-slate-900" />
+                                  </div>
+                                </div>
+                                <div className="z-10" />
+                                <div className="z-10 flex items-center justify-between text-xs text-slate-300">
+                                  <span className="font-medium truncate">
+                                    {msg.fileName || 'Vídeo'}
+                                  </span>
+                                  <span className="tabular-nums font-semibold shrink-0">
+                                    {msg.duration || '0:15'}
+                                  </span>
                                 </div>
                               </div>
                             ) : (
-                              <div className="bg-[#FEF08A] rounded-xl p-8 flex flex-col items-center justify-center text-amber-900 w-72 max-w-full text-center">
-                                <ImageIcon className="w-8 h-8 text-amber-800 mb-2 group-hover:scale-105 transition-transform" />
-                                <span className="text-xs font-semibold">
-                                  {msg.fileName || 'foto_armario.jpg'}
-                                </span>
-                                <span className="text-[10px] text-amber-800/80 mt-1 inline-flex items-center gap-1">
-                                  <ZoomIn className="w-3 h-3" /> Clique para ampliar
-                                </span>
+                              <div className="bg-slate-100 border border-slate-200 rounded-xl p-4 flex items-center gap-3 text-slate-700 w-64 max-w-full">
+                                <Film className="w-6 h-6 text-slate-500 shrink-0" />
+                                <div className="min-w-0">
+                                  <div className="text-xs font-semibold truncate">
+                                    {msg.fileName || 'Vídeo do WhatsApp'}
+                                  </div>
+                                  <div className="text-[10px] text-slate-500">
+                                    Mídia de mensagem anterior
+                                  </div>
+                                </div>
                               </div>
                             )}
-                          </button>
-                        </div>
-                      )}
-
-                      {/* VIDEO MESSAGE */}
-                      {isVideo && (
-                        <div className="mb-2">
-                          <div
-                            onClick={() => {
-                              if (msg.mediaUrl) {
-                                setLightboxVideo({
-                                  url: msg.mediaUrl,
-                                  title: msg.fileName || 'Vídeo recebido',
-                                });
-                              } else {
-                                setLightboxVideo({
-                                  url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4',
-                                  title: msg.fileName || 'video_cozinha.mp4',
-                                });
-                              }
-                            }}
-                            className="bg-[#1E293B] rounded-xl text-white p-4 relative w-72 max-w-full h-44 flex flex-col justify-between overflow-hidden shadow-xs cursor-pointer group"
-                            title="Clique para assistir ao vídeo"
-                          >
-                            <div className="absolute inset-0 flex items-center justify-center">
-                              <div className="w-12 h-12 rounded-full bg-white text-slate-900 flex items-center justify-center shadow-lg group-hover:scale-110 transition-transform">
-                                <Play className="w-5 h-5 ml-0.5 fill-slate-900 text-slate-900" />
-                              </div>
-                            </div>
-                            <div className="z-10" />
-                            <div className="z-10 flex items-center justify-between text-xs text-slate-300">
-                              <span className="font-medium truncate">
-                                {msg.fileName || 'video_cozinha.mp4'}
-                              </span>
-                              <span className="tabular-nums font-semibold shrink-0">
-                                {msg.duration || '0:24'}
-                              </span>
-                            </div>
                           </div>
-                        </div>
-                      )}
+                        )}
 
-                      {/* AUDIO MESSAGE */}
-                      {isAudio && (
-                        <div className="flex items-center gap-2.5 py-1 min-w-[220px]">
-                          <button
-                            type="button"
-                            onClick={() => handleTogglePlayAudio(msg.id, msg.mediaUrl)}
-                            className="w-9 h-9 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0 hover:bg-emerald-700 shadow-2xs transition-transform active:scale-95"
-                            aria-label={isPlaying ? 'Pausar áudio' : 'Ouvir áudio'}
-                          >
-                            {isPlaying ? (
-                              <Pause className="w-4 h-4 fill-white" />
-                            ) : (
-                              <Play className="w-4 h-4 ml-0.5 fill-white" />
-                            )}
-                          </button>
-                          <div className="flex-1 min-w-0">
-                            <div className="flex items-end gap-[2px] h-6">
-                              {[35, 65, 90, 50, 80, 40, 75, 95, 55, 45, 85, 60, 40, 70, 50, 30].map(
-                                (h, idx) => (
-                                  <span
-                                    key={idx}
-                                    className={`w-1 rounded-full transition-all duration-150 ${
-                                      isPlaying && idx <= 10
-                                        ? 'bg-emerald-600 animate-pulse'
-                                        : isPlaying
-                                        ? 'bg-emerald-500'
-                                        : 'bg-slate-400/70'
-                                    }`}
-                                    style={{
-                                      height: isPlaying ? `${Math.max(25, (h * 1.1) % 100)}%` : `${h}%`,
-                                    }}
-                                  />
-                                )
+                        {/* AUDIO MESSAGE */}
+                        {isAudio && (
+                          <div className="flex items-center gap-2.5 py-1 min-w-[220px]">
+                            <button
+                              type="button"
+                              onClick={() => handleTogglePlayAudio(msg.id, msg.mediaUrl)}
+                              className="w-9 h-9 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0 hover:bg-emerald-700 shadow-2xs transition-transform active:scale-95"
+                              aria-label={isPlaying ? 'Pausar áudio' : 'Ouvir áudio'}
+                            >
+                              {isPlaying ? (
+                                <Pause className="w-4 h-4 fill-white" />
+                              ) : (
+                                <Play className="w-4 h-4 ml-0.5 fill-white" />
                               )}
-                            </div>
-                            <div className="text-[10px] text-slate-500 tabular-nums mt-0.5">
-                              {isPlaying ? 'Reproduzindo áudio...' : `${msg.duration || '0:24'} · Mensagem de voz`}
+                            </button>
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-end gap-[2px] h-6">
+                                {[35, 65, 90, 50, 80, 40, 75, 95, 55, 45, 85, 60, 40, 70, 50, 30].map(
+                                  (h, idxBar) => (
+                                    <span
+                                      key={idxBar}
+                                      className={`w-1 rounded-full transition-all duration-150 ${
+                                        isPlaying && idxBar <= 10
+                                          ? 'bg-emerald-600 animate-pulse'
+                                          : isPlaying
+                                          ? 'bg-emerald-500'
+                                          : 'bg-slate-400/70'
+                                      }`}
+                                      style={{
+                                        height: isPlaying ? `${Math.max(25, (h * 1.1) % 100)}%` : `${h}%`,
+                                      }}
+                                    />
+                                  )
+                                )}
+                              </div>
+                              <div className="text-[10px] text-slate-500 tabular-nums mt-0.5">
+                                {isPlaying ? 'Reproduzindo áudio...' : `${msg.duration || '0:24'} · Mensagem de voz`}
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      )}
+                        )}
 
-                      {/* PDF DOCUMENT */}
-                      {isPdf && (
-                        <div className="mb-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (msg.mediaUrl) {
-                                if (msg.mediaUrl.startsWith('data:')) {
-                                  try {
-                                    const arr = msg.mediaUrl.split(',');
-                                    const mimeMatch = arr[0].match(/:(.*?);/);
-                                    const mime = mimeMatch ? mimeMatch[1] : 'application/pdf';
-                                    const bstr = atob(arr[1]);
-                                    let n = bstr.length;
-                                    const u8arr = new Uint8Array(n);
-                                    while (n--) {
-                                      u8arr[n] = bstr.charCodeAt(n);
-                                    }
-                                    const blob = new Blob([u8arr], { type: mime });
-                                    const blobUrl = URL.createObjectURL(blob);
-                                    window.open(blobUrl, '_blank');
-                                  } catch {
-                                    window.open(msg.mediaUrl, '_blank');
-                                  }
+                        {/* PDF DOCUMENT */}
+                        {isPdf && (
+                          <div className="mb-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (msg.mediaUrl) {
+                                  const a = document.createElement('a');
+                                  a.href = msg.mediaUrl;
+                                  a.download =
+                                    msg.fileName ||
+                                    msg.text?.replace('[Arquivo] ', '') ||
+                                    'documento.pdf';
+                                  a.target = '_blank';
+                                  a.rel = 'noopener noreferrer';
+                                  document.body.appendChild(a);
+                                  a.click();
+                                  document.body.removeChild(a);
                                 } else {
-                                  window.open(msg.mediaUrl, '_blank');
+                                  showToast('Arquivo indisponível.', 'info');
                                 }
-                              } else {
-                                showToast('Visualização do documento.', 'info');
-                              }
-                            }}
-                            className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white/70 hover:bg-white border border-emerald-200/80 shadow-2xs cursor-pointer text-left transition-colors"
-                            title="Clique para abrir documento"
-                          >
-                            <span className="px-1.5 py-0.5 rounded bg-red-600 text-white font-bold text-[10px] uppercase tracking-wider">
-                              PDF / Arq
-                            </span>
-                            <span className="text-xs font-semibold text-slate-800 truncate">
-                              {msg.fileName || msg.text?.replace('[Arquivo] ', '') || 'documento.pdf'}
-                            </span>
-                            <Download className="w-3.5 h-3.5 text-slate-400 ml-1" />
-                          </button>
+                              }}
+                              className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white/70 hover:bg-white border border-emerald-200/80 shadow-2xs cursor-pointer text-left transition-colors"
+                              title="Clique para baixar/abrir documento"
+                            >
+                              <span className="px-1.5 py-0.5 rounded bg-red-600 text-white font-bold text-[10px] uppercase tracking-wider">
+                                PDF / Arq
+                              </span>
+                              <span className="text-xs font-semibold text-slate-800 truncate">
+                                {msg.fileName || msg.text?.replace('[Arquivo] ', '') || 'documento.pdf'}
+                              </span>
+                              <Download className="w-3.5 h-3.5 text-slate-400 ml-1" />
+                            </button>
+                          </div>
+                        )}
+
+                        {/* Message text / Caption */}
+                        {captionText && (
+                          <p className="text-[13px] leading-relaxed whitespace-pre-wrap mt-1">
+                            {captionText}
+                          </p>
+                        )}
+
+                        <div className="text-[10px] text-slate-500 text-right mt-1.5 tabular-nums font-medium">
+                          {fullMsgTimestamp}
                         </div>
-                      )}
-
-                      {/* Message text / Caption */}
-                      {captionText && (
-                        <p className="text-[13px] leading-relaxed whitespace-pre-wrap mt-1">
-                          {captionText}
-                        </p>
-                      )}
-
-                      <div className="text-[10px] text-slate-400 text-right mt-1.5 tabular-nums font-medium">
-                        {msg.timestamp}
                       </div>
                     </div>
-                  </div>
+                  </React.Fragment>
                 );
               })}
               <div ref={messagesEndRef} />
@@ -1933,9 +2046,25 @@ export const CaixaEntradaScreen: React.FC = () => {
                   disabled={!isConversationClaimedByMe}
                   value={messageInput}
                   onChange={(e) => setMessageInput(e.target.value)}
+                  onPaste={(e) => {
+                    if (!isConversationClaimedByMe) return;
+                    const items = e.clipboardData?.items;
+                    if (!items) return;
+                    for (let i = 0; i < items.length; i++) {
+                      const item = items[i];
+                      if (item.type.startsWith('image/')) {
+                        const pastedFile = item.getAsFile();
+                        if (pastedFile) {
+                          e.preventDefault();
+                          handleRealFileSelected('image', pastedFile);
+                          return;
+                        }
+                      }
+                    }
+                  }}
                   placeholder={
                     isConversationClaimedByMe
-                      ? 'Digite uma mensagem ou / para respostas rápidas...'
+                      ? 'Digite uma mensagem, cole uma imagem (Ctrl+V) ou / para respostas rápidas...'
                       : 'Clique em "Assumir conversa" para habilitar o chat...'
                   }
                   className={`flex-1 rounded-lg border px-3.5 py-2 text-sm focus:outline-none ${

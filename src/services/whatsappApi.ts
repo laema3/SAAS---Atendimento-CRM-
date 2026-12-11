@@ -31,6 +31,7 @@ export interface IncomingBaileysMessage {
   duration?: string;
   fileName?: string;
   timestamp: number;
+  queuedAt?: number;
 }
 
 export interface SyncedWaContact {
@@ -45,11 +46,11 @@ export interface SyncedWaContact {
   updatedAt: number;
 }
 
-let activeWhatsAppCompanyId = 'dedetimax';
+let activeWhatsAppCompanyId = 'laema';
 
 export function setActiveWhatsAppCompanyId(companyId: string): void {
-  const cleaned = (companyId || 'dedetimax').trim();
-  activeWhatsAppCompanyId = cleaned || 'dedetimax';
+  const cleaned = (companyId || 'laema').trim();
+  activeWhatsAppCompanyId = cleaned || 'laema';
 }
 
 export function getActiveWhatsAppCompanyId(): string {
@@ -116,12 +117,26 @@ export async function sendWhatsAppMessage(
   phone: string,
   text: string,
   jid?: string,
-  dedupeKey?: string
+  dedupeKey?: string,
+  media?: {
+    mediaUrl: string;
+    mediaType: 'image' | 'video' | 'audio' | 'pdf';
+    fileName?: string;
+  }
 ): Promise<{ ok: boolean; jid?: string; phone?: string; error?: string }> {
   const res = await fetch(withCompanyQuery('/api/whatsapp/send'), {
     method: 'POST',
     headers: getHeaders(true),
-    body: JSON.stringify({ phone, text, jid, dedupeKey, companyId: activeWhatsAppCompanyId }),
+    body: JSON.stringify({
+      phone,
+      text,
+      jid,
+      dedupeKey,
+      mediaUrl: media?.mediaUrl,
+      mediaType: media?.mediaType,
+      fileName: media?.fileName,
+      companyId: activeWhatsAppCompanyId,
+    }),
   });
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;

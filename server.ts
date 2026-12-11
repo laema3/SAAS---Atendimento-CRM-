@@ -72,6 +72,7 @@ interface IncomingWaMessage {
   duration?: string;
   fileName?: string;
   timestamp: number;
+  queuedAt?: number;
 }
 
 interface SyncedWaContact {
@@ -212,6 +213,7 @@ function applyParsedContactsPayload(parsed: {
   ownerPhone?: string | null;
   contacts?: SyncedWaContact[];
   lidToPn?: [string, string][];
+  recentMessages?: IncomingWaMessage[];
 }): void {
   if (typeof parsed.ownerPhone === 'string' && parsed.ownerPhone.trim()) {
     lastOwnerPhone = parsed.ownerPhone.trim();
@@ -237,6 +239,19 @@ function applyParsedContactsPayload(parsed: {
       }
     }
   }
+  if (Array.isArray(parsed.recentMessages)) {
+    for (const msg of parsed.recentMessages) {
+      if (msg && typeof msg.id === 'string' && !incomingQueue.some((i) => i.id === msg.id)) {
+        incomingQueue.push({
+          ...msg,
+          queuedAt: msg.queuedAt || msg.timestamp || Date.now(),
+        });
+      }
+    }
+    if (incomingQueue.length > 500) {
+      incomingQueue.splice(0, incomingQueue.length - 500);
+    }
+  }
   state.contactsCount = contactsStore.size;
 }
 
@@ -247,6 +262,7 @@ async function loadPersistedContacts(): Promise<void> {
         ownerPhone?: string | null;
         contacts?: SyncedWaContact[];
         lidToPn?: [string, string][];
+        recentMessages?: IncomingWaMessage[];
       }>(PG_CONTACTS_KEY);
       if (pgRec && pgRec.payload) {
         applyParsedContactsPayload(pgRec.payload);
@@ -259,6 +275,7 @@ async function loadPersistedContacts(): Promise<void> {
       ownerPhone?: string | null;
       contacts?: SyncedWaContact[];
       lidToPn?: [string, string][];
+      recentMessages?: IncomingWaMessage[];
     };
     applyParsedContactsPayload(parsed);
   } catch (err) {
@@ -392,10 +409,18 @@ function schedulePersistContacts(): void {
     persistContactsTimer = null;
     try {
       fs.mkdirSync(DATA_DIR, { recursive: true });
+      const recentMessages = incomingQueue.slice(-200).map((m) => ({
+        ...m,
+        mediaUrl:
+          m.mediaUrl && m.mediaUrl.startsWith('data:') && m.mediaUrl.length > 2_500_000
+            ? undefined
+            : m.mediaUrl,
+      }));
       const payload = {
         ownerPhone: lastOwnerPhone,
         contacts: Array.from(contactsStore.values()),
         lidToPn: Array.from(lidToPnMap.entries()).slice(-5000),
+        recentMessages,
       };
       fs.writeFileSync(CONTACTS_FILE, JSON.stringify(payload), 'utf8');
       if (isPostgresReady()) {
@@ -969,6 +994,7 @@ async function processAndQueueMessage(msg: any, socket: WASocket): Promise<void>
     duration: details.duration,
     fileName: details.fileName,
     timestamp: msgTimestamp,
+    queuedAt: Date.now(),
   };
 
   if (!incomingQueue.some((i) => i.id === item.id)) {
@@ -976,6 +1002,7 @@ async function processAndQueueMessage(msg: any, socket: WASocket): Promise<void>
     if (incomingQueue.length > 500) {
       incomingQueue.shift();
     }
+    schedulePersistContacts();
   }
   state.messagesToday += 1;
   state.lastSync = formatNowBr();
@@ -1105,6 +1132,7 @@ async function extractMessageDetails(
   const doc = message.documentMessage as any;
   if (doc) {
     const fileName = doc.fileName || 'documento.pdf';
+    const mime = doc.mimetype || 'application/pdf';
     let mediaUrl: string | undefined;
     try {
       const buffer = await downloadMediaMessage(
@@ -1113,16 +1141,45 @@ async function extractMessageDetails(
         {},
         { logger, reuploadRequest: safeReupload }
       );
-      const mime = doc.mimetype || 'application/pdf';
       mediaUrl = `data:${mime};base64,${buffer.toString('base64')}`;
     } catch (err) {
       console.error('[Baileys] Error downloading document media:', err);
+    }
+    if (mime.startsWith('image/')) {
+      return {
+        type: 'image',
+        text: doc.caption ? `[Imagem] ${doc.caption}` : `[Imagem] ${fileName}`,
+        mediaUrl,
+        fileName,
+      };
     }
     return {
       type: 'pdf',
       text: `[Arquivo] ${fileName}`,
       mediaUrl,
       fileName,
+    };
+  }
+
+  const sticker = message.stickerMessage as any;
+  if (sticker) {
+    let mediaUrl: string | undefined;
+    try {
+      const buffer = await downloadMediaMessage(
+        msg,
+        'buffer',
+        {},
+        { logger, reuploadRequest: safeReupload }
+      );
+      const mime = sticker.mimetype || 'image/webp';
+      mediaUrl = `data:${mime};base64,${buffer.toString('base64')}`;
+    } catch (err) {
+      console.error('[Baileys] Error downloading sticker media:', err);
+    }
+    return {
+      type: 'image',
+      text: '[Figurinha recebida]',
+      mediaUrl,
     };
   }
 
@@ -1160,6 +1217,11 @@ async function startBaileysSession(forceFresh = false): Promise<void> {
     }
 
     const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const origKeysSet = authState.keys.set.bind(authState.keys);
+    authState.keys.set = async (data) => {
+      await origKeysSet(data);
+      schedulePersistAuthDirToPostgres();
+    };
 
     let version: [number, number, number] | undefined;
     try {
@@ -1336,11 +1398,15 @@ async function startBaileysSession(forceFresh = false): Promise<void> {
           return;
         }
 
-        const isLoggedOut =
-          statusCode === DisconnectReason.loggedOut ||
-          statusCode === DisconnectReason.badSession;
+        // Only wipe credentials if the user explicitly unlinked the device on their phone (401 loggedOut).
+        // Do NOT wipe auth on badSession (500) or connectionReplaced (440), which can occur briefly during Railway rolling deploys!
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
-        const isRestartRequired = statusCode === DisconnectReason.restartRequired;
+        const isConnectionReplaced = statusCode === DisconnectReason.connectionReplaced;
+
+        const isRestartRequired =
+          statusCode === DisconnectReason.restartRequired ||
+          statusCode === DisconnectReason.badSession;
 
         if (isLoggedOut) {
           closeActiveSocket();
@@ -1359,6 +1425,19 @@ async function startBaileysSession(forceFresh = false): Promise<void> {
           return;
         }
 
+        if (isConnectionReplaced) {
+          // Another container instance took over the session (e.g. new deploy starting up).
+          // Wait quietly before checking if we still need to reconnect, and never wipe PG_AUTH_KEY.
+          closeActiveSocket();
+          clearReconnectTimer();
+          reconnectTimer = setTimeout(() => {
+            if (!manualDisconnect) {
+              void startBaileysSession(false);
+            }
+          }, 6000);
+          return;
+        }
+
         if (isRestartRequired) {
           state.status = 'connecting';
           state.qrDataUrl = null;
@@ -1366,7 +1445,7 @@ async function startBaileysSession(forceFresh = false): Promise<void> {
           clearReconnectTimer();
           reconnectTimer = setTimeout(() => {
             void startBaileysSession(false);
-          }, 800);
+          }, 1200);
           return;
         }
 
@@ -1436,6 +1515,12 @@ async function disconnectBaileysSession(): Promise<void> {
   reconnectAttempts = 0;
 }
 
+function gracefulCloseForDeploy(): void {
+  manualDisconnect = true;
+  clearReconnectTimer();
+  closeActiveSocket();
+}
+
   return {
     companyId: paths.companyId,
     paths,
@@ -1468,6 +1553,7 @@ async function disconnectBaileysSession(): Promise<void> {
     triggerAppStateContactSync,
     startBaileysSession,
     disconnectBaileysSession,
+    gracefulCloseForDeploy,
   };
 }
 
@@ -1540,7 +1626,7 @@ async function bootstrap(): Promise<void> {
   app.set('trust proxy', 1);
   app.use(
     express.json({
-      limit: '10mb',
+      limit: '25mb',
       verify: (req, _res, buf) => {
         (req as Request & { rawBody?: Buffer }).rawBody = buf;
       },
@@ -1979,12 +2065,28 @@ async function bootstrap(): Promise<void> {
       }
 
       const body = req.body as
-        | { phone?: unknown; jid?: unknown; text?: unknown; dedupeKey?: unknown }
+        | {
+            phone?: unknown;
+            jid?: unknown;
+            text?: unknown;
+            dedupeKey?: unknown;
+            mediaUrl?: unknown;
+            mediaType?: unknown;
+            fileName?: unknown;
+          }
         | undefined;
       const rawPhone = typeof body?.phone === 'string' ? body.phone.trim() : '';
       const rawJid = typeof body?.jid === 'string' ? body.jid.trim() : '';
       const rawText = typeof body?.text === 'string' ? body.text.trim() : '';
       const dedupeKey = typeof body?.dedupeKey === 'string' ? body.dedupeKey.trim() : '';
+      const rawMediaUrl =
+        typeof body?.mediaUrl === 'string' && body.mediaUrl.startsWith('data:')
+          ? body.mediaUrl.trim()
+          : '';
+      const rawMediaType =
+        typeof body?.mediaType === 'string' ? body.mediaType.trim() : '';
+      const rawFileName =
+        typeof body?.fileName === 'string' ? body.fileName.trim() : '';
 
       if (dedupeKey) {
         const scopedDedupeKey = `${tenant.companyId}:${dedupeKey}`;
@@ -2016,7 +2118,7 @@ async function bootstrap(): Promise<void> {
         return;
       }
 
-      if (!rawText || rawText.length > 4096) {
+      if (!rawMediaUrl && (!rawText || rawText.length > 4096)) {
         res
           .status(400)
           .json({ error: 'A mensagem deve ter entre 1 e 4096 caracteres.' });
@@ -2037,7 +2139,40 @@ async function bootstrap(): Promise<void> {
           return;
         }
 
-        await tenant.sock.sendMessage(resolvedTarget.jid, { text: rawText });
+        if (rawMediaUrl) {
+          const commaIdx = rawMediaUrl.indexOf(',');
+          const headerPart = commaIdx >= 0 ? rawMediaUrl.slice(0, commaIdx) : '';
+          const base64Part = commaIdx >= 0 ? rawMediaUrl.slice(commaIdx + 1) : '';
+          const mimeMatch = headerPart.match(/^data:([^;]+);base64$/i);
+          const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
+          const buffer = Buffer.from(base64Part, 'base64');
+
+          if (rawMediaType === 'image' || mime.startsWith('image/')) {
+            await tenant.sock.sendMessage(resolvedTarget.jid, {
+              image: buffer,
+              caption: rawText || undefined,
+            });
+          } else if (rawMediaType === 'video' || mime.startsWith('video/')) {
+            await tenant.sock.sendMessage(resolvedTarget.jid, {
+              video: buffer,
+              caption: rawText || undefined,
+            });
+          } else if (rawMediaType === 'audio' || mime.startsWith('audio/')) {
+            await tenant.sock.sendMessage(resolvedTarget.jid, {
+              audio: buffer,
+              mimetype: mime || 'audio/mp4',
+            });
+          } else {
+            await tenant.sock.sendMessage(resolvedTarget.jid, {
+              document: buffer,
+              mimetype: mime || 'application/pdf',
+              fileName: rawFileName || 'arquivo.pdf',
+              caption: rawText || undefined,
+            });
+          }
+        } else {
+          await tenant.sock.sendMessage(resolvedTarget.jid, { text: rawText });
+        }
         await tenant.upsertContactRecord({
           id: resolvedTarget.jid,
           source: 'mensagem',
@@ -2070,7 +2205,9 @@ async function bootstrap(): Promise<void> {
       typeof sinceRaw === 'string' && /^\d+$/.test(sinceRaw)
         ? Number(sinceRaw)
         : 0;
-    const messages = tenant.incomingQueue.filter((m) => m.timestamp > since);
+    const messages = tenant.incomingQueue.filter(
+      (m) => (m.queuedAt || m.timestamp) > since
+    );
     res.json({ messages });
   });
 
@@ -2213,6 +2350,14 @@ async function bootstrap(): Promise<void> {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  const handleGracefulShutdown = () => {
+    for (const tenant of waTenants.values()) {
+      tenant.gracefulCloseForDeploy();
+    }
+  };
+  process.once('SIGTERM', handleGracefulShutdown);
+  process.once('SIGINT', handleGracefulShutdown);
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[Laema CRM SaaS Multi-Tenant] Server running on http://0.0.0.0:${PORT}`);

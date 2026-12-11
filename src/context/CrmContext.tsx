@@ -1362,8 +1362,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   };
 
-  // Strip large base64 data URLs and logoUrl (already stored in companies/dedetimax_config) to minimize Firestore write units
-  const sanitizeWorkspaceForCloud = (comp: CompanyWorkspace): CompanyWorkspace => {
+  // Strip only excessively huge base64 data URLs (>2.5MB) and logoUrl (already stored in config doc)
+  const sanitizeWorkspaceForCloud = (
+    comp: CompanyWorkspace,
+    maxMediaLen = 2_500_000
+  ): CompanyWorkspace => {
     return {
       ...comp,
       logoUrl: undefined,
@@ -1371,7 +1374,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       conversations: (comp.conversations || []).map((conv) => ({
         ...conv,
         messages: (conv.messages || []).slice(-80).map((m) => {
-          if (m.mediaUrl && m.mediaUrl.startsWith('data:') && m.mediaUrl.length > 40000) {
+          if (
+            m.mediaUrl &&
+            m.mediaUrl.startsWith('data:') &&
+            m.mediaUrl.length > maxMediaLen
+          ) {
             return { ...m, mediaUrl: undefined };
           }
           return m;
@@ -1394,15 +1401,21 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       contactsResetEpoch: comp.contactsResetEpoch,
     });
 
-  // Guarantee operational workspace JSON stays safely under Firestore's 1MB document limit (850KB budget)
-  const buildSafeCloudWorkspaceJson = (comp: CompanyWorkspace): {
+  // Guarantee operational workspace JSON stays within budget (12MB for PostgreSQL/Server, 850KB for Firestore fallback)
+  const buildSafeCloudWorkspaceJson = (
+    comp: CompanyWorkspace,
+    forFirestoreLimit = false
+  ): {
     sanitized: CompanyWorkspace;
     json: string;
   } => {
-    const MAX_BYTES = 850000;
+    const MAX_BYTES = forFirestoreLimit ? 850_000 : 12_000_000;
     const byteLen = (str: string) => new TextEncoder().encode(str).length;
 
-    let candidate = sanitizeWorkspaceForCloud(comp);
+    let candidate = sanitizeWorkspaceForCloud(
+      comp,
+      forFirestoreLimit ? 180_000 : 2_500_000
+    );
     let json = JSON.stringify(candidate);
     if (byteLen(json) <= MAX_BYTES) {
       return { sanitized: candidate, json };
@@ -2075,7 +2088,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   }, [activeCompany, activeUserId]);
 
-  const lastIncomingTsRef = useRef<number>(Date.now());
+  const pageBootTsRef = useRef<number>(Date.now());
+  const lastIncomingTsRef = useRef<number>(0);
   const lastMetaIncomingTsRef = useRef<number>(Date.now());
   const seenIncomingIdsRef = useRef<Set<string>>(new Set());
   const seenMetaIdsRef = useRef<Set<string>>(new Set());
@@ -2087,6 +2101,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     activeCompanyRef.current = activeCompany;
   }, [activeCompany]);
+
+  useEffect(() => {
+    lastIncomingTsRef.current = 0;
+    seenIncomingIdsRef.current.clear();
+    lastAutoSyncedContactsCountRef.current = -1;
+  }, [activeCompany.id]);
 
   // Persist to localStorage automatically (dedicated lightweight config backup first so it NEVER hits 5MB limit)
   useEffect(() => {
@@ -2209,8 +2229,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!active || incoming.length === 0) return;
 
         for (const msg of incoming) {
-          if (msg.timestamp > lastIncomingTsRef.current) {
-            lastIncomingTsRef.current = msg.timestamp;
+          const effectiveQueueTs = msg.queuedAt || msg.timestamp;
+          if (effectiveQueueTs > lastIncomingTsRef.current) {
+            lastIncomingTsRef.current = effectiveQueueTs;
           }
           if (seenIncomingIdsRef.current.has(msg.id)) continue;
           seenIncomingIdsRef.current.add(msg.id);
@@ -2222,7 +2243,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ? msg.lidJid.split('@')[0].replace(/\D/g, '')
             : '';
           const replyJid = msg.replyJid || msg.remoteJid;
-          const timeStr = formatCurrentTime();
+          const timeStr = formatCurrentTime(msg.timestamp);
           const currentComp = activeCompanyRef.current;
 
           const existingNotifContact = currentComp.contacts.find((c) => {
@@ -2245,6 +2266,13 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               phoneMatchKey(c.contactId || '') === normalizedIncomingKey
             );
           });
+
+          const expectedMsgId = `wa-in-${msg.id}`;
+          if (existingNotifConv?.messages.some((m) => m.id === expectedMsgId)) {
+            continue;
+          }
+
+          const isLiveRealtimeMsg = msg.timestamp >= pageBootTsRef.current - 60_000;
           const resolvedConvIdForNotif =
             existingNotifConv?.id || `conv-wa-${deterministicKey}`;
 
@@ -2373,6 +2401,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               },
             };
           });
+
+          if (!isLiveRealtimeMsg) {
+            continue;
+          }
 
           setNotifications((prev) => [
             {
@@ -2588,10 +2620,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (job.status === 'sent' && localFu.autoSendStatus !== 'enviado') {
             seenFollowUpEventsRef.current.add(eventKey);
             const sentDate = new Date(job.sentAt || Date.now());
-            const sentTimeStr = sentDate.toLocaleTimeString('pt-BR', {
-              hour: '2-digit',
-              minute: '2-digit',
-            });
+            const sentTimeStr = formatCurrentTime(job.sentAt || Date.now());
 
             hasPendingLocalWorkspaceEditRef.current = true;
             isApplyingRemoteRef.current = false;
