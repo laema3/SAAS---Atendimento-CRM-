@@ -276,13 +276,45 @@ export const CaixaEntradaScreen: React.FC = () => {
     }
   };
 
-  const downloadMediaUrlAsBlob = (
+  const openBlobUrlInNewTab = (url: string) => {
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } catch {
+      showToast('Não foi possível abrir o arquivo em outra aba.', 'warning');
+    }
+  };
+
+  const buildMediaQueryParams = (msg?: ChatMessage): string => {
+    const params = new URLSearchParams();
+    params.set('companyId', activeCompany.id || 'laema');
+    if (activeContact?.whatsappJid) {
+      params.set('remoteJid', activeContact.whatsappJid);
+    }
+    if (activeContact?.phone) {
+      params.set('phone', activeContact.phone);
+    }
+    if (msg?.id) {
+      const tsMatch = msg.id.match(/^m-(\d{13})/);
+      if (tsMatch) params.set('timestamp', tsMatch[1]);
+    }
+    return params.toString();
+  };
+
+  const downloadMediaUrlAsBlob = async (
     mediaUrl: string,
-    fallbackFileName = 'documento.pdf'
+    fallbackFileName = 'documento.pdf',
+    msgForRecovery?: ChatMessage
   ) => {
     try {
       let hrefUrl = mediaUrl;
       let revokeAfter = false;
+
       if (mediaUrl.startsWith('data:')) {
         const blobUrl = createBlobUrlFromDataUrl(
           mediaUrl,
@@ -290,15 +322,41 @@ export const CaixaEntradaScreen: React.FC = () => {
             ? 'application/pdf'
             : 'application/octet-stream'
         );
-        if (blobUrl) {
-          hrefUrl = blobUrl;
+        if (!blobUrl) {
+          showToast('Formato de arquivo inválido para download.', 'warning');
+          return;
+        }
+        hrefUrl = blobUrl;
+        revokeAfter = true;
+      } else {
+        if (msgForRecovery) setRecoveringMediaId(msgForRecovery.id);
+        try {
+          const res = await fetch(mediaUrl, { cache: 'no-store' });
+          if (!res.ok) {
+            if (msgForRecovery) {
+              await recoverMediaForMessage(msgForRecovery, 'download', false);
+            } else {
+              showToast('Arquivo indisponível no servidor no momento.', 'warning');
+            }
+            return;
+          }
+          const blob = await res.blob();
+          if (!blob || blob.size === 0) {
+            showToast('O arquivo retornado está vazio.', 'warning');
+            return;
+          }
+          hrefUrl = URL.createObjectURL(blob);
           revokeAfter = true;
+        } finally {
+          if (msgForRecovery) {
+            setRecoveringMediaId((cur) => (cur === msgForRecovery.id ? null : cur));
+          }
         }
       }
+
       const a = document.createElement('a');
       a.href = hrefUrl;
       a.download = fallbackFileName;
-      a.target = '_blank';
       a.rel = 'noopener noreferrer';
       document.body.appendChild(a);
       a.click();
@@ -311,9 +369,53 @@ export const CaixaEntradaScreen: React.FC = () => {
     }
   };
 
+  const openMediaInNewTab = async (
+    mediaUrl: string,
+    fallbackMime = 'application/pdf',
+    msgForRecovery?: ChatMessage
+  ) => {
+    try {
+      if (mediaUrl.startsWith('data:')) {
+        const bUrl = createBlobUrlFromDataUrl(mediaUrl, fallbackMime);
+        if (bUrl) {
+          openBlobUrlInNewTab(bUrl);
+          setTimeout(() => URL.revokeObjectURL(bUrl), 120_000);
+        }
+        return;
+      }
+
+      if (msgForRecovery) setRecoveringMediaId(msgForRecovery.id);
+      try {
+        const res = await fetch(mediaUrl, { cache: 'no-store' });
+        if (!res.ok) {
+          if (msgForRecovery) {
+            await recoverMediaForMessage(msgForRecovery, 'open_pdf', false);
+          } else {
+            showToast('Arquivo indisponível no servidor no momento.', 'warning');
+          }
+          return;
+        }
+        const rawBlob = await res.blob();
+        const typedBlob =
+          rawBlob.type && rawBlob.type !== 'application/octet-stream'
+            ? rawBlob
+            : new Blob([rawBlob], { type: fallbackMime });
+        const bUrl = URL.createObjectURL(typedBlob);
+        openBlobUrlInNewTab(bUrl);
+        setTimeout(() => URL.revokeObjectURL(bUrl), 120_000);
+      } finally {
+        if (msgForRecovery) {
+          setRecoveringMediaId((cur) => (cur === msgForRecovery.id ? null : cur));
+        }
+      }
+    } catch {
+      showToast('Não foi possível abrir o arquivo.', 'warning');
+    }
+  };
+
   const recoverMediaForMessage = async (
     msg: ChatMessage,
-    actionAfter?: 'download' | 'image' | 'video' | 'audio',
+    actionAfter?: 'download' | 'open_pdf' | 'image' | 'video' | 'audio',
     silent = false
   ): Promise<string | null> => {
     const cid = activeCompany.id || 'laema';
@@ -322,9 +424,10 @@ export const CaixaEntradaScreen: React.FC = () => {
     }
     try {
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 6000);
+      const timeoutId = window.setTimeout(() => controller.abort(), 14000);
+      const qs = buildMediaQueryParams(msg);
       const r = await fetch(
-        `/api/whatsapp/media/${encodeURIComponent(msg.id)}?companyId=${encodeURIComponent(cid)}`,
+        `/api/whatsapp/media/${encodeURIComponent(msg.id)}?${qs}`,
         {
           headers: { 'X-Company-Id': cid },
           cache: 'no-store',
@@ -336,11 +439,13 @@ export const CaixaEntradaScreen: React.FC = () => {
         const data = (await r.json()) as {
           ok?: boolean;
           mediaUrl?: string;
+          rawUrl?: string;
           fileName?: string;
         } | null;
 
         if (data?.ok && data.mediaUrl) {
-          const recoveredUrl = data.mediaUrl;
+          const recoveredDataUrl = data.mediaUrl;
+          const storedUrl = data.rawUrl || recoveredDataUrl;
           const recoveredName = data.fileName || msg.fileName;
           setFailedMediaIds((prev) => {
             if (!prev[msg.id]) return prev;
@@ -356,7 +461,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                 m.id === msg.id
                   ? {
                       ...m,
-                      mediaUrl: recoveredUrl,
+                      mediaUrl: storedUrl,
                       fileName: m.fileName || recoveredName,
                     }
                   : m
@@ -367,31 +472,33 @@ export const CaixaEntradaScreen: React.FC = () => {
           if (actionAfter === 'download') {
             const fName =
               recoveredName || msg.text?.replace('[Arquivo] ', '') || 'documento.pdf';
-            downloadMediaUrlAsBlob(recoveredUrl, fName);
+            await downloadMediaUrlAsBlob(recoveredDataUrl, fName);
+          } else if (actionAfter === 'open_pdf') {
+            await openMediaInNewTab(recoveredDataUrl, 'application/pdf');
           } else if (actionAfter === 'image') {
-            setLightboxImage(recoveredUrl);
+            setLightboxImage(recoveredDataUrl);
           } else if (actionAfter === 'video') {
             setLightboxVideo({
-              url: recoveredUrl,
+              url: storedUrl,
               title: recoveredName || 'Vídeo',
             });
           } else if (actionAfter === 'audio') {
-            handleTogglePlayAudio(msg.id, recoveredUrl);
+            handleTogglePlayAudio(msg.id, storedUrl);
           }
-          return recoveredUrl;
+          return storedUrl;
         }
       }
 
       if (!silent) {
         showToast(
-          'Esta mídia foi recebida ou enviada antes da atualização do servidor. Novos arquivos abrirão automaticamente.',
-          'info'
+          'Não foi possível recuperar este arquivo do servidor nem do WhatsApp conectado. Se o arquivo foi recebido antes da atualização, peça o reenvio ao cliente.',
+          'warning'
         );
       }
       return null;
     } catch {
       if (!silent) {
-        showToast('Arquivo indisponível no cache do servidor.', 'info');
+        showToast('Tempo esgotado ao buscar o arquivo no WhatsApp. Tente novamente em instantes.', 'warning');
       }
       return null;
     } finally {
@@ -794,6 +901,7 @@ export const CaixaEntradaScreen: React.FC = () => {
         m.type === 'audio' ||
         m.text?.startsWith('[Arquivo]') ||
         m.text?.startsWith('[Imagem') ||
+        m.text?.startsWith('[Figurinha') ||
         m.text?.startsWith('[Vídeo') ||
         m.text?.startsWith('[Áudio')
       );
@@ -1895,7 +2003,8 @@ export const CaixaEntradaScreen: React.FC = () => {
                   msg.type === 'image' ||
                   msg.text?.startsWith('[Imagem recebida]') ||
                   msg.text?.startsWith('[Imagem enviada]') ||
-                  msg.text?.startsWith('[Imagem]');
+                  msg.text?.startsWith('[Imagem]') ||
+                  msg.text?.startsWith('[Figurinha');
                 const isVideo =
                   msg.type === 'video' ||
                   msg.text?.startsWith('[Vídeo recebido]') ||
@@ -1913,16 +2022,20 @@ export const CaixaEntradaScreen: React.FC = () => {
                   msg.text === '[Vídeo enviado]' ||
                   msg.text === '[Imagem recebida]' ||
                   msg.text === '[Imagem enviada]' ||
+                  msg.text === '[Figurinha recebida]' ||
                   msg.text === '[Áudio recebido]' ||
                   msg.text === '[Áudio enviado]' ||
                   msg.text === '[Arquivo recebido]';
                 const captionText = isGenericPlaceholder ? null : msg.text;
+                const mediaQs = buildMediaQueryParams(msg);
                 const rawMediaEndpointUrl = `/api/whatsapp/media-raw/${encodeURIComponent(
                   activeCompany.id || 'laema'
-                )}/${encodeURIComponent(msg.id)}`;
+                )}/${encodeURIComponent(msg.id)}?${mediaQs}`;
                 const effectiveMediaUrl =
                   msg.mediaUrl && !msg.mediaUrl.includes('whatsapp_kitchen')
-                    ? msg.mediaUrl
+                    ? msg.mediaUrl.startsWith('/api/whatsapp/media-raw/') && !msg.mediaUrl.includes('?')
+                      ? `${msg.mediaUrl}?${mediaQs}`
+                      : msg.mediaUrl
                     : rawMediaEndpointUrl;
                 const isMediaFailed = Boolean(failedMediaIds[msg.id]);
 
@@ -1996,9 +2109,10 @@ export const CaixaEntradaScreen: React.FC = () => {
                                   <button
                                     type="button"
                                     onClick={() =>
-                                      downloadMediaUrlAsBlob(
+                                      void downloadMediaUrlAsBlob(
                                         effectiveMediaUrl,
-                                        msg.fileName || 'imagem.jpg'
+                                        msg.fileName || 'imagem.jpg',
+                                        msg
                                       )
                                     }
                                     className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 font-medium"
@@ -2022,8 +2136,8 @@ export const CaixaEntradaScreen: React.FC = () => {
                                   </div>
                                   <div className="text-[10px] text-emerald-700 font-medium">
                                     {recoveringMediaId === msg.id
-                                      ? 'Verificando no servidor...'
-                                      : 'Imagem antiga · Tentar recarregar'}
+                                      ? 'Buscando no servidor / WhatsApp...'
+                                      : 'Clique para baixar / recarregar'}
                                   </div>
                                 </div>
                                 <Download className="w-4 h-4 text-slate-500 shrink-0" />
@@ -2103,8 +2217,8 @@ export const CaixaEntradaScreen: React.FC = () => {
                                   </div>
                                   <div className="text-[10px] text-emerald-700 font-medium">
                                     {recoveringMediaId === msg.id
-                                      ? 'Verificando no servidor...'
-                                      : 'Vídeo antigo · Tentar recarregar'}
+                                      ? 'Buscando no servidor / WhatsApp...'
+                                      : 'Clique para baixar / recarregar'}
                                   </div>
                                 </div>
                                 <Download className="w-4 h-4 text-slate-500 shrink-0" />
@@ -2169,8 +2283,8 @@ export const CaixaEntradaScreen: React.FC = () => {
                                   <div className="font-semibold">Mensagem de áudio</div>
                                   <div className="text-[10px] text-emerald-700">
                                     {recoveringMediaId === msg.id
-                                      ? 'Verificando no servidor...'
-                                      : 'Áudio antigo · Tentar recarregar'}
+                                      ? 'Buscando no servidor / WhatsApp...'
+                                      : 'Clique para baixar / recarregar'}
                                   </div>
                                 </div>
                               </div>
@@ -2178,29 +2292,20 @@ export const CaixaEntradaScreen: React.FC = () => {
                           </div>
                         )}
 
-                        {/* PDF DOCUMENT (Opens directly in a new tab/page on click) */}
+                        {/* PDF DOCUMENT (Verified fetch + opens cleanly in a new tab/page or downloads without 404 errors) */}
                         {isPdf && (
                           <div className="mb-2 flex items-center gap-1.5 flex-wrap">
-                            <a
-                              href={
-                                msg.mediaUrl && !msg.mediaUrl.startsWith('data:')
-                                  ? msg.mediaUrl
-                                  : rawMediaEndpointUrl
+                            <button
+                              type="button"
+                              disabled={recoveringMediaId === msg.id}
+                              onClick={() =>
+                                void openMediaInNewTab(
+                                  effectiveMediaUrl,
+                                  'application/pdf',
+                                  msg
+                                )
                               }
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              onClick={(e) => {
-                                if (msg.mediaUrl && msg.mediaUrl.startsWith('data:')) {
-                                  const bUrl = createBlobUrlFromDataUrl(
-                                    msg.mediaUrl,
-                                    'application/pdf'
-                                  );
-                                  if (bUrl) {
-                                    e.currentTarget.href = bUrl;
-                                  }
-                                }
-                              }}
-                              className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-white hover:bg-emerald-50/60 border border-emerald-300 shadow-2xs cursor-pointer text-left transition-colors max-w-full"
+                              className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-white hover:bg-emerald-50/60 border border-emerald-300 shadow-2xs cursor-pointer text-left transition-colors max-w-full disabled:opacity-60"
                               title="Clique para abrir o PDF / documento em outra página"
                             >
                               <span className="px-1.5 py-0.5 rounded bg-red-600 text-white font-bold text-[10px] uppercase tracking-wider shrink-0">
@@ -2213,19 +2318,20 @@ export const CaixaEntradaScreen: React.FC = () => {
                               </span>
                               <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 shrink-0 ml-1">
                                 <ExternalLink className="w-3.5 h-3.5" />
-                                Abrir
+                                {recoveringMediaId === msg.id ? 'Carregando...' : 'Abrir'}
                               </span>
-                            </a>
+                            </button>
                             <button
                               type="button"
+                              disabled={recoveringMediaId === msg.id}
                               onClick={() => {
                                 const fileName =
                                   msg.fileName ||
                                   msg.text?.replace('[Arquivo] ', '') ||
                                   'documento.pdf';
-                                downloadMediaUrlAsBlob(effectiveMediaUrl, fileName);
+                                void downloadMediaUrlAsBlob(effectiveMediaUrl, fileName, msg);
                               }}
-                              className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-white/90 hover:bg-white border border-slate-200 text-slate-700 text-[11px] font-semibold shadow-2xs transition-colors"
+                              className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-white/90 hover:bg-white border border-slate-200 text-slate-700 text-[11px] font-semibold shadow-2xs transition-colors disabled:opacity-60"
                               title="Baixar arquivo no computador"
                             >
                               <Download className="w-3.5 h-3.5 text-emerald-600" />

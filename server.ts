@@ -11,8 +11,9 @@ import makeWASocket, {
   makeCacheableSignalKeyStore,
   useMultiFileAuthState,
   downloadMediaMessage,
+  downloadContentFromMessage,
 } from '@whiskeysockets/baileys';
-import type { Contact as BaileysContact, WASocket } from '@whiskeysockets/baileys';
+import type { Contact as BaileysContact, MediaType, WASocket } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { registerMetaRoutes } from './server/metaIntegration.ts';
@@ -204,6 +205,24 @@ function createWaTenantInstance(rawCompanyId: string) {
     string,
     { mediaUrl: string; fileName?: string; type?: string }
   >();
+  interface PersistedRawMediaDescriptor {
+    msgId: string;
+    key: any;
+    mediaType: MediaType;
+    crmType: 'image' | 'video' | 'audio' | 'pdf';
+    mimetype: string;
+    fileName?: string;
+    caption?: string;
+    seconds?: number;
+    directPath?: string;
+    url?: string;
+    mediaKeyBase64?: string;
+    messageTimestamp?: number;
+    updatedAt: number;
+  }
+  const rawMediaMetaStore = new Map<string, PersistedRawMediaDescriptor>();
+  let lastMediaError: { msgId: string; error: string; at: number } | null = null;
+  const recentHistoryRecoveries = new Map<string, number>();
   // Track recent outbound recipients in the last 30 minutes to detect bulk / multi-recipient campaigns vs 1-on-1 chat replies
   const recentOutboundRecipients = new Map<string, number>();
 
@@ -1313,18 +1332,314 @@ function safeMediaDiskId(rawId: string): string {
   return rawId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || 'unknown';
 }
 
-function getMediaDiskFilePath(cleanId: string): string {
-  const dir = path.join(DATA_DIR, 'media', paths.companyId);
+function getMediaDiskFilePath(cleanId: string, companyIdOverride?: string): string {
+  const dir = path.join(DATA_DIR, 'media', companyIdOverride || paths.companyId);
   fs.mkdirSync(dir, { recursive: true });
   return path.join(dir, `${safeMediaDiskId(cleanId)}.json`);
 }
 
-function saveMessageMedia(
+function getRawMediaMetaDiskPath(cleanId: string, companyIdOverride?: string): string {
+  const dir = path.join(DATA_DIR, 'media_meta', companyIdOverride || paths.companyId);
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, `${safeMediaDiskId(cleanId)}.json`);
+}
+
+async function ensurePostgresReadyIfConfigured(): Promise<void> {
+  if (hasPostgresConfig() && !isPostgresReady()) {
+    try {
+      await initPostgresStore();
+    } catch {
+      // Ignore init error; fallback to disk
+    }
+  }
+}
+
+function normalizeMediaKeyToBuffer(rawKey: unknown): Buffer | undefined {
+  if (!rawKey) return undefined;
+  if (Buffer.isBuffer(rawKey)) return rawKey;
+  if (rawKey instanceof Uint8Array) return Buffer.from(rawKey);
+  if (typeof rawKey === 'string' && rawKey.trim()) {
+    return Buffer.from(rawKey, 'base64');
+  }
+  if (
+    typeof rawKey === 'object' &&
+    rawKey !== null &&
+    Array.isArray((rawKey as { data?: unknown }).data)
+  ) {
+    return Buffer.from((rawKey as { data: number[] }).data);
+  }
+  if (typeof rawKey === 'object' && rawKey !== null) {
+    const numericKeys = Object.keys(rawKey).filter((k) => /^\d+$/.test(k));
+    if (numericKeys.length >= 16) {
+      numericKeys.sort((a, b) => Number(a) - Number(b));
+      const arr = numericKeys.map((k) => Number((rawKey as Record<string, unknown>)[k]) || 0);
+      return Buffer.from(arr);
+    }
+  }
+  return undefined;
+}
+
+function unwrapBaileysMessageContent(rawMessage: any): any {
+  let message = rawMessage;
+  let depth = 0;
+  while (depth < 8 && message) {
+    if (message.ephemeralMessage?.message) {
+      message = message.ephemeralMessage.message;
+    } else if (message.viewOnceMessage?.message) {
+      message = message.viewOnceMessage.message;
+    } else if (message.viewOnceMessageV2?.message) {
+      message = message.viewOnceMessageV2.message;
+    } else if (message.viewOnceMessageV2Extension?.message) {
+      message = message.viewOnceMessageV2Extension.message;
+    } else if (message.documentWithCaptionMessage?.message) {
+      message = message.documentWithCaptionMessage.message;
+    } else if (message.editedMessage?.message?.protocolMessage?.editedMessage) {
+      message = message.editedMessage.message.protocolMessage.editedMessage;
+    } else if (message.editedMessage?.message) {
+      message = message.editedMessage.message;
+    } else if (message.associatedChildMessage?.message) {
+      message = message.associatedChildMessage.message;
+    } else {
+      break;
+    }
+    depth++;
+  }
+  return message;
+}
+
+function extractMediaDescriptorFromMessage(msg: any): {
+  unwrappedMessage: any;
+  mediaObj: any;
+  mediaType: MediaType;
+  crmType: 'image' | 'video' | 'audio' | 'pdf';
+  mimetype: string;
+  fileName?: string;
+  caption?: string;
+  seconds?: number;
+  isSticker?: boolean;
+} | null {
+  const message = unwrapBaileysMessageContent(msg?.message);
+  if (!message) return null;
+
+  if (message.imageMessage) {
+    const img = message.imageMessage;
+    return {
+      unwrappedMessage: message,
+      mediaObj: img,
+      mediaType: 'image',
+      crmType: 'image',
+      mimetype: (img.mimetype || 'image/jpeg').split(';')[0].trim() || 'image/jpeg',
+      caption: img.caption || undefined,
+    };
+  }
+  if (message.videoMessage || message.ptvMessage) {
+    const vid = message.videoMessage || message.ptvMessage;
+    return {
+      unwrappedMessage: message,
+      mediaObj: vid,
+      mediaType: message.ptvMessage ? 'ptv' : 'video',
+      crmType: 'video',
+      mimetype: (vid.mimetype || 'video/mp4').split(';')[0].trim() || 'video/mp4',
+      caption: vid.caption || undefined,
+      seconds: typeof vid.seconds === 'number' ? vid.seconds : undefined,
+    };
+  }
+  if (message.audioMessage) {
+    const aud = message.audioMessage;
+    return {
+      unwrappedMessage: message,
+      mediaObj: aud,
+      mediaType: 'audio',
+      crmType: 'audio',
+      mimetype: (aud.mimetype || 'audio/ogg').split(';')[0].trim() || 'audio/ogg',
+      seconds: typeof aud.seconds === 'number' ? aud.seconds : undefined,
+    };
+  }
+  if (message.documentMessage) {
+    const doc = message.documentMessage;
+    const fileName = doc.fileName || doc.title || 'documento.pdf';
+    const mimetype =
+      (doc.mimetype || 'application/pdf').split(';')[0].trim() || 'application/pdf';
+    const crmType: 'image' | 'video' | 'audio' | 'pdf' = mimetype.startsWith('image/')
+      ? 'image'
+      : mimetype.startsWith('video/')
+      ? 'video'
+      : mimetype.startsWith('audio/')
+      ? 'audio'
+      : 'pdf';
+    return {
+      unwrappedMessage: message,
+      mediaObj: doc,
+      mediaType: 'document',
+      crmType,
+      mimetype,
+      fileName,
+      caption: doc.caption || undefined,
+    };
+  }
+  if (message.stickerMessage) {
+    const sticker = message.stickerMessage;
+    return {
+      unwrappedMessage: message,
+      mediaObj: sticker,
+      mediaType: 'sticker',
+      crmType: 'image',
+      mimetype: (sticker.mimetype || 'image/webp').split(';')[0].trim() || 'image/webp',
+      isSticker: true,
+    };
+  }
+  return null;
+}
+
+async function saveRawMediaDescriptor(
+  rawMsgId: string,
+  msg: any
+): Promise<PersistedRawMediaDescriptor | null> {
+  const cleanId = rawMsgId.replace(/^wa-in-/, '').trim();
+  if (!cleanId) return null;
+  const info = extractMediaDescriptorFromMessage(msg);
+  if (!info) return null;
+  const keyBuf = normalizeMediaKeyToBuffer(info.mediaObj?.mediaKey);
+  if (!keyBuf && !info.mediaObj?.directPath && !info.mediaObj?.url) return null;
+
+  const rawTs = msg?.messageTimestamp;
+  const tsSec =
+    typeof rawTs === 'number'
+      ? rawTs
+      : typeof rawTs === 'string'
+      ? Number(rawTs)
+      : rawTs && typeof rawTs === 'object' && typeof rawTs.low === 'number'
+      ? rawTs.low
+      : 0;
+
+  const descriptor: PersistedRawMediaDescriptor = {
+    msgId: cleanId,
+    key: msg?.key ? { ...msg.key } : { id: cleanId },
+    mediaType: info.mediaType,
+    crmType: info.crmType,
+    mimetype: info.mimetype,
+    fileName: info.fileName,
+    caption: info.caption,
+    seconds: info.seconds,
+    directPath: typeof info.mediaObj?.directPath === 'string' ? info.mediaObj.directPath : undefined,
+    url: typeof info.mediaObj?.url === 'string' ? info.mediaObj.url : undefined,
+    mediaKeyBase64: keyBuf ? keyBuf.toString('base64') : undefined,
+    messageTimestamp: tsSec > 0 ? tsSec * 1000 : Date.now(),
+    updatedAt: Date.now(),
+  };
+
+  rawMediaMetaStore.set(cleanId, descriptor);
+  while (rawMediaMetaStore.size > 600) {
+    const oldest = rawMediaMetaStore.keys().next().value;
+    if (oldest) rawMediaMetaStore.delete(oldest);
+    else break;
+  }
+
+  try {
+    fs.writeFileSync(
+      getRawMediaMetaDiskPath(cleanId),
+      JSON.stringify(descriptor),
+      'utf8'
+    );
+  } catch {
+    // Ignore disk write error
+  }
+
+  await ensurePostgresReadyIfConfigured();
+  if (isPostgresReady()) {
+    await pgSetRecord(
+      `wa_rawmsg:${paths.companyId}:${cleanId}`,
+      descriptor,
+      descriptor.updatedAt
+    ).catch(() => {});
+  }
+  return descriptor;
+}
+
+async function loadRawMediaDescriptor(
+  candidateIds: string[],
+  candidateCompanyIds: string[]
+): Promise<PersistedRawMediaDescriptor | null> {
+  for (const cid of candidateIds) {
+    const mem = rawMediaMetaStore.get(cid);
+    if (mem) return mem;
+  }
+  for (const compId of candidateCompanyIds) {
+    for (const cid of candidateIds) {
+      try {
+        const diskPath = getRawMediaMetaDiskPath(cid, compId);
+        if (fs.existsSync(diskPath)) {
+          const parsed = JSON.parse(
+            fs.readFileSync(diskPath, 'utf8')
+          ) as PersistedRawMediaDescriptor;
+          if (parsed && (parsed.mediaKeyBase64 || parsed.directPath || parsed.url)) {
+            rawMediaMetaStore.set(cid, parsed);
+            return parsed;
+          }
+        }
+      } catch {
+        // Ignore disk read error
+      }
+    }
+  }
+  await ensurePostgresReadyIfConfigured();
+  if (isPostgresReady()) {
+    for (const compId of candidateCompanyIds) {
+      for (const cid of candidateIds) {
+        const pgRec = await pgGetRecord<PersistedRawMediaDescriptor>(
+          `wa_rawmsg:${compId}:${cid}`
+        );
+        if (
+          pgRec?.payload &&
+          (pgRec.payload.mediaKeyBase64 || pgRec.payload.directPath || pgRec.payload.url)
+        ) {
+          rawMediaMetaStore.set(cid, pgRec.payload);
+          return pgRec.payload;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function buildReconstructedMessageFromDescriptor(desc: PersistedRawMediaDescriptor): any {
+  const mediaKeyBuf = normalizeMediaKeyToBuffer(desc.mediaKeyBase64);
+  const mediaObj: Record<string, unknown> = {
+    mimetype: desc.mimetype,
+    ...(desc.directPath ? { directPath: desc.directPath } : {}),
+    ...(desc.url ? { url: desc.url } : {}),
+    ...(mediaKeyBuf ? { mediaKey: mediaKeyBuf } : {}),
+    ...(desc.fileName ? { fileName: desc.fileName } : {}),
+    ...(desc.caption ? { caption: desc.caption } : {}),
+    ...(typeof desc.seconds === 'number' ? { seconds: desc.seconds } : {}),
+  };
+  let message: Record<string, unknown>;
+  if (desc.mediaType === 'image') {
+    message = { imageMessage: mediaObj };
+  } else if (desc.mediaType === 'ptv') {
+    message = { ptvMessage: mediaObj };
+  } else if (desc.mediaType === 'video') {
+    message = { videoMessage: mediaObj };
+  } else if (desc.mediaType === 'audio') {
+    message = { audioMessage: mediaObj };
+  } else if (desc.mediaType === 'sticker') {
+    message = { stickerMessage: mediaObj };
+  } else {
+    message = { documentMessage: mediaObj };
+  }
+  return {
+    key: desc.key || { id: desc.msgId },
+    message,
+    messageTimestamp: desc.messageTimestamp ? Math.floor(desc.messageTimestamp / 1000) : undefined,
+  };
+}
+
+async function saveMessageMedia(
   rawMsgId: string,
   mediaUrl: string,
   fileName?: string,
   type?: string
-): void {
+): Promise<void> {
   if (!rawMsgId || !mediaUrl || !mediaUrl.startsWith('data:')) return;
   const cleanId = rawMsgId.replace(/^wa-in-/, '').trim();
   if (!cleanId) return;
@@ -1356,8 +1671,9 @@ function saveMessageMedia(
     console.error('[Baileys] Failed to persist media to disk:', err);
   }
 
+  await ensurePostgresReadyIfConfigured();
   if (isPostgresReady() && mediaUrl.length <= 22_000_000) {
-    void pgSetRecord(
+    await pgSetRecord(
       `wa_media:${paths.companyId}:${cleanId}`,
       {
         mediaUrl,
@@ -1366,7 +1682,9 @@ function saveMessageMedia(
         updatedAt: Date.now(),
       },
       Date.now()
-    );
+    ).catch((err) => {
+      console.error('[Baileys] Failed to persist media to PostgreSQL:', err);
+    });
   }
 }
 
@@ -1403,13 +1721,29 @@ async function processAndQueueMessage(
     if (oldestKey) rawMessagesStore.delete(oldestKey);
   }
 
-  if (msg.key?.fromMe) return;
+  // Always persist raw media descriptor even before attempting download (and for fromMe messages too)
+  const mediaDesc = await saveRawMediaDescriptor(msgId, msg);
+
+  if (msg.key?.fromMe) {
+    // If an outbound media message came from the phone/history sync and isn't cached yet, cache it silently
+    if (mediaDesc && !mediaDataUrlStore.has(msgId)) {
+      const outDetails = await extractMessageDetails(msg, socket);
+      if (outDetails.mediaUrl) {
+        await saveMessageMedia(msgId, outDetails.mediaUrl, outDetails.fileName, outDetails.type);
+      }
+    }
+    return;
+  }
 
   const details = await extractMessageDetails(msg, socket);
   if (!details.text) return;
 
+  let queuedMediaUrl: string | undefined;
   if (details.mediaUrl) {
-    saveMessageMedia(msgId, details.mediaUrl, details.fileName, details.type);
+    await saveMessageMedia(msgId, details.mediaUrl, details.fileName, details.type);
+    queuedMediaUrl = `/api/whatsapp/media-raw/${encodeURIComponent(
+      paths.companyId
+    )}/${encodeURIComponent(msgId)}`;
   }
 
   const displayName =
@@ -1437,7 +1771,7 @@ async function processAndQueueMessage(
     pushName: displayName,
     text: details.text,
     type: details.type,
-    mediaUrl: details.mediaUrl,
+    mediaUrl: queuedMediaUrl,
     duration: details.duration,
     fileName: details.fileName,
     timestamp: msgTimestamp,
@@ -1463,9 +1797,218 @@ async function processAndQueueMessage(
   state.lastSync = formatNowBr();
 }
 
+async function readStreamToBuffer(
+  stream: AsyncIterable<Buffer | Uint8Array>,
+  timeoutMs = 18000
+): Promise<Buffer> {
+  const collect = async (): Promise<Buffer> => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  };
+  return Promise.race([
+    collect(),
+    new Promise<Buffer>((_, reject) =>
+      setTimeout(() => reject(new Error('Media stream read timeout')), timeoutMs)
+    ),
+  ]);
+}
+
+async function downloadMediaBufferResilient(
+  msg: any,
+  unwrappedMessage: any,
+  mediaObj: any,
+  mediaType: MediaType,
+  sockInstance: WASocket | null
+): Promise<Buffer> {
+  const msgId = String(msg?.key?.id || 'unknown');
+  const keyBuf = normalizeMediaKeyToBuffer(mediaObj?.mediaKey);
+  const directPath =
+    typeof mediaObj?.directPath === 'string' && mediaObj.directPath.trim()
+      ? mediaObj.directPath.trim()
+      : undefined;
+  const url =
+    typeof mediaObj?.url === 'string' && mediaObj.url.trim()
+      ? mediaObj.url.trim()
+      : undefined;
+
+  const tryDirectContent = async (
+    target: { mediaKey?: Buffer; directPath?: string; url?: string },
+    mType: MediaType,
+    host?: string
+  ): Promise<Buffer> => {
+    if (!target.mediaKey) {
+      throw new Error('mediaKey ausente na mensagem');
+    }
+    if (!target.directPath && !target.url) {
+      throw new Error('directPath e url ausentes na mensagem');
+    }
+    const stream = await Promise.race([
+      downloadContentFromMessage(
+        {
+          mediaKey: target.mediaKey,
+          directPath: target.directPath,
+          url: target.url,
+        },
+        mType,
+        host ? { host } : {}
+      ),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Media download connect timeout')), 15000)
+      ),
+    ]);
+    const buf = await readStreamToBuffer(stream, 20000);
+    if (!buf || buf.length === 0) {
+      throw new Error('Arquivo baixado vazio (0 bytes)');
+    }
+    return buf;
+  };
+
+  const errors: string[] = [];
+  const formatErr = (e: any): string => {
+    const code = e?.output?.statusCode ?? e?.status ?? '';
+    const message = e?.message || String(e);
+    return code ? `${code}:${message}` : message;
+  };
+
+  // Attempt 1: Direct download via downloadContentFromMessage (works even without `url`, bypasses Baileys v7.1.1 bug!)
+  try {
+    return await tryDirectContent({ mediaKey: keyBuf, directPath, url }, mediaType);
+  } catch (err) {
+    errors.push(`direct:${formatErr(err)}`);
+  }
+
+  // Attempt 2: If `url` is present alongside `directPath`, try `url` directly (preserves signed query params if directPath lacked them)
+  if (url && directPath) {
+    try {
+      return await tryDirectContent({ mediaKey: keyBuf, url }, mediaType);
+    } catch (err) {
+      errors.push(`urlOnly:${formatErr(err)}`);
+    }
+  }
+
+  // Attempt 3: Use socket's assigned media shard (`media_conn` host) after refreshing media conn if needed
+  let sockHost: string | undefined;
+  if (sockInstance) {
+    try {
+      const anySock = sockInstance as any;
+      if (typeof anySock.refreshMediaConn === 'function') {
+        await anySock.refreshMediaConn(false).catch(() => {});
+      }
+      if (typeof anySock.getMediaHost === 'function') {
+        sockHost = anySock.getMediaHost() || undefined;
+      }
+      if (sockHost) {
+        return await tryDirectContent(
+          { mediaKey: keyBuf, directPath, url },
+          mediaType,
+          sockHost
+        );
+      }
+    } catch (err) {
+      errors.push(`sockHost(${sockHost || 'none'}):${formatErr(err)}`);
+    }
+  }
+
+  // Attempt 4: Explicitly trigger WhatsApp reupload (fixes Baileys v7.1.1 bug where Boom output.statusCode 404/410 wasn't caught!)
+  if (sockInstance && typeof sockInstance.updateMediaMessage === 'function' && msg?.key?.remoteJid) {
+    try {
+      const refreshedMsg = await Promise.race([
+        sockInstance.updateMediaMessage({ key: msg.key, message: unwrappedMessage }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('updateMediaMessage timeout')), 12000)
+        ),
+      ]);
+      const refreshedInfo = extractMediaDescriptorFromMessage(refreshedMsg);
+      if (refreshedInfo) {
+        const refreshedKey = normalizeMediaKeyToBuffer(refreshedInfo.mediaObj?.mediaKey) || keyBuf;
+        const refreshedDirectPath =
+          typeof refreshedInfo.mediaObj?.directPath === 'string'
+            ? refreshedInfo.mediaObj.directPath
+            : directPath;
+        const refreshedUrl =
+          typeof refreshedInfo.mediaObj?.url === 'string'
+            ? refreshedInfo.mediaObj.url
+            : url;
+        // Persist updated descriptor so future fetches also have fresh paths
+        void saveRawMediaDescriptor(msgId, refreshedMsg);
+        try {
+          return await tryDirectContent(
+            {
+              mediaKey: refreshedKey,
+              directPath: refreshedDirectPath,
+              url: refreshedUrl,
+            },
+            refreshedInfo.mediaType
+          );
+        } catch (errA) {
+          errors.push(`reuploadDirect:${formatErr(errA)}`);
+          if (sockHost) {
+            return await tryDirectContent(
+              {
+                mediaKey: refreshedKey,
+                directPath: refreshedDirectPath,
+                url: refreshedUrl,
+              },
+              refreshedInfo.mediaType,
+              sockHost
+            );
+          }
+          throw errA;
+        }
+      }
+    } catch (err) {
+      errors.push(`reupload:${formatErr(err)}`);
+    }
+  }
+
+  // Attempt 5: Baileys socket/standalone downloadMediaMessage fallback
+  try {
+    const safeReupload = (update: any) => {
+      if (sockInstance && typeof sockInstance.updateMediaMessage === 'function') {
+        return sockInstance.updateMediaMessage(update);
+      }
+      return Promise.reject(new Error('Socket unavailable for reupload'));
+    };
+    const anySock = sockInstance as any;
+    const dlFn =
+      anySock && typeof anySock.downloadMediaMessage === 'function'
+        ? () =>
+            anySock.downloadMediaMessage(
+              { key: msg.key, message: unwrappedMessage },
+              'buffer',
+              {},
+              { logger, reuploadRequest: safeReupload }
+            )
+        : () =>
+            downloadMediaMessage(
+              { key: msg.key, message: unwrappedMessage },
+              'buffer',
+              {},
+              { logger, reuploadRequest: safeReupload }
+            );
+    const buf = (await Promise.race([
+      dlFn(),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('downloadMediaMessage fallback timeout')), 15000)
+      ),
+    ])) as Buffer;
+    if (buf && buf.length > 0) return buf;
+  } catch (err) {
+    errors.push(`fallback:${formatErr(err)}`);
+  }
+
+  const combinedErr = errors.join(' | ');
+  lastMediaError = { msgId, error: combinedErr, at: Date.now() };
+  console.error(`[Baileys][${paths.companyId}] Failed all media download attempts for ${msgId}:`, combinedErr);
+  throw new Error(combinedErr || 'Falha ao baixar mídia do WhatsApp');
+}
+
 async function extractMessageDetails(
   msg: any,
-  sockInstance: WASocket
+  sockInstance: WASocket | null
 ): Promise<{
   type: 'text' | 'image' | 'video' | 'audio' | 'pdf';
   text: string;
@@ -1473,33 +2016,8 @@ async function extractMessageDetails(
   duration?: string;
   fileName?: string;
 }> {
-  let message = msg.message;
+  const message = unwrapBaileysMessageContent(msg?.message);
   if (!message) return { type: 'text', text: '' };
-
-  // Recursively unwrap common Baileys envelope wrappers (ephemeral, viewOnce, documentWithCaption, editedMessage, etc.)
-  let depth = 0;
-  while (depth < 8 && message) {
-    if (message.ephemeralMessage?.message) {
-      message = message.ephemeralMessage.message;
-    } else if (message.viewOnceMessage?.message) {
-      message = message.viewOnceMessage.message;
-    } else if (message.viewOnceMessageV2?.message) {
-      message = message.viewOnceMessageV2.message;
-    } else if (message.viewOnceMessageV2Extension?.message) {
-      message = message.viewOnceMessageV2Extension.message;
-    } else if (message.documentWithCaptionMessage?.message) {
-      message = message.documentWithCaptionMessage.message;
-    } else if (message.editedMessage?.message?.protocolMessage?.editedMessage) {
-      message = message.editedMessage.message.protocolMessage.editedMessage;
-    } else if (message.editedMessage?.message) {
-      message = message.editedMessage.message;
-    } else if (message.associatedChildMessage?.message) {
-      message = message.associatedChildMessage.message;
-    } else {
-      break;
-    }
-    depth++;
-  }
 
   if (typeof message.conversation === 'string') {
     return { type: 'text', text: message.conversation };
@@ -1509,106 +2027,58 @@ async function extractMessageDetails(
     return { type: 'text', text: ext.text };
   }
 
-  const safeReupload = (update: any) => {
-    if (sockInstance && typeof sockInstance.updateMediaMessage === 'function') {
-      return sockInstance.updateMediaMessage(update);
-    }
-    return Promise.reject(new Error('Socket unavailable for reupload'));
-  };
+  const info = extractMediaDescriptorFromMessage(msg);
+  if (!info) return { type: 'text', text: '' };
 
-  const withTimeout = <T>(promise: Promise<T>, ms = 14000): Promise<T> =>
-    Promise.race([
-      promise,
-      new Promise<T>((_, reject) =>
-        setTimeout(() => reject(new Error('Media download timeout')), ms)
-      ),
-    ]);
+  let mediaUrl: string | undefined;
+  try {
+    const buffer = await downloadMediaBufferResilient(
+      msg,
+      info.unwrappedMessage,
+      info.mediaObj,
+      info.mediaType,
+      sockInstance
+    );
+    mediaUrl = `data:${info.mimetype};base64,${buffer.toString('base64')}`;
+  } catch {
+    // Error already logged inside downloadMediaBufferResilient
+  }
 
-  const downloadMediaBufferWithRetry = async (): Promise<Buffer> => {
-    try {
-      return (await withTimeout(
-        downloadMediaMessage(
-          { key: msg.key, message },
-          'buffer',
-          {},
-          { logger, reuploadRequest: safeReupload }
-        ) as Promise<Buffer>
-      )) as Buffer;
-    } catch {
-      try {
-        return (await withTimeout(
-          downloadMediaMessage(
-            msg,
-            'buffer',
-            {},
-            { logger, reuploadRequest: safeReupload }
-          ) as Promise<Buffer>
-        )) as Buffer;
-      } catch {
-        await new Promise((r) => setTimeout(r, 600));
-        return (await withTimeout(
-          downloadMediaMessage(
-            { key: msg.key, message },
-            'buffer',
-            {},
-            { logger, reuploadRequest: safeReupload }
-          ) as Promise<Buffer>
-        )) as Buffer;
-      }
-    }
-  };
-
-  const img = message.imageMessage as any;
-  if (img) {
-    const caption = img.caption || '';
-    let mediaUrl: string | undefined;
-    try {
-      const buffer = await downloadMediaBufferWithRetry();
-      const mime = img.mimetype || 'image/jpeg';
-      mediaUrl = `data:${mime};base64,${buffer.toString('base64')}`;
-    } catch (err) {
-      console.error('[Baileys] Error downloading image media:', err);
-    }
+  if (info.isSticker) {
     return {
       type: 'image',
-      text: caption ? `[Imagem] ${caption}` : '[Imagem recebida]',
+      text: '[Figurinha recebida]',
+      mediaUrl,
+      fileName: 'figurinha.webp',
+    };
+  }
+
+  if (info.mediaType === 'image') {
+    return {
+      type: 'image',
+      text: info.caption ? `[Imagem] ${info.caption}` : '[Imagem recebida]',
       mediaUrl,
     };
   }
 
-  const vid = (message.videoMessage || message.ptvMessage) as any;
-  if (vid) {
-    const caption = vid.caption || '';
-    let mediaUrl: string | undefined;
-    try {
-      const buffer = await downloadMediaBufferWithRetry();
-      const mime = vid.mimetype || 'video/mp4';
-      mediaUrl = `data:${mime};base64,${buffer.toString('base64')}`;
-    } catch (err) {
-      console.error('[Baileys] Error downloading video media:', err);
-    }
-    const secs = vid.seconds;
-    const duration = secs ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}` : undefined;
+  if (info.mediaType === 'video' || info.mediaType === 'ptv') {
+    const secs = info.seconds;
+    const duration = secs
+      ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`
+      : undefined;
     return {
       type: 'video',
-      text: caption ? `[Vídeo] ${caption}` : '[Vídeo recebido]',
+      text: info.caption ? `[Vídeo] ${info.caption}` : '[Vídeo recebido]',
       mediaUrl,
       duration,
     };
   }
 
-  const aud = message.audioMessage as any;
-  if (aud) {
-    let mediaUrl: string | undefined;
-    try {
-      const buffer = await downloadMediaBufferWithRetry();
-      const rawMime = (aud.mimetype || 'audio/ogg').split(';')[0].trim() || 'audio/ogg';
-      mediaUrl = `data:${rawMime};base64,${buffer.toString('base64')}`;
-    } catch (err) {
-      console.error('[Baileys] Error downloading audio media:', err);
-    }
-    const secs = aud.seconds;
-    const duration = secs ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}` : '0:05';
+  if (info.mediaType === 'audio') {
+    const secs = info.seconds;
+    const duration = secs
+      ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`
+      : '0:05';
     return {
       type: 'audio',
       text: '[Áudio recebido]',
@@ -1617,91 +2087,67 @@ async function extractMessageDetails(
     };
   }
 
-  const doc = message.documentMessage as any;
-  if (doc) {
-    const fileName = doc.fileName || doc.title || 'documento.pdf';
-    const mime = (doc.mimetype || 'application/pdf').split(';')[0].trim();
-    let mediaUrl: string | undefined;
-    try {
-      const buffer = await downloadMediaBufferWithRetry();
-      mediaUrl = `data:${mime};base64,${buffer.toString('base64')}`;
-    } catch (err) {
-      console.error('[Baileys] Error downloading document media:', err);
-    }
-    if (mime.startsWith('image/')) {
-      return {
-        type: 'image',
-        text: doc.caption ? `[Imagem] ${doc.caption}` : `[Imagem] ${fileName}`,
-        mediaUrl,
-        fileName,
-      };
-    }
-    if (mime.startsWith('video/')) {
-      return {
-        type: 'video',
-        text: doc.caption ? `[Vídeo] ${doc.caption}` : `[Vídeo] ${fileName}`,
-        mediaUrl,
-        fileName,
-      };
-    }
-    if (mime.startsWith('audio/')) {
-      return {
-        type: 'audio',
-        text: `[Áudio] ${fileName}`,
-        mediaUrl,
-        fileName,
-      };
-    }
+  // Document (pdf, image doc, video doc, audio doc, spreadsheet, etc.)
+  const fileName = info.fileName || 'documento.pdf';
+  if (info.crmType === 'image') {
     return {
-      type: 'pdf',
-      text: `[Arquivo] ${fileName}`,
+      type: 'image',
+      text: info.caption ? `[Imagem] ${info.caption}` : `[Imagem] ${fileName}`,
       mediaUrl,
       fileName,
     };
   }
-
-  const sticker = message.stickerMessage as any;
-  if (sticker) {
-    let mediaUrl: string | undefined;
-    try {
-      const buffer = await downloadMediaBufferWithRetry();
-      const mime = sticker.mimetype || 'image/webp';
-      mediaUrl = `data:${mime};base64,${buffer.toString('base64')}`;
-    } catch (err) {
-      console.error('[Baileys] Error downloading sticker media:', err);
-    }
+  if (info.crmType === 'video') {
     return {
-      type: 'image',
-      text: '[Figurinha recebida]',
+      type: 'video',
+      text: info.caption ? `[Vídeo] ${info.caption}` : `[Vídeo] ${fileName}`,
       mediaUrl,
+      fileName,
     };
   }
-
-  return { type: 'text', text: '' };
+  if (info.crmType === 'audio') {
+    return {
+      type: 'audio',
+      text: `[Áudio] ${fileName}`,
+      mediaUrl,
+      fileName,
+    };
+  }
+  return {
+    type: 'pdf',
+    text: `[Arquivo] ${fileName}`,
+    mediaUrl,
+    fileName,
+  };
 }
 
-async function getOrDownloadMessageMedia(rawMsgId: string): Promise<{
+async function getOrDownloadMessageMedia(
+  rawMsgId: string,
+  options?: { remoteJid?: string; phone?: string; timestamp?: number }
+): Promise<{
   mediaUrl: string;
   fileName?: string;
   type?: string;
 } | null> {
-  const cleanId = rawMsgId.replace(/^wa-in-/, '').replace(/^wa-/, '').trim();
   const exactId = rawMsgId.replace(/^wa-in-/, '').trim();
+  const cleanId = exactId.replace(/^wa-/, '').trim();
   if (!cleanId && !exactId) return null;
 
+  const candidateIds = Array.from(new Set([exactId, cleanId, rawMsgId].filter(Boolean)));
+  const candidateCompanyIds = Array.from(
+    new Set([paths.companyId, DEFAULT_COMPANY_ID, 'dedetimax', 'laema'].filter(Boolean))
+  );
+
   // 1. Check in-memory mediaDataUrlStore
-  const cachedMem =
-    mediaDataUrlStore.get(exactId) ||
-    mediaDataUrlStore.get(cleanId) ||
-    mediaDataUrlStore.get(rawMsgId);
-  if (cachedMem?.mediaUrl && cachedMem.mediaUrl.startsWith('data:')) {
-    return cachedMem;
+  for (const cid of candidateIds) {
+    const cachedMem = mediaDataUrlStore.get(cid);
+    if (cachedMem?.mediaUrl && cachedMem.mediaUrl.startsWith('data:')) {
+      return cachedMem;
+    }
   }
 
   // 2. Check incomingQueue
-  const fromQueue = incomingQueue.find(
-    (m) => m.id === exactId || m.id === cleanId || m.id === rawMsgId
-  );
+  const fromQueue = incomingQueue.find((m) => candidateIds.includes(m.id));
   if (fromQueue?.mediaUrl && fromQueue.mediaUrl.startsWith('data:')) {
     const entry = {
       mediaUrl: fromQueue.mediaUrl,
@@ -1712,25 +2158,26 @@ async function getOrDownloadMessageMedia(rawMsgId: string): Promise<{
     return entry;
   }
 
-  // 3. Check local disk media store
+  // 3. Check local disk media store (primary tenant + legacy fallback tenants)
   try {
-    for (const candidate of [exactId, cleanId, rawMsgId]) {
-      if (!candidate) continue;
-      const diskPath = getMediaDiskFilePath(candidate);
-      if (fs.existsSync(diskPath)) {
-        const parsed = JSON.parse(fs.readFileSync(diskPath, 'utf8')) as {
-          mediaUrl?: string;
-          fileName?: string;
-          type?: string;
-        };
-        if (parsed?.mediaUrl && parsed.mediaUrl.startsWith('data:')) {
-          const entry = {
-            mediaUrl: parsed.mediaUrl,
-            fileName: parsed.fileName,
-            type: parsed.type,
+    for (const compId of candidateCompanyIds) {
+      for (const candidate of candidateIds) {
+        const diskPath = getMediaDiskFilePath(candidate, compId);
+        if (fs.existsSync(diskPath)) {
+          const parsed = JSON.parse(fs.readFileSync(diskPath, 'utf8')) as {
+            mediaUrl?: string;
+            fileName?: string;
+            type?: string;
           };
-          mediaDataUrlStore.set(exactId, entry);
-          return entry;
+          if (parsed?.mediaUrl && parsed.mediaUrl.startsWith('data:')) {
+            const entry = {
+              mediaUrl: parsed.mediaUrl,
+              fileName: parsed.fileName,
+              type: parsed.type,
+            };
+            mediaDataUrlStore.set(exactId, entry);
+            return entry;
+          }
         }
       }
     }
@@ -1738,37 +2185,36 @@ async function getOrDownloadMessageMedia(rawMsgId: string): Promise<{
     // Ignore disk read error
   }
 
-  // 4. Check PostgreSQL dedicated media table
+  // 4. Check PostgreSQL dedicated media table (ensure PG initialized first!)
+  await ensurePostgresReadyIfConfigured();
   if (isPostgresReady()) {
-    for (const candidate of Array.from(new Set([exactId, cleanId, rawMsgId]))) {
-      if (!candidate) continue;
-      const pgRec = await pgGetRecord<{
-        mediaUrl?: string;
-        fileName?: string;
-        type?: string;
-      }>(`wa_media:${paths.companyId}:${candidate}`);
-      if (pgRec?.payload?.mediaUrl && pgRec.payload.mediaUrl.startsWith('data:')) {
-        const entry = {
-          mediaUrl: pgRec.payload.mediaUrl,
-          fileName: pgRec.payload.fileName,
-          type: pgRec.payload.type,
-        };
-        mediaDataUrlStore.set(exactId, entry);
-        if (fromQueue && !fromQueue.mediaUrl) {
-          fromQueue.mediaUrl = entry.mediaUrl;
-          fromQueue.fileName = entry.fileName || fromQueue.fileName;
+    for (const compId of candidateCompanyIds) {
+      for (const candidate of candidateIds) {
+        const pgRec = await pgGetRecord<{
+          mediaUrl?: string;
+          fileName?: string;
+          type?: string;
+        }>(`wa_media:${compId}:${candidate}`);
+        if (pgRec?.payload?.mediaUrl && pgRec.payload.mediaUrl.startsWith('data:')) {
+          const entry = {
+            mediaUrl: pgRec.payload.mediaUrl,
+            fileName: pgRec.payload.fileName,
+            type: pgRec.payload.type,
+          };
+          mediaDataUrlStore.set(exactId, entry);
+          return entry;
         }
-        return entry;
       }
     }
   }
 
   // 5. On-demand live re-download from raw Baileys WAMessage if still in memory
-  const rawMsg =
-    rawMessagesStore.get(exactId) ||
-    rawMessagesStore.get(cleanId) ||
-    rawMessagesStore.get(rawMsgId);
-  if (rawMsg && sock) {
+  let rawMsg: any;
+  for (const cid of candidateIds) {
+    rawMsg = rawMessagesStore.get(cid);
+    if (rawMsg) break;
+  }
+  if (rawMsg) {
     const details = await extractMessageDetails(rawMsg, sock);
     if (details.mediaUrl) {
       const entry = {
@@ -1776,18 +2222,120 @@ async function getOrDownloadMessageMedia(rawMsgId: string): Promise<{
         fileName: details.fileName,
         type: details.type,
       };
-      saveMessageMedia(exactId, details.mediaUrl, details.fileName, details.type);
-      if (fromQueue) {
-        fromQueue.mediaUrl = details.mediaUrl;
-        fromQueue.fileName = details.fileName || fromQueue.fileName;
-        fromQueue.queuedAt = Date.now();
-        schedulePersistContacts();
-      }
+      await saveMessageMedia(exactId, details.mediaUrl, details.fileName, details.type);
       return entry;
     }
   }
 
+  // 6. On-demand re-download from persisted raw media descriptor (disk + PostgreSQL `wa_rawmsg`)
+  const savedDesc = await loadRawMediaDescriptor(candidateIds, candidateCompanyIds);
+  if (savedDesc) {
+    const reconstructed = buildReconstructedMessageFromDescriptor(savedDesc);
+    const details = await extractMessageDetails(reconstructed, sock);
+    if (details.mediaUrl) {
+      const entry = {
+        mediaUrl: details.mediaUrl,
+        fileName: details.fileName || savedDesc.fileName,
+        type: details.type || savedDesc.crmType,
+      };
+      await saveMessageMedia(exactId, details.mediaUrl, entry.fileName, entry.type);
+      return entry;
+    }
+  }
+
+  // 7. Live on-demand recovery from WhatsApp phone via requestPlaceholderResend / fetchMessageHistory
+  if (sock && state.status === 'connected' && exactId && !exactId.startsWith('m-')) {
+    let targetJid =
+      options?.remoteJid && options.remoteJid.includes('@')
+        ? options.remoteJid.trim()
+        : '';
+    if (!targetJid && options?.phone) {
+      const digits = extractDigits(options.phone);
+      if (digits.length >= 10) {
+        const matchedContact = Array.from(contactsStore.values()).find(
+          (c) => extractDigits(c.phone || c.jid).endsWith(digits.slice(-8))
+        );
+        targetJid = matchedContact?.jid || `${digits.startsWith('55') ? digits : `55${digits}`}@s.whatsapp.net`;
+      }
+    }
+    if (!targetJid && fromQueue?.remoteJid) {
+      targetJid = fromQueue.remoteJid;
+    }
+
+    if (targetJid) {
+      const dedupeKey = `${targetJid}:${exactId}`;
+      const lastAttempt = recentHistoryRecoveries.get(dedupeKey) || 0;
+      if (Date.now() - lastAttempt > 15_000) {
+        recentHistoryRecoveries.set(dedupeKey, Date.now());
+        try {
+          const anySock = sock as any;
+          const anchorTs =
+            typeof options?.timestamp === 'number' && options.timestamp > 0
+              ? options.timestamp + 60_000
+              : Date.now();
+          if (typeof anySock.requestPlaceholderResend === 'function') {
+            await anySock
+              .requestPlaceholderResend({
+                remoteJid: targetJid,
+                id: exactId,
+                fromMe: false,
+              })
+              .catch(() => {});
+          }
+          if (typeof anySock.fetchMessageHistory === 'function') {
+            await anySock
+              .fetchMessageHistory(
+                25,
+                { remoteJid: targetJid, id: exactId, fromMe: false },
+                anchorTs
+              )
+              .catch(() => {});
+          }
+        } catch {
+          // Ignore peer history request errors
+        }
+
+        // Wait up to 4.5s for phone to push message via messaging-history.set / messages.upsert
+        const deadline = Date.now() + 4500;
+        while (Date.now() < deadline) {
+          for (const cid of candidateIds) {
+            const foundMem = mediaDataUrlStore.get(cid);
+            if (foundMem?.mediaUrl && foundMem.mediaUrl.startsWith('data:')) {
+              return foundMem;
+            }
+            const arrivedRaw = rawMessagesStore.get(cid);
+            if (arrivedRaw) {
+              const details = await extractMessageDetails(arrivedRaw, sock);
+              if (details.mediaUrl) {
+                const entry = {
+                  mediaUrl: details.mediaUrl,
+                  fileName: details.fileName,
+                  type: details.type,
+                };
+                await saveMessageMedia(exactId, details.mediaUrl, details.fileName, details.type);
+                return entry;
+              }
+            }
+          }
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+    }
+  }
+
   return null;
+}
+
+function getMediaDiagnostics() {
+  return {
+    companyId: paths.companyId,
+    waStatus: state.status,
+    postgresReady: isPostgresReady(),
+    mediaInMemory: mediaDataUrlStore.size,
+    rawMsgsInMemory: rawMessagesStore.size,
+    rawDescriptorsInMemory: rawMediaMetaStore.size,
+    lastMediaError,
+  };
 }
 
 async function startBaileysSession(forceFresh = false): Promise<void> {
@@ -2161,6 +2709,7 @@ function gracefulCloseForDeploy(): void {
     gracefulCloseForDeploy,
     saveMessageMedia,
     getOrDownloadMessageMedia,
+    getMediaDiagnostics,
     refreshAntiBanDayCounters,
     checkAntiBanGate,
     recordAntiBanSend,
@@ -2709,7 +3258,7 @@ async function bootstrap(): Promise<void> {
         typeof body?.fileName === 'string' ? body.fileName.trim() : '';
 
       if (rawMediaUrl && clientMsgId) {
-        tenant.saveMessageMedia(
+        await tenant.saveMessageMedia(
           clientMsgId,
           rawMediaUrl,
           rawFileName || undefined,
@@ -2796,6 +3345,7 @@ async function bootstrap(): Promise<void> {
           Boolean(rawMediaUrl)
         );
 
+        let sentResult: any;
         if (rawMediaUrl) {
           const commaIdx = rawMediaUrl.indexOf(',');
           const headerPart = commaIdx >= 0 ? rawMediaUrl.slice(0, commaIdx) : '';
@@ -2805,27 +3355,35 @@ async function bootstrap(): Promise<void> {
           const buffer = Buffer.from(base64Part, 'base64');
 
           if (rawMediaType === 'image' || mime.startsWith('image/')) {
-            await tenant.sock.sendMessage(resolvedTarget.jid, {
+            sentResult = await tenant.sock.sendMessage(resolvedTarget.jid, {
               image: buffer,
               caption: rawText || undefined,
             });
           } else if (rawMediaType === 'video' || mime.startsWith('video/')) {
-            await tenant.sock.sendMessage(resolvedTarget.jid, {
+            sentResult = await tenant.sock.sendMessage(resolvedTarget.jid, {
               video: buffer,
               caption: rawText || undefined,
             });
           } else if (rawMediaType === 'audio' || mime.startsWith('audio/')) {
-            await tenant.sock.sendMessage(resolvedTarget.jid, {
+            sentResult = await tenant.sock.sendMessage(resolvedTarget.jid, {
               audio: buffer,
               mimetype: mime || 'audio/mp4',
             });
           } else {
-            await tenant.sock.sendMessage(resolvedTarget.jid, {
+            sentResult = await tenant.sock.sendMessage(resolvedTarget.jid, {
               document: buffer,
               mimetype: mime || 'application/pdf',
               fileName: rawFileName || 'arquivo.pdf',
               caption: rawText || undefined,
             });
+          }
+          if (sentResult?.key?.id) {
+            await tenant.saveMessageMedia(
+              sentResult.key.id,
+              rawMediaUrl,
+              rawFileName || undefined,
+              rawMediaType || undefined
+            );
           }
         } else {
           await tenant.sock.sendMessage(resolvedTarget.jid, { text: rawText });
@@ -2898,7 +3456,7 @@ async function bootstrap(): Promise<void> {
         res.status(400).json({ ok: false, error: 'msgId e mediaUrl obrigatórios.' });
         return;
       }
-      tenant.saveMessageMedia(msgId, mediaUrl, fileName, mediaType);
+      await tenant.saveMessageMedia(msgId, mediaUrl, fileName, mediaType);
       res.json({
         ok: true,
         rawUrl: `/api/whatsapp/media-raw/${encodeURIComponent(
@@ -2908,19 +3466,39 @@ async function bootstrap(): Promise<void> {
     }
   );
 
+  app.get('/api/whatsapp/media-diagnostics', async (req: Request, res: Response) => {
+    const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+    res.json({ ok: true, diagnostics: tenant.getMediaDiagnostics() });
+  });
+
   app.get('/api/whatsapp/media/:msgId', async (req: Request, res: Response) => {
     const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
     const msgId = typeof req.params.msgId === 'string' ? req.params.msgId.trim() : '';
+    const remoteJid =
+      typeof req.query.remoteJid === 'string' ? req.query.remoteJid.trim() : undefined;
+    const phone =
+      typeof req.query.phone === 'string' ? req.query.phone.trim() : undefined;
+    const tsRaw = typeof req.query.timestamp === 'string' ? Number(req.query.timestamp) : undefined;
+    const timestamp = tsRaw && Number.isFinite(tsRaw) ? tsRaw : undefined;
+
     if (!msgId) {
       res.status(400).json({ ok: false, error: 'ID da mensagem ausente.' });
       return;
     }
     try {
-      const recovered = await tenant.getOrDownloadMessageMedia(msgId);
+      const recovered = await tenant.getOrDownloadMessageMedia(msgId, {
+        remoteJid,
+        phone,
+        timestamp,
+      });
       if (recovered && recovered.mediaUrl) {
+        const cleanId = msgId.replace(/^wa-in-/, '').trim();
         res.json({
           ok: true,
           mediaUrl: recovered.mediaUrl,
+          rawUrl: `/api/whatsapp/media-raw/${encodeURIComponent(
+            tenant.companyId
+          )}/${encodeURIComponent(cleanId || msgId)}`,
           fileName: recovered.fileName,
           type: recovered.type,
         });
@@ -2928,7 +3506,7 @@ async function bootstrap(): Promise<void> {
       }
       res.status(404).json({
         ok: false,
-        error: 'Arquivo não encontrado no cache do servidor.',
+        error: 'Arquivo não encontrado no servidor nem no aparelho conectado.',
       });
     } catch (err: any) {
       res.status(500).json({
@@ -2946,13 +3524,25 @@ async function bootstrap(): Promise<void> {
           ? req.params.companyId.trim()
           : extractCompanyIdFromReq(req);
       const msgId = typeof req.params.msgId === 'string' ? req.params.msgId.trim() : '';
+      const remoteJid =
+        typeof req.query.remoteJid === 'string' ? req.query.remoteJid.trim() : undefined;
+      const phone =
+        typeof req.query.phone === 'string' ? req.query.phone.trim() : undefined;
+      const tsRaw = typeof req.query.timestamp === 'string' ? Number(req.query.timestamp) : undefined;
+      const timestamp = tsRaw && Number.isFinite(tsRaw) ? tsRaw : undefined;
+      const forceDownload = req.query.download === '1' || req.query.download === 'true';
+
       if (!msgId) {
         res.status(400).send('ID da mensagem ausente.');
         return;
       }
       try {
         const tenant = await getOrInitWaTenant(companyIdParam);
-        const recovered = await tenant.getOrDownloadMessageMedia(msgId);
+        const recovered = await tenant.getOrDownloadMessageMedia(msgId, {
+          remoteJid,
+          phone,
+          timestamp,
+        });
         if (!recovered || !recovered.mediaUrl || !recovered.mediaUrl.startsWith('data:')) {
           res.status(404).send('Mídia não encontrada no servidor.');
           return;
@@ -2983,7 +3573,10 @@ async function bootstrap(): Promise<void> {
           .slice(0, 120);
 
         res.setHeader('Content-Type', mime);
-        res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+        res.setHeader(
+          'Content-Disposition',
+          `${forceDownload ? 'attachment' : 'inline'}; filename="${safeName}"`
+        );
         res.setHeader('Accept-Ranges', 'bytes');
         res.setHeader('Cache-Control', 'public, max-age=86400');
 
