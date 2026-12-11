@@ -649,12 +649,23 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
     msgsA: Conversation['messages'] = [],
     msgsB: Conversation['messages'] = []
   ): Conversation['messages'] => {
-    const seen = new Set<string>();
+    const indexById = new Map<string, number>();
     const out: Conversation['messages'] = [];
     for (const m of [...msgsA, ...msgsB]) {
       if (!m || !m.id) continue;
-      if (seen.has(m.id)) continue;
-      seen.add(m.id);
+      const existingIdx = indexById.get(m.id);
+      if (existingIdx !== undefined) {
+        const prev = out[existingIdx];
+        if ((!prev.mediaUrl && m.mediaUrl) || (!prev.fileName && m.fileName)) {
+          out[existingIdx] = {
+            ...prev,
+            mediaUrl: prev.mediaUrl || m.mediaUrl,
+            fileName: prev.fileName || m.fileName,
+          };
+        }
+        continue;
+      }
+      indexById.set(m.id, out.length);
       out.push(m);
     }
     return out;
@@ -1362,10 +1373,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   };
 
-  // Strip only excessively huge base64 data URLs (>2.5MB) and logoUrl (already stored in config doc)
+  // Strip only excessively huge base64 data URLs (>6MB) and logoUrl (already stored in config doc)
   const sanitizeWorkspaceForCloud = (
     comp: CompanyWorkspace,
-    maxMediaLen = 2_500_000
+    maxMediaLen = 6_000_000
   ): CompanyWorkspace => {
     return {
       ...comp,
@@ -1401,7 +1412,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       contactsResetEpoch: comp.contactsResetEpoch,
     });
 
-  // Guarantee operational workspace JSON stays within budget (12MB for PostgreSQL/Server, 850KB for Firestore fallback)
+  // Guarantee operational workspace JSON stays within budget (20MB for PostgreSQL/Server, 850KB for Firestore fallback)
   const buildSafeCloudWorkspaceJson = (
     comp: CompanyWorkspace,
     forFirestoreLimit = false
@@ -1409,12 +1420,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     sanitized: CompanyWorkspace;
     json: string;
   } => {
-    const MAX_BYTES = forFirestoreLimit ? 850_000 : 12_000_000;
+    const MAX_BYTES = forFirestoreLimit ? 850_000 : 20_000_000;
     const byteLen = (str: string) => new TextEncoder().encode(str).length;
 
     let candidate = sanitizeWorkspaceForCloud(
       comp,
-      forFirestoreLimit ? 180_000 : 2_500_000
+      forFirestoreLimit ? 180_000 : 6_000_000
     );
     let json = JSON.stringify(candidate);
     if (byteLen(json) <= MAX_BYTES) {
@@ -1673,11 +1684,26 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!lc) {
           convMap.set(rc.id, rc);
         } else {
-          const seenMsgIds = new Set<string>();
+          const msgIndexById = new Map<string, number>();
           const mergedMsgs: Conversation['messages'] = [];
           for (const m of [...(lc.messages || []), ...(rc.messages || [])]) {
-            if (!m || !m.id || seenMsgIds.has(m.id)) continue;
-            seenMsgIds.add(m.id);
+            if (!m || !m.id) continue;
+            const existingIdx = msgIndexById.get(m.id);
+            if (existingIdx !== undefined) {
+              const prevMsg = mergedMsgs[existingIdx];
+              if (
+                (!prevMsg.mediaUrl && m.mediaUrl) ||
+                (!prevMsg.fileName && m.fileName)
+              ) {
+                mergedMsgs[existingIdx] = {
+                  ...prevMsg,
+                  mediaUrl: prevMsg.mediaUrl || m.mediaUrl,
+                  fileName: prevMsg.fileName || m.fileName,
+                };
+              }
+              continue;
+            }
+            msgIndexById.set(m.id, mergedMsgs.length);
             mergedMsgs.push(m);
           }
           const lastMsgObj = mergedMsgs[mergedMsgs.length - 1];
@@ -2233,8 +2259,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (effectiveQueueTs > lastIncomingTsRef.current) {
             lastIncomingTsRef.current = effectiveQueueTs;
           }
-          if (seenIncomingIdsRef.current.has(msg.id)) continue;
-          seenIncomingIdsRef.current.add(msg.id);
+          const seenDedupeKey = `${msg.id}:${msg.mediaUrl ? 'media' : 'nomedia'}`;
+          if (seenIncomingIdsRef.current.has(seenDedupeKey)) continue;
+          seenIncomingIdsRef.current.add(seenDedupeKey);
 
           const normalizedIncomingKey = phoneMatchKey(msg.phone);
           const rawDigits = msg.phone.replace(/\D/g, '');
@@ -2268,11 +2295,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
 
           const expectedMsgId = `wa-in-${msg.id}`;
-          if (existingNotifConv?.messages.some((m) => m.id === expectedMsgId)) {
+          const existingMsgInConv = existingNotifConv?.messages.find(
+            (m) => m.id === expectedMsgId
+          );
+          if (existingMsgInConv && (existingMsgInConv.mediaUrl || !msg.mediaUrl)) {
             continue;
           }
+          const isMediaRecoveryOnly = Boolean(existingMsgInConv && !existingMsgInConv.mediaUrl && msg.mediaUrl);
 
-          const isLiveRealtimeMsg = msg.timestamp >= pageBootTsRef.current - 60_000;
+          const isLiveRealtimeMsg =
+            !isMediaRecoveryOnly && msg.timestamp >= pageBootTsRef.current - 60_000;
           const resolvedConvIdForNotif =
             existingNotifConv?.id || `conv-wa-${deterministicKey}`;
 
@@ -2358,19 +2390,32 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             let nextConversations = comp.conversations;
             if (existingConv) {
               const alreadyHasMsg = existingConv.messages.some((m) => m.id === chatMsg.id);
+              const nextMessages = alreadyHasMsg
+                ? existingConv.messages.map((m) =>
+                    m.id === chatMsg.id
+                      ? {
+                          ...m,
+                          mediaUrl: m.mediaUrl || chatMsg.mediaUrl,
+                          fileName: m.fileName || chatMsg.fileName,
+                        }
+                      : m
+                  )
+                : [...existingConv.messages, chatMsg];
               const updatedConv = {
                 ...existingConv,
-                status: 'aberta' as const,
-                unanswered: true,
+                status: alreadyHasMsg ? existingConv.status : ('aberta' as const),
+                unanswered: alreadyHasMsg ? existingConv.unanswered : true,
                 unreadCount: alreadyHasMsg ? existingConv.unreadCount : existingConv.unreadCount + 1,
-                lastMessage: msg.text,
-                lastMessageTime: timeStr,
-                messages: alreadyHasMsg ? existingConv.messages : [...existingConv.messages, chatMsg],
+                lastMessage: alreadyHasMsg ? existingConv.lastMessage : msg.text,
+                lastMessageTime: alreadyHasMsg ? existingConv.lastMessageTime : timeStr,
+                messages: nextMessages,
               };
-              nextConversations = [
-                updatedConv,
-                ...comp.conversations.filter((c) => c.id !== existingConv.id),
-              ];
+              nextConversations = alreadyHasMsg
+                ? comp.conversations.map((c) => (c.id === existingConv.id ? updatedConv : c))
+                : [
+                    updatedConv,
+                    ...comp.conversations.filter((c) => c.id !== existingConv.id),
+                  ];
             } else {
               const newConv: Conversation = {
                 id: `conv-wa-${deterministicKey}`,
@@ -2397,7 +2442,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               conversations: nextConversations,
               whatsapp: {
                 ...comp.whatsapp,
-                messagesToday: comp.whatsapp.messagesToday + 1,
+                messagesToday: isMediaRecoveryOnly
+                  ? comp.whatsapp.messagesToday
+                  : comp.whatsapp.messagesToday + 1,
               },
             };
           });

@@ -236,6 +236,143 @@ export const CaixaEntradaScreen: React.FC = () => {
     }
   };
 
+  const [recoveringMediaId, setRecoveringMediaId] = useState<string | null>(null);
+  const attemptedAutoRecoverIdsRef = useRef<Set<string>>(new Set());
+
+  const downloadMediaUrlAsBlob = (mediaUrl: string, fallbackFileName = 'documento.pdf') => {
+    try {
+      let hrefUrl = mediaUrl;
+      let revokeAfter = false;
+      if (mediaUrl.startsWith('data:')) {
+        const commaIdx = mediaUrl.indexOf(',');
+        if (commaIdx > 0) {
+          const header = mediaUrl.slice(0, commaIdx);
+          const base64 = mediaUrl.slice(commaIdx + 1);
+          const mimeMatch = header.match(/data:([^;]+)/i);
+          const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
+          const binStr = atob(base64);
+          const len = binStr.length;
+          const bytes = new Uint8Array(len);
+          for (let i = 0; i < len; i++) {
+            bytes[i] = binStr.charCodeAt(i);
+          }
+          const blob = new Blob([bytes], { type: mime });
+          hrefUrl = URL.createObjectURL(blob);
+          revokeAfter = true;
+        }
+      }
+      const a = document.createElement('a');
+      a.href = hrefUrl;
+      a.download = fallbackFileName;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      if (revokeAfter) {
+        setTimeout(() => URL.revokeObjectURL(hrefUrl), 30_000);
+      }
+    } catch {
+      showToast('Não foi possível abrir o arquivo.', 'warning');
+    }
+  };
+
+  const recoverMediaForMessage = async (
+    msg: ChatMessage,
+    actionAfter?: 'download' | 'image' | 'video' | 'audio',
+    silent = false
+  ): Promise<string | null> => {
+    const cid = activeCompany.id || 'laema';
+    if (!silent) {
+      setRecoveringMediaId(msg.id);
+    }
+    try {
+      const fetchMediaOnce = async (): Promise<{
+        ok?: boolean;
+        mediaUrl?: string;
+        fileName?: string;
+      } | null> => {
+        const r = await fetch(
+          `/api/whatsapp/media/${encodeURIComponent(msg.id)}?companyId=${encodeURIComponent(cid)}`,
+          {
+            headers: { 'X-Company-Id': cid },
+            cache: 'no-store',
+          }
+        );
+        if (!r.ok) return null;
+        return await r.json();
+      };
+
+      let data = await fetchMediaOnce();
+
+      if ((!data || !data.mediaUrl) && !silent && activeCompany.whatsapp.status === 'conectado') {
+        await fetch(`/api/whatsapp/sync-chats?companyId=${encodeURIComponent(cid)}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'LaemaCRM',
+            'X-Company-Id': cid,
+          },
+          body: JSON.stringify({ companyId: cid }),
+        }).catch(() => {});
+        data = await fetchMediaOnce();
+      }
+
+      if (data?.ok && data.mediaUrl) {
+        const recoveredUrl = data.mediaUrl;
+        const recoveredName = data.fileName || msg.fileName;
+        updateActiveCompany((comp) => ({
+          ...comp,
+          conversations: comp.conversations.map((c) => ({
+            ...c,
+            messages: c.messages.map((m) =>
+              m.id === msg.id
+                ? {
+                    ...m,
+                    mediaUrl: recoveredUrl,
+                    fileName: m.fileName || recoveredName,
+                  }
+                : m
+            ),
+          })),
+        }));
+
+        if (actionAfter === 'download') {
+          const fName =
+            recoveredName || msg.text?.replace('[Arquivo] ', '') || 'documento.pdf';
+          downloadMediaUrlAsBlob(recoveredUrl, fName);
+        } else if (actionAfter === 'image') {
+          setLightboxImage(recoveredUrl);
+        } else if (actionAfter === 'video') {
+          setLightboxVideo({
+            url: recoveredUrl,
+            title: recoveredName || 'Vídeo',
+          });
+        } else if (actionAfter === 'audio') {
+          handleTogglePlayAudio(msg.id, recoveredUrl);
+        }
+        return recoveredUrl;
+      }
+
+      if (!silent) {
+        showToast(
+          'Este arquivo foi recebido antes da atualização de armazenamento. Peça ao cliente para reenviar ou sincronize o WhatsApp.',
+          'info'
+        );
+      }
+      return null;
+    } catch {
+      if (!silent) {
+        showToast('Arquivo indisponível no momento.', 'info');
+      }
+      return null;
+    } finally {
+      if (!silent) {
+        setRecoveringMediaId((cur) => (cur === msg.id ? null : cur));
+      }
+    }
+  };
+
   // Follow-up modal state
   const [followupModalOpen, setFollowupModalOpen] = useState(false);
   const [fuReason, setFuReason] = useState('');
@@ -599,6 +736,39 @@ export const CaixaEntradaScreen: React.FC = () => {
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [activeConversation?.messages.length]);
+
+  // Automatically heal/recover missing mediaUrl for files and images in the currently open conversation
+  useEffect(() => {
+    if (!activeConversation) return;
+    const missingMediaMsgs = activeConversation.messages.filter((m) => {
+      if (m.mediaUrl || !m.id.startsWith('wa-in-')) return false;
+      if (attemptedAutoRecoverIdsRef.current.has(m.id)) return false;
+      return (
+        m.type === 'pdf' ||
+        m.type === 'image' ||
+        m.type === 'video' ||
+        m.type === 'audio' ||
+        m.text?.startsWith('[Arquivo]') ||
+        m.text?.startsWith('[Imagem') ||
+        m.text?.startsWith('[Vídeo') ||
+        m.text?.startsWith('[Áudio')
+      );
+    });
+    if (missingMediaMsgs.length === 0) return;
+
+    let cancelled = false;
+    (async () => {
+      for (const m of missingMediaMsgs) {
+        if (cancelled) break;
+        attemptedAutoRecoverIdsRef.current.add(m.id);
+        await recoverMediaForMessage(m, undefined, true);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeConversation?.id, activeConversation?.messages.length]);
 
   const slashSuggestions = useMemo(() => {
     if (!messageInput.startsWith('/')) return [];
@@ -1667,17 +1837,25 @@ export const CaixaEntradaScreen: React.FC = () => {
                                 </div>
                               </button>
                             ) : (
-                              <div className="bg-slate-100 border border-slate-200 rounded-xl p-4 flex items-center gap-3 text-slate-700 w-64 max-w-full">
-                                <ImageIcon className="w-6 h-6 text-slate-500 shrink-0" />
-                                <div className="min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => void recoverMediaForMessage(msg, 'image')}
+                                className="bg-slate-100 hover:bg-slate-200/80 border border-slate-200 rounded-xl p-3.5 flex items-center gap-3 text-slate-700 w-64 max-w-full text-left cursor-pointer transition-colors"
+                                title="Clique para recuperar e abrir a imagem"
+                              >
+                                <ImageIcon className="w-6 h-6 text-emerald-600 shrink-0" />
+                                <div className="min-w-0 flex-1">
                                   <div className="text-xs font-semibold truncate">
                                     {msg.fileName || 'Imagem do WhatsApp'}
                                   </div>
-                                  <div className="text-[10px] text-slate-500">
-                                    Pré-visualização não disponível para mensagens antigas
+                                  <div className="text-[10px] text-emerald-700 font-medium">
+                                    {recoveringMediaId === msg.id
+                                      ? 'Recuperando imagem do servidor...'
+                                      : 'Clique para carregar imagem'}
                                   </div>
                                 </div>
-                              </div>
+                                <Download className="w-4 h-4 text-slate-500 shrink-0" />
+                              </button>
                             )}
                           </div>
                         )}
@@ -1712,17 +1890,24 @@ export const CaixaEntradaScreen: React.FC = () => {
                                 </div>
                               </div>
                             ) : (
-                              <div className="bg-slate-100 border border-slate-200 rounded-xl p-4 flex items-center gap-3 text-slate-700 w-64 max-w-full">
-                                <Film className="w-6 h-6 text-slate-500 shrink-0" />
-                                <div className="min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => void recoverMediaForMessage(msg, 'video')}
+                                className="bg-slate-100 hover:bg-slate-200/80 border border-slate-200 rounded-xl p-3.5 flex items-center gap-3 text-slate-700 w-64 max-w-full text-left cursor-pointer transition-colors"
+                              >
+                                <Film className="w-6 h-6 text-emerald-600 shrink-0" />
+                                <div className="min-w-0 flex-1">
                                   <div className="text-xs font-semibold truncate">
                                     {msg.fileName || 'Vídeo do WhatsApp'}
                                   </div>
-                                  <div className="text-[10px] text-slate-500">
-                                    Mídia de mensagem anterior
+                                  <div className="text-[10px] text-emerald-700 font-medium">
+                                    {recoveringMediaId === msg.id
+                                      ? 'Recuperando vídeo...'
+                                      : 'Clique para carregar vídeo'}
                                   </div>
                                 </div>
-                              </div>
+                                <Download className="w-4 h-4 text-slate-500 shrink-0" />
+                              </button>
                             )}
                           </div>
                         )}
@@ -1732,7 +1917,13 @@ export const CaixaEntradaScreen: React.FC = () => {
                           <div className="flex items-center gap-2.5 py-1 min-w-[220px]">
                             <button
                               type="button"
-                              onClick={() => handleTogglePlayAudio(msg.id, msg.mediaUrl)}
+                              onClick={() => {
+                                if (msg.mediaUrl) {
+                                  handleTogglePlayAudio(msg.id, msg.mediaUrl);
+                                } else {
+                                  void recoverMediaForMessage(msg, 'audio');
+                                }
+                              }}
                               className="w-9 h-9 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0 hover:bg-emerald-700 shadow-2xs transition-transform active:scale-95"
                               aria-label={isPlaying ? 'Pausar áudio' : 'Ouvir áudio'}
                             >
@@ -1763,7 +1954,11 @@ export const CaixaEntradaScreen: React.FC = () => {
                                 )}
                               </div>
                               <div className="text-[10px] text-slate-500 tabular-nums mt-0.5">
-                                {isPlaying ? 'Reproduzindo áudio...' : `${msg.duration || '0:24'} · Mensagem de voz`}
+                                {recoveringMediaId === msg.id
+                                  ? 'Recuperando áudio...'
+                                  : isPlaying
+                                  ? 'Reproduzindo áudio...'
+                                  : `${msg.duration || '0:24'} · Mensagem de voz`}
                               </div>
                             </div>
                           </div>
@@ -1775,32 +1970,30 @@ export const CaixaEntradaScreen: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => {
+                                const fileName =
+                                  msg.fileName ||
+                                  msg.text?.replace('[Arquivo] ', '') ||
+                                  'documento.pdf';
                                 if (msg.mediaUrl) {
-                                  const a = document.createElement('a');
-                                  a.href = msg.mediaUrl;
-                                  a.download =
-                                    msg.fileName ||
-                                    msg.text?.replace('[Arquivo] ', '') ||
-                                    'documento.pdf';
-                                  a.target = '_blank';
-                                  a.rel = 'noopener noreferrer';
-                                  document.body.appendChild(a);
-                                  a.click();
-                                  document.body.removeChild(a);
+                                  downloadMediaUrlAsBlob(msg.mediaUrl, fileName);
                                 } else {
-                                  showToast('Arquivo indisponível.', 'info');
+                                  void recoverMediaForMessage(msg, 'download');
                                 }
                               }}
-                              className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white/70 hover:bg-white border border-emerald-200/80 shadow-2xs cursor-pointer text-left transition-colors"
+                              className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white/80 hover:bg-white border border-emerald-200/80 shadow-2xs cursor-pointer text-left transition-colors max-w-full"
                               title="Clique para baixar/abrir documento"
                             >
-                              <span className="px-1.5 py-0.5 rounded bg-red-600 text-white font-bold text-[10px] uppercase tracking-wider">
+                              <span className="px-1.5 py-0.5 rounded bg-red-600 text-white font-bold text-[10px] uppercase tracking-wider shrink-0">
                                 PDF / Arq
                               </span>
                               <span className="text-xs font-semibold text-slate-800 truncate">
-                                {msg.fileName || msg.text?.replace('[Arquivo] ', '') || 'documento.pdf'}
+                                {recoveringMediaId === msg.id
+                                  ? 'Recuperando arquivo...'
+                                  : msg.fileName ||
+                                    msg.text?.replace('[Arquivo] ', '') ||
+                                    'documento.pdf'}
                               </span>
-                              <Download className="w-3.5 h-3.5 text-slate-400 ml-1" />
+                              <Download className="w-3.5 h-3.5 text-emerald-600 ml-1 shrink-0" />
                             </button>
                           </div>
                         )}
