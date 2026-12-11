@@ -5,6 +5,24 @@ export type BaileysConnectionStatus =
   | 'connected'
   | 'error';
 
+export type WaAntiBanProfile = 'novo' | 'aquecido' | 'veterano' | 'personalizado';
+
+export interface WaAntiBanSnapshot {
+  enabled: boolean;
+  profile: WaAntiBanProfile;
+  minDelaySec: number;
+  maxDelaySec: number;
+  batchSize: number;
+  batchPauseMinutes: number;
+  dailyLimit: number;
+  simulateTyping: boolean;
+  sentTodayProactive: number;
+  currentBatchCount: number;
+  cooldownUntil: number | null;
+  nextAllowedSendAt: number | null;
+  dayKey: string;
+}
+
 export interface BaileysStatusResponse {
   status: BaileysConnectionStatus;
   qrDataUrl: string | null;
@@ -16,6 +34,7 @@ export interface BaileysStatusResponse {
   messagesToday: number;
   contactsCount?: number;
   lastError: string | null;
+  antiBan?: WaAntiBanSnapshot;
 }
 
 export interface IncomingBaileysMessage {
@@ -367,4 +386,27 @@ export async function restartWhatsAppSession(): Promise<BaileysStatusResponse> {
   }
   return (await res.json()) as BaileysStatusResponse;
 }
+
+export async function updateWhatsAppAntiBanConfig(
+  payload: Partial<WaAntiBanSnapshot>
+): Promise<{ ok: boolean; antiBan?: WaAntiBanSnapshot; error?: string }> {
+  const res = await fetch(withCompanyQuery('/api/whatsapp/antiban-config'), {
+    method: 'POST',
+    headers: getHeaders(true),
+    body: JSON.stringify({ ...payload, companyId: activeWhatsAppCompanyId }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    antiBan?: WaAntiBanSnapshot;
+    error?: string;
+  };
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: data.error || 'Não foi possível salvar a configuração anti-banimento.',
+    };
+  }
+  return { ok: true, antiBan: data.antiBan };
+}
+
 

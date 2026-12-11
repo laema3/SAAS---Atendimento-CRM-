@@ -2,12 +2,14 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Clock,
   Loader2,
   Power,
   QrCode,
   RefreshCw,
   Send,
   Server,
+  ShieldCheck,
   Smartphone,
   Trash2,
   Users,
@@ -16,11 +18,14 @@ import {
 import { useCrm } from '../context/CrmContext';
 import {
   BaileysStatusResponse,
+  WaAntiBanProfile,
+  WaAntiBanSnapshot,
   connectWhatsApp,
   disconnectWhatsApp,
   getWhatsAppStatus,
   restartWhatsAppSession,
   sendWhatsAppMessage,
+  updateWhatsAppAntiBanConfig,
 } from '../services/whatsappApi';
 
 export const ConexaoWhatsAppScreen: React.FC = () => {
@@ -239,6 +244,48 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
       const errMsg = res.error || 'Não foi possível enviar a mensagem.';
       setTestFeedback({ tone: 'error', message: errMsg });
       showToast(errMsg, 'warning');
+    }
+  };
+
+  const [savingAntiBan, setSavingAntiBan] = useState(false);
+  const currentAntiBan: WaAntiBanSnapshot = wa.antiBan || {
+    enabled: true,
+    profile: 'aquecido',
+    minDelaySec: 15,
+    maxDelaySec: 35,
+    batchSize: 20,
+    batchPauseMinutes: 6,
+    dailyLimit: 160,
+    simulateTyping: true,
+    sentTodayProactive: 0,
+    currentBatchCount: 0,
+    cooldownUntil: null,
+    nextAllowedSendAt: null,
+    dayKey: '',
+  };
+
+  const handleApplyAntiBanProfile = async (
+    profile: WaAntiBanProfile,
+    overrides?: Partial<WaAntiBanSnapshot>
+  ) => {
+    setSavingAntiBan(true);
+    const res = await updateWhatsAppAntiBanConfig({
+      profile,
+      ...overrides,
+    });
+    setSavingAntiBan(false);
+    if (res.ok && res.antiBan) {
+      setWa((prev) => ({ ...prev, antiBan: res.antiBan }));
+      showToast(
+        `Limitador Anti-Banimento atualizado para esta conta (${activeCompany.name})!`,
+        'success'
+      );
+      logAudit(
+        `Atualizou limitador Anti-Banimento (${profile})`,
+        activeCompany.name
+      );
+    } else {
+      showToast(res.error || 'Erro ao atualizar limitador.', 'warning');
     }
   };
 
@@ -616,6 +663,205 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
               </div>
             </>
           )}
+        </div>
+      </div>
+
+      {/* Escudo Anti-Banimento & Limitador Inteligente de Disparos (Padrão ativo para contas existentes e novas) */}
+      <div className="bg-white border border-slate-200/80 rounded-[12px] p-6 space-y-5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-100">
+          <div className="flex items-start gap-3.5">
+            <div className="w-11 h-11 rounded-[12px] bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
+              <ShieldCheck className="w-6 h-6" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-display font-bold text-base text-slate-900">
+                  Escudo Anti-Banimento &amp; Limitador de Disparos (Baileys)
+                </h3>
+                <span
+                  className={`px-2.5 py-0.5 rounded-md text-[11px] font-bold uppercase tracking-wider ${
+                    currentAntiBan.enabled
+                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                      : 'bg-amber-100 text-amber-800 border border-amber-200'
+                  }`}
+                >
+                  {currentAntiBan.enabled ? 'Proteção Ativa' : 'Pausado'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-1">
+                Aplicado automaticamente em todas as empresas existentes e futuras do SaaS. Protege o chip com atraso aleatório entre envios, pausa entre lotes e simulação de digitação humana (&ldquo;digitando...&rdquo;). Respostas diretas a clientes que acabaram de chamar na Caixa de Entrada nunca ficam retidas.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={savingAntiBan}
+              onClick={() =>
+                handleApplyAntiBanProfile(currentAntiBan.profile, {
+                  enabled: !currentAntiBan.enabled,
+                })
+              }
+              className={`px-3.5 py-2 rounded-[10px] text-xs font-semibold border transition-colors ${
+                currentAntiBan.enabled
+                  ? 'border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                  : 'border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              {currentAntiBan.enabled ? 'Escudo Ativado' : 'Ativar Escudo'}
+            </button>
+          </div>
+        </div>
+
+        {/* Seleção de Perfil do Chip */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+          <button
+            type="button"
+            disabled={savingAntiBan}
+            onClick={() => handleApplyAntiBanProfile('novo')}
+            className={`text-left p-4 rounded-[12px] border transition-all cursor-pointer ${
+              currentAntiBan.profile === 'novo'
+                ? 'border-emerald-500 bg-emerald-50/50 ring-2 ring-emerald-500/15'
+                : 'border-slate-200 hover:border-slate-300 bg-slate-50/40'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-900">
+                1. Chip Novo (Aquecimento &lt; 30 dias)
+              </span>
+              {currentAntiBan.profile === 'novo' && (
+                <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">
+                  Selecionado
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-600 mt-1.5 leading-relaxed">
+              Intervalo aleatório de <strong>25s a 50s</strong> · Lotes de{' '}
+              <strong>15 mensagens</strong> com pausa de <strong>8 min</strong> · Teto de{' '}
+              <strong>45 disparos/dia</strong>.
+            </p>
+          </button>
+
+          <button
+            type="button"
+            disabled={savingAntiBan}
+            onClick={() => handleApplyAntiBanProfile('aquecido')}
+            className={`text-left p-4 rounded-[12px] border transition-all cursor-pointer ${
+              currentAntiBan.profile === 'aquecido'
+                ? 'border-emerald-500 bg-emerald-50/50 ring-2 ring-emerald-500/15'
+                : 'border-slate-200 hover:border-slate-300 bg-slate-50/40'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-900">
+                2. Chip Aquecido (Padrão Recomendado)
+              </span>
+              {currentAntiBan.profile === 'aquecido' && (
+                <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">
+                  Padrão Ativo
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-600 mt-1.5 leading-relaxed">
+              Intervalo aleatório de <strong>15s a 35s</strong> · Lotes de{' '}
+              <strong>20 mensagens</strong> com pausa de <strong>6 min</strong> · Teto de{' '}
+              <strong>160 disparos/dia</strong>.
+            </p>
+          </button>
+
+          <button
+            type="button"
+            disabled={savingAntiBan}
+            onClick={() => handleApplyAntiBanProfile('veterano')}
+            className={`text-left p-4 rounded-[12px] border transition-all cursor-pointer ${
+              currentAntiBan.profile === 'veterano'
+                ? 'border-emerald-500 bg-emerald-50/50 ring-2 ring-emerald-500/15'
+                : 'border-slate-200 hover:border-slate-300 bg-slate-50/40'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-900">
+                3. Chip Consolidado (&gt; 6 meses ativo)
+              </span>
+              {currentAntiBan.profile === 'veterano' && (
+                <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">
+                  Selecionado
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-600 mt-1.5 leading-relaxed">
+              Intervalo aleatório de <strong>15s a 30s</strong> · Lotes de{' '}
+              <strong>25 mensagens</strong> com pausa de <strong>5 min</strong> · Teto de{' '}
+              <strong>260 disparos/dia</strong>.
+            </p>
+          </button>
+        </div>
+
+        {/* Métricas em Tempo Real do Limitador */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+          <div className="p-3.5 rounded-[10px] bg-slate-50 border border-slate-200/80">
+            <div className="text-[11px] text-slate-500">
+              Intervalo Aleatório (Anti-Robô)
+            </div>
+            <div className="font-display font-bold text-base text-slate-900 mt-0.5 tabular-nums">
+              {currentAntiBan.minDelaySec}s – {currentAntiBan.maxDelaySec}s
+            </div>
+            <div className="text-[10px] text-emerald-700 font-medium mt-0.5">
+              + Simulação &ldquo;digitando...&rdquo;
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-[10px] bg-slate-50 border border-slate-200/80">
+            <div className="text-[11px] text-slate-500">
+              Lote Atual / Pausa Automática
+            </div>
+            <div className="font-display font-bold text-base text-slate-900 mt-0.5 tabular-nums">
+              {currentAntiBan.currentBatchCount} / {currentAntiBan.batchSize} envios
+            </div>
+            <div className="text-[10px] text-slate-500 mt-0.5">
+              Respiro de {currentAntiBan.batchPauseMinutes} min a cada lote
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-[10px] bg-slate-50 border border-slate-200/80">
+            <div className="text-[11px] text-slate-500">
+              Disparos Proativos Hoje
+            </div>
+            <div className="font-display font-bold text-base text-slate-900 mt-0.5 tabular-nums">
+              {currentAntiBan.sentTodayProactive} / {currentAntiBan.dailyLimit}
+            </div>
+            <div className="text-[10px] text-slate-500 mt-0.5">
+              Zera automaticamente à meia-noite
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-[10px] bg-slate-50 border border-slate-200/80">
+            <div className="text-[11px] text-slate-500">
+              Status da Fila Anti-Ban
+            </div>
+            <div className="font-semibold text-xs text-slate-900 mt-1 flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              {currentAntiBan.cooldownUntil &&
+              currentAntiBan.cooldownUntil > Date.now() ? (
+                <span className="text-amber-700 font-bold tabular-nums">
+                  Em respiro ({Math.ceil((currentAntiBan.cooldownUntil - Date.now()) / 60000)} min)
+                </span>
+              ) : currentAntiBan.nextAllowedSendAt &&
+                currentAntiBan.nextAllowedSendAt > Date.now() ? (
+                <span className="text-purple-700 font-bold tabular-nums">
+                  Aguardando delay ({Math.ceil((currentAntiBan.nextAllowedSendAt - Date.now()) / 1000)}s)
+                </span>
+              ) : (
+                <span className="text-emerald-700 font-bold">
+                  Pronto para envio seguro
+                </span>
+              )}
+            </div>
+            <div className="text-[10px] text-slate-500 mt-0.5">
+              Chat 1-a-1 sempre liberado
+            </div>
+          </div>
         </div>
       </div>
     </div>

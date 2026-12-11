@@ -103,6 +103,24 @@ interface ScheduledFollowUpJob {
   updatedAt: number;
 }
 
+type WaAntiBanProfile = 'novo' | 'aquecido' | 'veterano' | 'personalizado';
+
+interface WaAntiBanSnapshot {
+  enabled: boolean;
+  profile: WaAntiBanProfile;
+  minDelaySec: number;
+  maxDelaySec: number;
+  batchSize: number;
+  batchPauseMinutes: number;
+  dailyLimit: number;
+  simulateTyping: boolean;
+  sentTodayProactive: number;
+  currentBatchCount: number;
+  cooldownUntil: number | null;
+  nextAllowedSendAt: number | null;
+  dayKey: string;
+}
+
 interface WaSessionSnapshot {
   status: WaConnectionState;
   qrDataUrl: string | null;
@@ -114,6 +132,50 @@ interface WaSessionSnapshot {
   messagesToday: number;
   contactsCount: number;
   lastError: string | null;
+  antiBan: WaAntiBanSnapshot;
+}
+
+function getTodayBrDayKey(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getPresetAntiBanValues(profile: WaAntiBanProfile): {
+  minDelaySec: number;
+  maxDelaySec: number;
+  batchSize: number;
+  batchPauseMinutes: number;
+  dailyLimit: number;
+} {
+  if (profile === 'novo') {
+    return {
+      minDelaySec: 25,
+      maxDelaySec: 50,
+      batchSize: 15,
+      batchPauseMinutes: 8,
+      dailyLimit: 45,
+    };
+  }
+  if (profile === 'veterano') {
+    return {
+      minDelaySec: 15,
+      maxDelaySec: 30,
+      batchSize: 25,
+      batchPauseMinutes: 5,
+      dailyLimit: 260,
+    };
+  }
+  // Default 'aquecido' (15s-35s random interval, 20 msgs/batch, 6 min batch pause, 160 daily proactive limit)
+  return {
+    minDelaySec: 15,
+    maxDelaySec: 35,
+    batchSize: 20,
+    batchPauseMinutes: 6,
+    dailyLimit: 160,
+  };
 }
 
 function createWaTenantInstance(rawCompanyId: string) {
@@ -142,11 +204,14 @@ function createWaTenantInstance(rawCompanyId: string) {
     string,
     { mediaUrl: string; fileName?: string; type?: string }
   >();
+  // Track recent outbound recipients in the last 30 minutes to detect bulk / multi-recipient campaigns vs 1-on-1 chat replies
+  const recentOutboundRecipients = new Map<string, number>();
 
 const lidToPnMap = new Map<string, string>();
 const contactsStore = new Map<string, SyncedWaContact>();
 const scheduledFollowUps = new Map<string, ScheduledFollowUpJob>();
 
+const defaultPreset = getPresetAntiBanValues('aquecido');
 const state: WaSessionSnapshot = {
   status: 'disconnected',
   qrDataUrl: null,
@@ -158,6 +223,21 @@ const state: WaSessionSnapshot = {
   messagesToday: 0,
   contactsCount: 0,
   lastError: null,
+  antiBan: {
+    enabled: true,
+    profile: 'aquecido',
+    minDelaySec: defaultPreset.minDelaySec,
+    maxDelaySec: defaultPreset.maxDelaySec,
+    batchSize: defaultPreset.batchSize,
+    batchPauseMinutes: defaultPreset.batchPauseMinutes,
+    dailyLimit: defaultPreset.dailyLimit,
+    simulateTyping: true,
+    sentTodayProactive: 0,
+    currentBatchCount: 0,
+    cooldownUntil: null,
+    nextAllowedSendAt: null,
+    dayKey: getTodayBrDayKey(),
+  },
 };
 
 function formatNowBr(): string {
@@ -219,9 +299,69 @@ function applyParsedContactsPayload(parsed: {
   contacts?: SyncedWaContact[];
   lidToPn?: [string, string][];
   recentMessages?: IncomingWaMessage[];
+  antiBan?: Partial<WaAntiBanSnapshot>;
 }): void {
   if (typeof parsed.ownerPhone === 'string' && parsed.ownerPhone.trim()) {
     lastOwnerPhone = parsed.ownerPhone.trim();
+  }
+  if (parsed.antiBan && typeof parsed.antiBan === 'object') {
+    const ab = parsed.antiBan;
+    const todayKey = getTodayBrDayKey();
+    const isSameDay = ab.dayKey === todayKey;
+    state.antiBan = {
+      ...state.antiBan,
+      enabled: typeof ab.enabled === 'boolean' ? ab.enabled : true,
+      profile:
+        ab.profile === 'novo' ||
+        ab.profile === 'aquecido' ||
+        ab.profile === 'veterano' ||
+        ab.profile === 'personalizado'
+          ? ab.profile
+          : 'aquecido',
+      minDelaySec:
+        typeof ab.minDelaySec === 'number' && ab.minDelaySec >= 5
+          ? ab.minDelaySec
+          : state.antiBan.minDelaySec,
+      maxDelaySec:
+        typeof ab.maxDelaySec === 'number' && ab.maxDelaySec >= 10
+          ? ab.maxDelaySec
+          : state.antiBan.maxDelaySec,
+      batchSize:
+        typeof ab.batchSize === 'number' && ab.batchSize >= 5
+          ? ab.batchSize
+          : state.antiBan.batchSize,
+      batchPauseMinutes:
+        typeof ab.batchPauseMinutes === 'number' && ab.batchPauseMinutes >= 1
+          ? ab.batchPauseMinutes
+          : state.antiBan.batchPauseMinutes,
+      dailyLimit:
+        typeof ab.dailyLimit === 'number' && ab.dailyLimit >= 10
+          ? ab.dailyLimit
+          : state.antiBan.dailyLimit,
+      simulateTyping:
+        typeof ab.simulateTyping === 'boolean' ? ab.simulateTyping : true,
+      sentTodayProactive:
+        isSameDay && typeof ab.sentTodayProactive === 'number'
+          ? ab.sentTodayProactive
+          : 0,
+      currentBatchCount:
+        isSameDay && typeof ab.currentBatchCount === 'number'
+          ? ab.currentBatchCount
+          : 0,
+      cooldownUntil:
+        isSameDay &&
+        typeof ab.cooldownUntil === 'number' &&
+        ab.cooldownUntil > Date.now()
+          ? ab.cooldownUntil
+          : null,
+      nextAllowedSendAt:
+        isSameDay &&
+        typeof ab.nextAllowedSendAt === 'number' &&
+        ab.nextAllowedSendAt > Date.now()
+          ? ab.nextAllowedSendAt
+          : null,
+      dayKey: todayKey,
+    };
   }
   if (Array.isArray(parsed.lidToPn)) {
     for (const [lid, pn] of parsed.lidToPn) {
@@ -281,6 +421,7 @@ async function loadPersistedContacts(): Promise<void> {
         contacts?: SyncedWaContact[];
         lidToPn?: [string, string][];
         recentMessages?: IncomingWaMessage[];
+        antiBan?: Partial<WaAntiBanSnapshot>;
       }>(PG_CONTACTS_KEY);
       if (pgRec && pgRec.payload) {
         applyParsedContactsPayload(pgRec.payload);
@@ -294,6 +435,7 @@ async function loadPersistedContacts(): Promise<void> {
       contacts?: SyncedWaContact[];
       lidToPn?: [string, string][];
       recentMessages?: IncomingWaMessage[];
+      antiBan?: Partial<WaAntiBanSnapshot>;
     };
     applyParsedContactsPayload(parsed);
   } catch (err) {
@@ -356,6 +498,195 @@ function persistFollowUps(): void {
   }
 }
 
+function refreshAntiBanDayCounters(): void {
+  const todayKey = getTodayBrDayKey();
+  if (state.antiBan.dayKey !== todayKey) {
+    state.antiBan.dayKey = todayKey;
+    state.antiBan.sentTodayProactive = 0;
+    state.antiBan.currentBatchCount = 0;
+    state.antiBan.cooldownUntil = null;
+    state.antiBan.nextAllowedSendAt = null;
+  }
+  const now = Date.now();
+  if (state.antiBan.cooldownUntil && state.antiBan.cooldownUntil <= now) {
+    state.antiBan.cooldownUntil = null;
+    state.antiBan.currentBatchCount = 0;
+  }
+  if (state.antiBan.nextAllowedSendAt && state.antiBan.nextAllowedSendAt <= now) {
+    state.antiBan.nextAllowedSendAt = null;
+  }
+}
+
+function getRandomAntiBanDelayMs(): number {
+  const minMs = Math.max(5, state.antiBan.minDelaySec) * 1000;
+  const maxMs = Math.max(minMs + 2000, state.antiBan.maxDelaySec * 1000);
+  return Math.floor(minMs + Math.random() * (maxMs - minMs));
+}
+
+function isRecentInteractiveClient(targetJid: string): boolean {
+  const cleanDigits = extractDigits(targetJid);
+  if (!cleanDigits) return false;
+  const sixHoursAgo = Date.now() - 6 * 60 * 60 * 1000;
+  return incomingQueue.some((m) => {
+    if (m.timestamp < sixHoursAgo) return false;
+    return (
+      m.remoteJid === targetJid ||
+      m.replyJid === targetJid ||
+      extractDigits(m.phone) === cleanDigits
+    );
+  });
+}
+
+function checkAntiBanGate(
+  targetJid: string,
+  isBulkOrAutomated: boolean
+): { allowed: boolean; waitSec?: number; reason?: string; isProactive: boolean } {
+  refreshAntiBanDayCounters();
+  if (!state.antiBan.enabled) {
+    return { allowed: true, isProactive: false };
+  }
+
+  const now = Date.now();
+  // Clean up recipients older than 30 minutes
+  for (const [k, ts] of recentOutboundRecipients.entries()) {
+    if (now - ts > 30 * 60 * 1000) recentOutboundRecipients.delete(k);
+  }
+
+  const clientMessagedRecently = isRecentInteractiveClient(targetJid);
+  // A send is treated as proactive/bulk if it is an automated follow-up, OR the client hasn't messaged in the last 6h, OR >5 distinct recipients were contacted in 30m
+  const isProactive =
+    isBulkOrAutomated ||
+    !clientMessagedRecently ||
+    (recentOutboundRecipients.size >= 5 && !recentOutboundRecipients.has(targetJid));
+
+  if (!isProactive) {
+    return { allowed: true, isProactive: false };
+  }
+
+  if (state.antiBan.sentTodayProactive >= state.antiBan.dailyLimit) {
+    return {
+      allowed: false,
+      isProactive: true,
+      reason: `Limite diário de segurança Anti-Ban atingido (${state.antiBan.sentTodayProactive}/${state.antiBan.dailyLimit} disparos proativos hoje). Respostas a clientes ativos continuam liberadas.`,
+    };
+  }
+
+  if (state.antiBan.cooldownUntil && state.antiBan.cooldownUntil > now) {
+    const waitSec = Math.ceil((state.antiBan.cooldownUntil - now) / 1000);
+    const waitMin = Math.ceil(waitSec / 60);
+    return {
+      allowed: false,
+      waitSec,
+      isProactive: true,
+      reason: `Pausa anti-banimento entre lotes ativa (${state.antiBan.batchSize} envios concluídos). Aguarde ${waitMin} min (${waitSec}s) para o próximo lote.`,
+    };
+  }
+
+  if (state.antiBan.nextAllowedSendAt && state.antiBan.nextAllowedSendAt > now) {
+    const waitSec = Math.ceil((state.antiBan.nextAllowedSendAt - now) / 1000);
+    return {
+      allowed: false,
+      waitSec,
+      isProactive: true,
+      reason: `Intervalo anti-banimento ativo: aguarde ${waitSec}s antes do próximo disparo proativo.`,
+    };
+  }
+
+  return { allowed: true, isProactive: true };
+}
+
+function recordAntiBanSend(targetJid: string, isProactive: boolean): void {
+  const now = Date.now();
+  recentOutboundRecipients.set(targetJid, now);
+  if (!state.antiBan.enabled || !isProactive) return;
+
+  state.antiBan.sentTodayProactive += 1;
+  state.antiBan.currentBatchCount += 1;
+
+  if (state.antiBan.currentBatchCount >= state.antiBan.batchSize) {
+    const pauseMs = Math.max(1, state.antiBan.batchPauseMinutes) * 60 * 1000;
+    // Add slight random jitter (+/- 15%) to the batch pause too
+    const jitteredPauseMs = Math.floor(pauseMs * (0.9 + Math.random() * 0.25));
+    state.antiBan.cooldownUntil = now + jitteredPauseMs;
+    state.antiBan.nextAllowedSendAt = state.antiBan.cooldownUntil;
+    state.antiBan.currentBatchCount = 0;
+  } else {
+    state.antiBan.nextAllowedSendAt = now + getRandomAntiBanDelayMs();
+  }
+  schedulePersistContacts();
+}
+
+async function simulateHumanTypingIfEnabled(
+  activeSock: WASocket,
+  targetJid: string,
+  isMedia: boolean
+): Promise<void> {
+  if (!state.antiBan.enabled || !state.antiBan.simulateTyping || isMedia) return;
+  try {
+    if (typeof activeSock.sendPresenceUpdate === 'function') {
+      await activeSock.sendPresenceUpdate('composing', targetJid);
+      const typingMs = Math.floor(1100 + Math.random() * 1400);
+      await new Promise((r) => setTimeout(r, typingMs));
+      await activeSock.sendPresenceUpdate('paused', targetJid);
+    }
+  } catch {
+    // Ignore presence update error
+  }
+}
+
+function updateAntiBanConfig(input: Partial<WaAntiBanSnapshot>): WaAntiBanSnapshot {
+  refreshAntiBanDayCounters();
+  if (typeof input.enabled === 'boolean') {
+    state.antiBan.enabled = input.enabled;
+  }
+  if (typeof input.simulateTyping === 'boolean') {
+    state.antiBan.simulateTyping = input.simulateTyping;
+  }
+  if (
+    input.profile === 'novo' ||
+    input.profile === 'aquecido' ||
+    input.profile === 'veterano'
+  ) {
+    state.antiBan.profile = input.profile;
+    const preset = getPresetAntiBanValues(input.profile);
+    state.antiBan.minDelaySec = preset.minDelaySec;
+    state.antiBan.maxDelaySec = preset.maxDelaySec;
+    state.antiBan.batchSize = preset.batchSize;
+    state.antiBan.batchPauseMinutes = preset.batchPauseMinutes;
+    state.antiBan.dailyLimit = preset.dailyLimit;
+  } else if (input.profile === 'personalizado') {
+    state.antiBan.profile = 'personalizado';
+  }
+
+  if (typeof input.minDelaySec === 'number' && Number.isFinite(input.minDelaySec)) {
+    state.antiBan.minDelaySec = Math.min(Math.max(Math.round(input.minDelaySec), 5), 180);
+  }
+  if (typeof input.maxDelaySec === 'number' && Number.isFinite(input.maxDelaySec)) {
+    state.antiBan.maxDelaySec = Math.min(
+      Math.max(Math.round(input.maxDelaySec), state.antiBan.minDelaySec + 5),
+      300
+    );
+  }
+  if (typeof input.batchSize === 'number' && Number.isFinite(input.batchSize)) {
+    state.antiBan.batchSize = Math.min(Math.max(Math.round(input.batchSize), 5), 100);
+  }
+  if (
+    typeof input.batchPauseMinutes === 'number' &&
+    Number.isFinite(input.batchPauseMinutes)
+  ) {
+    state.antiBan.batchPauseMinutes = Math.min(
+      Math.max(Math.round(input.batchPauseMinutes), 1),
+      60
+    );
+  }
+  if (typeof input.dailyLimit === 'number' && Number.isFinite(input.dailyLimit)) {
+    state.antiBan.dailyLimit = Math.min(Math.max(Math.round(input.dailyLimit), 10), 1000);
+  }
+
+  schedulePersistContacts();
+  return state.antiBan;
+}
+
 async function processDueFollowUps(): Promise<void> {
   if (isProcessingFollowUps || !sock || state.status !== 'connected') return;
   isProcessingFollowUps = true;
@@ -367,6 +698,7 @@ async function processDueFollowUps(): Promise<void> {
 
     if (dueJobs.length === 0) return;
 
+    // Process one due follow-up at a time respecting the Anti-Ban random delay (15s-35s) and batch pauses (every 20 sends)
     for (const job of dueJobs) {
       if (!sock || state.status !== 'connected') break;
       try {
@@ -384,7 +716,16 @@ async function processDueFollowUps(): Promise<void> {
           continue;
         }
 
+        const gate = checkAntiBanGate(resolvedTarget.jid, true);
+        if (!gate.allowed) {
+          // Leave job as 'pending'; the 15s scheduler loop will automatically dispatch it as soon as the random delay or batch pause expires!
+          break;
+        }
+
+        await simulateHumanTypingIfEnabled(sock, resolvedTarget.jid, false);
         await sock.sendMessage(resolvedTarget.jid, { text: job.message });
+        recordAntiBanSend(resolvedTarget.jid, true);
+
         await upsertContactRecord({
           id: resolvedTarget.jid,
           source: 'mensagem',
@@ -401,9 +742,9 @@ async function processDueFollowUps(): Promise<void> {
         state.lastSync = formatNowBr();
         persistFollowUps();
 
-        // Gentle pacing between automated sends
-        if (dueJobs.length > 1) {
-          await new Promise((resolve) => setTimeout(resolve, 1200));
+        // If Anti-Ban is enabled, recordAntiBanSend has set nextAllowedSendAt (15s-35s in the future), so break and let the next tick send the next message naturally
+        if (state.antiBan.enabled) {
+          break;
         }
       } catch (err) {
         job.status = 'failed';
@@ -439,6 +780,7 @@ function schedulePersistContacts(): void {
         contacts: Array.from(contactsStore.values()),
         lidToPn: Array.from(lidToPnMap.entries()).slice(-5000),
         recentMessages,
+        antiBan: state.antiBan,
       };
       fs.writeFileSync(CONTACTS_FILE, JSON.stringify(payload), 'utf8');
       if (isPostgresReady()) {
@@ -1702,6 +2044,11 @@ function gracefulCloseForDeploy(): void {
     disconnectBaileysSession,
     gracefulCloseForDeploy,
     getOrDownloadMessageMedia,
+    refreshAntiBanDayCounters,
+    checkAntiBanGate,
+    recordAntiBanSend,
+    simulateHumanTypingIfEnabled,
+    updateAntiBanConfig,
   };
 }
 
@@ -1998,9 +2345,21 @@ async function bootstrap(): Promise<void> {
   // --- Isolated Multi-Tenant WhatsApp Baileys API routes (per companyId) ---
   app.get('/api/whatsapp/status', async (req: Request, res: Response) => {
     const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+    tenant.refreshAntiBanDayCounters();
     tenant.state.contactsCount = tenant.getSortedContactsList('', 5000).length;
     res.json(tenant.state);
   });
+
+  app.post(
+    '/api/whatsapp/antiban-config',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const body = (req.body || {}) as Partial<WaAntiBanSnapshot>;
+      const updated = tenant.updateAntiBanConfig(body);
+      res.json({ ok: true, antiBan: updated });
+    }
+  );
 
   app.post(
     '/api/whatsapp/connect',
@@ -2287,6 +2646,27 @@ async function bootstrap(): Promise<void> {
           return;
         }
 
+        const isBulkFlag = Boolean(
+          (body as { isBulk?: unknown } | undefined)?.isBulk
+        );
+        const gate = tenant.checkAntiBanGate(resolvedTarget.jid, isBulkFlag);
+        if (!gate.allowed) {
+          res.status(429).json({
+            error:
+              gate.reason ||
+              'Limitador Anti-Banimento ativo: aguarde alguns segundos antes do próximo disparo.',
+            waitSec: gate.waitSec,
+            antiBan: tenant.state.antiBan,
+          });
+          return;
+        }
+
+        await tenant.simulateHumanTypingIfEnabled(
+          tenant.sock,
+          resolvedTarget.jid,
+          Boolean(rawMediaUrl)
+        );
+
         if (rawMediaUrl) {
           const commaIdx = rawMediaUrl.indexOf(',');
           const headerPart = commaIdx >= 0 ? rawMediaUrl.slice(0, commaIdx) : '';
@@ -2321,6 +2701,8 @@ async function bootstrap(): Promise<void> {
         } else {
           await tenant.sock.sendMessage(resolvedTarget.jid, { text: rawText });
         }
+        tenant.recordAntiBanSend(resolvedTarget.jid, gate.isProactive);
+
         await tenant.upsertContactRecord({
           id: resolvedTarget.jid,
           source: 'mensagem',
@@ -2333,6 +2715,7 @@ async function bootstrap(): Promise<void> {
           jid: resolvedTarget.jid,
           phone: resolvedTarget.phone,
           sentAt: Date.now(),
+          antiBan: tenant.state.antiBan,
         });
       } catch (err) {
         console.error('[Baileys] Error sending message:', err);
