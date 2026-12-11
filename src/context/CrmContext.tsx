@@ -51,6 +51,8 @@ import {
 import {
   INITIAL_COMPANY,
   INITIAL_NOTIFICATIONS,
+  LAEMA_PRIMARY_COMPANY,
+  LS_GUARATO_COMPANY,
 } from '../data/seedData';
 import {
   evaluateBusinessHours,
@@ -325,9 +327,72 @@ function formatPhoneFromContactId(contactId: string): string {
 }
 
 function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): CompanyWorkspace {
-  // Multi-Tenant Client Company Isolation:
-  // If this workspace belongs to a client tenant (not the primary 'dedetimax' company),
-  // preserve ONLY that client company's users, sectors, contacts, and conversations!
+  // 0. Primary SaaS Owner Company: Laema – Produtos e Serviços Digitais (id: 'laema')
+  if (rawComp.id === 'laema') {
+    const laemaSectors =
+      Array.isArray(rawComp.sectors) && rawComp.sectors.length > 0
+        ? rawComp.sectors
+        : LAEMA_PRIMARY_COMPANY.sectors;
+
+    const rawLaemaUsers = Array.isArray(rawComp.users) ? rawComp.users : [];
+    const hasLaemaMaster = rawLaemaUsers.some(
+      (u) => (u.email || '').trim().toLowerCase() === 'lazaro@laemasolucoes.com.br'
+    );
+    const mergedLaemaUsers: TeamUser[] = (
+      hasLaemaMaster
+        ? rawLaemaUsers
+        : [LAEMA_PRIMARY_COMPANY.users[0], ...rawLaemaUsers.filter((u) => u.email !== 'lazaro@lsguarato.com.br')]
+    ).map((u) => ({
+      ...u,
+      sectorIds:
+        u.role === 'master'
+          ? laemaSectors.map((s) => s.id)
+          : Array.isArray(u.sectorIds) && u.sectorIds.length > 0
+          ? u.sectorIds
+          : [laemaSectors[0].id],
+      allowedSections:
+        u.role === 'master'
+          ? DEFAULT_MASTER_SECTIONS
+          : u.allowedSections && u.allowedSections.length > 0
+          ? u.allowedSections
+          : DEFAULT_ATENDENTE_SECTIONS,
+    }));
+
+    return {
+      ...LAEMA_PRIMARY_COMPANY,
+      ...rawComp,
+      id: 'laema',
+      name:
+        !rawComp.name || rawComp.name === 'LS Guarato LTDA'
+          ? LAEMA_PRIMARY_COMPANY.name
+          : rawComp.name,
+      cnpj: rawComp.cnpj ?? LAEMA_PRIMARY_COMPANY.cnpj,
+      sectors: laemaSectors,
+      users: mergedLaemaUsers,
+      contacts: Array.isArray(rawComp.contacts) ? rawComp.contacts : [],
+      conversations: Array.isArray(rawComp.conversations) ? rawComp.conversations : [],
+      followups: Array.isArray(rawComp.followups) ? rawComp.followups : [],
+      deals: Array.isArray(rawComp.deals) ? rawComp.deals : [],
+      invoices: Array.isArray(rawComp.invoices) ? rawComp.invoices : [],
+      auditLogs: Array.isArray(rawComp.auditLogs) ? rawComp.auditLogs : [],
+      dailyAttendances: Array.isArray(rawComp.dailyAttendances)
+        ? rawComp.dailyAttendances
+        : [],
+      businessHours: rawComp.businessHours || LAEMA_PRIMARY_COMPANY.businessHours,
+      chatbot: rawComp.chatbot || LAEMA_PRIMARY_COMPANY.chatbot,
+      settings: rawComp.settings
+        ? { ...LAEMA_PRIMARY_COMPANY.settings, ...rawComp.settings }
+        : LAEMA_PRIMARY_COMPANY.settings,
+      closingReasons:
+        Array.isArray(rawComp.closingReasons) && rawComp.closingReasons.length > 0
+          ? rawComp.closingReasons
+          : DEFAULT_CLOSING_REASONS,
+      disabledSections: [],
+      contactsResetEpoch: Math.max(rawComp.contactsResetEpoch || 0, 3),
+    };
+  }
+
+  // Multi-Tenant Client Company Isolation (other than 'dedetimax' which is LS Guarato LTDA):
   if (rawComp.id && rawComp.id !== 'dedetimax') {
     const clientSectors =
       Array.isArray(rawComp.sectors) && rawComp.sectors.length > 0
@@ -394,7 +459,7 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
     }));
 
     return {
-      ...INITIAL_COMPANY,
+      ...LS_GUARATO_COMPANY,
       ...rawComp,
       id: rawComp.id,
       name: rawComp.name || 'Empresa Cliente',
@@ -410,11 +475,11 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
       dailyAttendances: Array.isArray(rawComp.dailyAttendances)
         ? rawComp.dailyAttendances
         : [],
-      businessHours: rawComp.businessHours || INITIAL_COMPANY.businessHours,
-      chatbot: rawComp.chatbot || INITIAL_COMPANY.chatbot,
+      businessHours: rawComp.businessHours || LS_GUARATO_COMPANY.businessHours,
+      chatbot: rawComp.chatbot || LS_GUARATO_COMPANY.chatbot,
       settings: rawComp.settings
-        ? { ...INITIAL_COMPANY.settings, ...rawComp.settings }
-        : INITIAL_COMPANY.settings,
+        ? { ...LS_GUARATO_COMPANY.settings, ...rawComp.settings }
+        : LS_GUARATO_COMPANY.settings,
       closingReasons:
         Array.isArray(rawComp.closingReasons) && rawComp.closingReasons.length > 0
           ? rawComp.closingReasons
@@ -424,12 +489,13 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
     };
   }
 
+  // Client Company 'dedetimax': LS Guarato LTDA
   // 1. Normalize sectors: unify any duplicate FISCAL sector (like sec-1796837591133) into sec-fiscal
   const rawSectors = Array.isArray(rawComp.sectors) && rawComp.sectors.length > 0
     ? rawComp.sectors
-    : INITIAL_COMPANY.sectors;
+    : LS_GUARATO_COMPANY.sectors;
 
-  const baseSectors = [...INITIAL_COMPANY.sectors];
+  const baseSectors = [...LS_GUARATO_COMPANY.sectors];
   const sectorIdRemap = new Map<string, string>();
   sectorIdRemap.set('sec-1796837591133', 'sec-fiscal');
 
@@ -493,7 +559,7 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
   }
 
   // Ensure all 8 core LS Guarato team members exist
-  for (const seedUser of INITIAL_COMPANY.users) {
+  for (const seedUser of LS_GUARATO_COMPANY.users) {
     const emailKey = seedUser.email.trim().toLowerCase();
     const existing = userByEmailMap.get(emailKey);
     if (existing) {
@@ -513,6 +579,10 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
     }
   }
 
+  const lsGuaratoMasterSections = DEFAULT_MASTER_SECTIONS.filter(
+    (s) => s !== 'redes_sociais'
+  );
+
   const normalizedUsers = Array.from(userByEmailMap.values()).map((u) => {
     const mappedSectors =
       u.role === 'master'
@@ -531,9 +601,9 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
       sectorIds: mappedSectors,
       allowedSections:
         u.role === 'master'
-          ? DEFAULT_MASTER_SECTIONS
+          ? lsGuaratoMasterSections
           : u.allowedSections && u.allowedSections.length > 0
-          ? u.allowedSections
+          ? u.allowedSections.filter((s) => s !== 'redes_sociais')
           : DEFAULT_ATENDENTE_SECTIONS,
     };
   });
@@ -697,24 +767,26 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
     : undefined;
 
   return {
-    ...INITIAL_COMPANY,
+    ...LS_GUARATO_COMPANY,
     ...rawComp,
-    name: isLegacyName ? INITIAL_COMPANY.name : rawComp.name!,
+    id: rawComp.id || 'dedetimax',
+    name: isLegacyName ? LS_GUARATO_COMPANY.name : rawComp.name!,
     sectors: baseSectors,
     users: normalizedUsers,
     contacts: baseContacts,
     conversations: normalizedConversations,
     pendingTransferAlert: normalizedTransferAlert,
     contactsResetEpoch: Math.max(rawComp.contactsResetEpoch || 0, 3),
-    businessHours: rawComp.businessHours || INITIAL_COMPANY.businessHours,
-    chatbot: rawComp.chatbot || INITIAL_COMPANY.chatbot,
+    businessHours: rawComp.businessHours || LS_GUARATO_COMPANY.businessHours,
+    chatbot: rawComp.chatbot || LS_GUARATO_COMPANY.chatbot,
     settings: rawComp.settings
-      ? { ...INITIAL_COMPANY.settings, ...rawComp.settings }
-      : INITIAL_COMPANY.settings,
+      ? { ...LS_GUARATO_COMPANY.settings, ...rawComp.settings }
+      : LS_GUARATO_COMPANY.settings,
     closingReasons:
       Array.isArray(rawComp.closingReasons) && rawComp.closingReasons.length > 0
         ? rawComp.closingReasons
         : DEFAULT_CLOSING_REASONS,
+    disabledSections: ['redes_sociais'],
   };
 }
 
@@ -975,23 +1047,19 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const targetId = String(data.companyId);
         setActiveWhatsAppCompanyId(targetId);
 
-        let targetWorkspace: CompanyWorkspace;
-        if (targetId === activeCompanyRef.current.id) {
-          targetWorkspace = activeCompanyRef.current;
-        } else {
-          const rawWs = (data.workspace || data.config) as Partial<CompanyWorkspace> | null;
-          targetWorkspace = upgradeToLSGuaratoWorkspace(
-            rawWs && typeof rawWs === 'object'
-              ? { ...rawWs, id: targetId }
-              : {
-                  ...INITIAL_COMPANY,
-                  id: targetId,
-                  name: data.companySummary?.name || 'Empresa Cliente',
-                  cnpj: data.companySummary?.cnpj || '',
-                  users: [data.user],
-                }
-          );
-        }
+        const rawWs = (data.workspace || data.config) as Partial<CompanyWorkspace> | null;
+        const targetWorkspace: CompanyWorkspace =
+          rawWs && typeof rawWs === 'object'
+            ? upgradeToLSGuaratoWorkspace({ ...rawWs, id: targetId })
+            : targetId === activeCompanyRef.current.id
+            ? activeCompanyRef.current
+            : upgradeToLSGuaratoWorkspace({
+                ...INITIAL_COMPANY,
+                id: targetId,
+                name: data.companySummary?.name || 'Empresa Cliente',
+                cnpj: data.companySummary?.cnpj || '',
+                users: [data.user],
+              });
 
         const nowTs = Number(data.updatedAt) || Date.now();
         lastRemoteUpdatedAtRef.current = nowTs;
@@ -1042,7 +1110,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (pass === userPass) {
         if (
           activeCompany.saasStatus === 'bloqueado' &&
-          !(activeCompany.id === 'dedetimax' && found.role === 'master')
+          !(activeCompany.id === 'laema' && found.role === 'master')
         ) {
           return {
             ok: false,
@@ -1053,7 +1121,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         setActiveUserIdState(found.id);
         setIsSuperAdmin(
-          activeCompany.id === 'dedetimax' && found.role === 'master'
+          (activeCompany.id === 'laema' && found.role === 'master') ||
+            found.email.toLowerCase() === 'lazaro@laemasolucoes.com.br'
         );
         setIsAuthenticated(true);
         showToast(`Bem-vindo, ${found.name}! (${activeCompany.name})`, 'success');
@@ -1079,7 +1148,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (pass === userPass) {
         setActiveUserIdState(found.id);
         setIsSuperAdmin(
-          activeCompany.id === 'dedetimax' && found.role === 'master'
+          (activeCompany.id === 'laema' && found.role === 'master') ||
+            found.email.toLowerCase() === 'lazaro@laemasolucoes.com.br'
         );
         setIsAuthenticated(true);
         showToast(`Bem-vindo, ${found.name}!`, 'success');
@@ -1190,7 +1260,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       await refreshSaasCompanies();
       if (activeCompanyRef.current.id === companyId) {
-        await switchActiveCompanyById('dedetimax');
+        await switchActiveCompanyById('laema');
       }
       return { ok: true };
     } catch {

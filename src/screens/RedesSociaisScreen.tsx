@@ -701,7 +701,7 @@ export const RedesSociaisScreen: React.FC = () => {
             ) : (
               filteredCompanies.map((comp) => {
                 const isCurrentActive = activeCompany.id === comp.id;
-                const isPrimaryOwner = comp.id === 'dedetimax';
+                const isPrimaryOwner = comp.id === 'laema';
                 const planMeta = PLAN_LABELS[comp.plan || 'profissional'] || PLAN_LABELS.profissional;
                 const waConnected = comp.whatsappStatus === 'conectado';
 
@@ -1412,7 +1412,7 @@ export const RedesSociaisScreen: React.FC = () => {
                     </label>
                     <select
                       value={compStatus}
-                      disabled={editingCompanyId === 'dedetimax'}
+                      disabled={editingCompanyId === 'laema'}
                       onChange={(e) => setCompStatus(e.target.value as SaasCompanyStatus)}
                       className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9] disabled:bg-slate-100"
                     >

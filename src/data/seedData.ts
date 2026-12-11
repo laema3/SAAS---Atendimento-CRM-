@@ -44,11 +44,12 @@ export const NICHE_META: Record<
 
 export const INITIAL_NOTIFICATIONS: NotificationItem[] = [];
 
-export const INITIAL_COMPANY: CompanyWorkspace = {
+export const LS_GUARATO_COMPANY: CompanyWorkspace = {
   id: 'dedetimax',
   name: 'LS Guarato LTDA',
   cnpj: '28.419.650/0001-32',
   niche: 'outro',
+  disabledSections: ['redes_sociais'],
   whatsapp: {
     status: 'desconectado',
     number: '',
@@ -124,7 +125,7 @@ export const INITIAL_COMPANY: CompanyWorkspace = {
         status: 'online',
         initials: 'LÁ',
         avatarBg: '#6D28D9',
-        allowedSections: DEFAULT_MASTER_SECTIONS,
+        allowedSections: DEFAULT_MASTER_SECTIONS.filter((s) => s !== 'redes_sociais'),
       },
       {
         id: 'usr-1796837660320',
@@ -389,3 +390,62 @@ export const INITIAL_COMPANY: CompanyWorkspace = {
     auditLogs: [],
     dailyAttendances: [],
 };
+
+export const LAEMA_PRIMARY_COMPANY: CompanyWorkspace = {
+  ...LS_GUARATO_COMPANY,
+  id: 'laema',
+  name: 'Laema – Produtos e Serviços Digitais',
+  cnpj: '',
+  niche: 'outro',
+  disabledSections: [],
+  sectors: [
+    {
+      id: 'sec-comercial',
+      name: 'Comercial SaaS',
+      color: '#6D28D9',
+      description: 'Novas empresas clientes, demonstrações e planos do SaaS.',
+      hours: 'Seg a Sex, 08:00 – 18:00',
+    },
+    {
+      id: 'sec-financeiro',
+      name: 'Financeiro',
+      color: '#059669',
+      description: 'Mensalidades, faturamento e renovações de planos.',
+      hours: 'Seg a Sex, 08:00 – 18:00',
+    },
+    {
+      id: 'sec-suporte',
+      name: 'Suporte Técnico',
+      color: '#0284C7',
+      description: 'Atendimento e suporte às empresas clientes da plataforma.',
+      hours: 'Seg a Sex, 08:00 – 18:00',
+    },
+  ],
+  users: [
+    {
+      id: 'usr-laema-master',
+      name: 'Lázaro',
+      email: 'lazaro@laemasolucoes.com.br',
+      password: 'laz.ls2028',
+      role: 'master',
+      sectorIds: ['sec-comercial', 'sec-financeiro', 'sec-suporte'],
+      status: 'online',
+      initials: 'LÁ',
+      avatarBg: '#6D28D9',
+      allowedSections: DEFAULT_MASTER_SECTIONS,
+    },
+  ],
+  contacts: [],
+  conversations: [],
+  followups: [],
+  deals: [],
+  invoices: [],
+  chatbot: {
+    ...LS_GUARATO_COMPANY.chatbot,
+    welcomeMessage:
+      'Olá! 👋 Bem-vindo à *Laema – Produtos e Serviços Digitais*. Para agilizar seu atendimento, responda com o número da opção desejada:',
+  },
+};
+
+export const INITIAL_COMPANY: CompanyWorkspace = LAEMA_PRIMARY_COMPANY;
+

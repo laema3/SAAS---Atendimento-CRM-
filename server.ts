@@ -28,6 +28,7 @@ import {
   DEFAULT_COMPANY_ID,
   extractCompanyIdFromReq,
   getCompanyStoragePaths,
+  getSeedWorkspaceForCompanySummary,
   loadCompanyWorkspaceRecord,
   loadSaasRegistry,
   registerSaasRoutes,
@@ -1556,10 +1557,24 @@ async function bootstrap(): Promise<void> {
 
     try {
       const rec = await loadCompanyWorkspaceRecord(companyId, BASE_AUTH_DIR, DATA_DIR);
+      let ws = rec.workspace;
+      let cfg = rec.config;
+      if (!ws && !cfg) {
+        const registry = await loadSaasRegistry(DATA_DIR);
+        const foundSummary = registry.find((c) => c.id === companyId);
+        if (foundSummary) {
+          const seedWs = getSeedWorkspaceForCompanySummary(foundSummary) as unknown as Record<
+            string,
+            unknown
+          >;
+          ws = seedWs;
+          cfg = seedWs;
+        }
+      }
       res.json({
         companyId,
-        workspace: rec.workspace,
-        config: rec.config,
+        workspace: ws,
+        config: cfg,
         updatedAt: rec.updatedAt,
         configUpdatedAt: rec.configUpdatedAt,
         storageEngine,
