@@ -422,12 +422,35 @@ export const LS_GUARATO_COMPANY: CompanyWorkspace = {
 };
 
 export const LAEMA_PRIMARY_COMPANY: CompanyWorkspace = {
-  ...LS_GUARATO_COMPANY,
   id: 'laema',
   name: 'LAEMA - Soluções Digitais',
   cnpj: '',
   niche: 'outro',
   disabledSections: [],
+  whatsapp: {
+    status: 'desconectado',
+    number: '',
+    lastSync: '',
+    messagesToday: 0,
+    device: '',
+  },
+  businessHours: {
+    timezone: 'America/Sao_Paulo',
+    outOfHoursEnabled: true,
+    outOfHoursMessage:
+      'Olá! 👋 Obrigado por entrar em contato com a *{empresa}*. No momento estamos fora do nosso horário de atendimento. Voltamos a atender em *{horario_retorno}*. Deixe sua mensagem ou escolha uma opção abaixo que retornaremos com prioridade!',
+    includeMenuOutOfHours: true,
+    holidays: [],
+    days: [
+      { dayIndex: 1, label: 'Segunda-feira', enabled: true, openTime: '08:00', closeTime: '18:00', hasBreak: false, breakStart: '12:00', breakEnd: '13:00' },
+      { dayIndex: 2, label: 'Terça-feira', enabled: true, openTime: '08:00', closeTime: '18:00', hasBreak: false, breakStart: '12:00', breakEnd: '13:00' },
+      { dayIndex: 3, label: 'Quarta-feira', enabled: true, openTime: '08:00', closeTime: '18:00', hasBreak: false, breakStart: '12:00', breakEnd: '13:00' },
+      { dayIndex: 4, label: 'Quinta-feira', enabled: true, openTime: '08:00', closeTime: '18:00', hasBreak: false, breakStart: '12:00', breakEnd: '13:00' },
+      { dayIndex: 5, label: 'Sexta-feira', enabled: true, openTime: '08:00', closeTime: '18:00', hasBreak: false, breakStart: '12:00', breakEnd: '13:00' },
+      { dayIndex: 6, label: 'Sábado', enabled: false, openTime: '08:00', closeTime: '12:00', hasBreak: false, breakStart: '12:00', breakEnd: '13:00' },
+      { dayIndex: 0, label: 'Domingo', enabled: false, openTime: '08:00', closeTime: '12:00', hasBreak: false, breakStart: '12:00', breakEnd: '13:00' },
+    ],
+  },
   sectors: [
     {
       id: 'sec-comercial',
@@ -465,27 +488,80 @@ export const LAEMA_PRIMARY_COMPANY: CompanyWorkspace = {
       allowedSections: DEFAULT_MASTER_SECTIONS,
     },
   ],
+  tags: [
+    { id: 'tag-lead', name: 'Lead SaaS', color: '#0284C7' },
+    { id: 'tag-cli', name: 'Cliente Ativo', color: '#059669' },
+  ],
   contacts: [],
   conversations: [],
   followups: [],
   deals: [],
   invoices: [],
   chatbot: {
-    ...LS_GUARATO_COMPANY.chatbot,
+    trigger: 'sempre',
     welcomeMessage:
       'Olá! 👋 Bem-vindo à *LAEMA - Soluções Digitais*. Para agilizar seu atendimento, responda com o número da opção desejada:',
+    options: [
+      {
+        id: 'opt-1',
+        number: 1,
+        label: 'Planos e Assinaturas',
+        replyText: 'Perfeito! Nosso setor Comercial SaaS vai apresentar os planos ideais para sua empresa.',
+        action: 'enviar_setor',
+        targetSectorId: 'sec-comercial',
+      },
+      {
+        id: 'opt-2',
+        number: 2,
+        label: 'Suporte Técnico',
+        replyText: 'Certo! Nosso Suporte Técnico já vai atender você.',
+        action: 'enviar_setor',
+        targetSectorId: 'sec-suporte',
+      },
+    ],
+    noResponseMinutes: 15,
+    noResponseAction: 'reenviar_e_followup',
   },
-  templates: LS_GUARATO_COMPANY.templates.map((t) => ({
-    ...t,
-    content: t.content.replace(/LS Guarato LTDA/g, 'LAEMA - Soluções Digitais'),
-  })),
+  followupRules: [],
+  funnelColumns: [
+    { id: 'novo_lead', title: 'Novo Lead', color: '#0284C7' },
+    { id: 'demonstracao', title: 'Demonstração', color: '#D97706' },
+    { id: 'ativo', title: 'Cliente Ativo', color: '#059669' },
+  ],
+  quickReplies: [
+    {
+      id: 'qr-1',
+      shortcut: '/planos',
+      title: 'Apresentar Planos',
+      content: 'Trabalhamos com planos completos de CRM multi-atendimento para WhatsApp. Posso enviar a tabela?',
+    },
+  ],
+  templates: [
+    {
+      id: 'tpl-1',
+      key: 'boas_vindas',
+      name: 'Boas-vindas',
+      content: 'Olá {nome}! Sou {atendente} da LAEMA - Soluções Digitais. Como posso ajudar você hoje?',
+    },
+  ],
   settings: {
-    ...LS_GUARATO_COMPANY.settings,
-    boletoTemplateBefore:
-      'Olá {nome}! Seu boleto da LAEMA - Soluções Digitais no valor de {valor} vence em {vencimento}. Você pode baixar ou pagar via Pix aqui: {link_boleto}',
-    followupTemplate:
-      'Olá {nome}! Aqui é {atendente}, da LAEMA - Soluções Digitais. Passando para dar continuidade ao seu atendimento — posso ajudar em algo hoje?',
+    followupStaleDays: 3,
+    followupAutoHours: '09:00 – 17:30',
+    notifySound: true,
+    notifyBrowser: true,
+    notifyTransfer: true,
+    notifyDailyEmail: true,
+    lgpdStopOnSair: true,
+    lgpdMaskPhone: true,
+    lgpdRetentionMonths: 24,
+    boletoTemplateBefore: 'Olá {nome}! Segue o link do boleto da LAEMA - Soluções Digitais: {link_boleto}',
+    boletoTemplateOverdue: 'Olá {nome}, seu boleto da LAEMA consta em aberto. Segue a 2ª via: {link_boleto}',
+    followupTemplate: 'Olá {nome}! Aqui é {atendente}, da LAEMA - Soluções Digitais. Podemos seguir com a implantação?',
+    throttledIntervalSec: 60,
   },
+  invites: [],
+  auditLogs: [],
+  dailyAttendances: [],
 };
 
 export const INITIAL_COMPANY: CompanyWorkspace = LAEMA_PRIMARY_COMPANY;
