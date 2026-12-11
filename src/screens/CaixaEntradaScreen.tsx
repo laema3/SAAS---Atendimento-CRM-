@@ -852,6 +852,11 @@ export const CaixaEntradaScreen: React.FC = () => {
     const activeChannel: ChannelType =
       activeConversation.channel || activeContact?.channel || 'whatsapp';
 
+    const agentPrefix = `*${activeUser.name}:*\n`;
+    const outboundTextForClient = finalBody.startsWith(`*${activeUser.name}`)
+      ? finalBody
+      : `${agentPrefix}${finalBody}`;
+
     if (
       (activeChannel === 'instagram' || activeChannel === 'facebook') &&
       activeContact?.externalRecipientId
@@ -859,7 +864,7 @@ export const CaixaEntradaScreen: React.FC = () => {
       const metaRes = await sendMetaMessage(
         activeChannel,
         activeContact.externalRecipientId,
-        finalBody
+        outboundTextForClient
       );
       if (!metaRes.ok) {
         showToast(
@@ -875,7 +880,7 @@ export const CaixaEntradaScreen: React.FC = () => {
     ) {
       const result = await sendWhatsAppMessage(
         activeContact.phone,
-        finalBody,
+        outboundTextForClient,
         activeContact.whatsappJid
       );
       if (result.ok && result.jid && result.jid !== activeContact.whatsappJid) {
@@ -1129,7 +1134,11 @@ export const CaixaEntradaScreen: React.FC = () => {
     });
 
     // Dispatch real WhatsApp message to client if connected
-    void sendWhatsAppMessage(activeContact.phone, clientNoticeText);
+    void sendWhatsAppMessage(
+      activeContact.phone,
+      clientNoticeText,
+      activeContact.whatsappJid
+    );
 
     addNotification({
       type: 'transferencia',
@@ -1293,16 +1302,43 @@ export const CaixaEntradaScreen: React.FC = () => {
       return;
     }
 
+    const nowTime = formatCurrentTime();
+    const currentSector = activeCompany.sectors.find(
+      (s) => s.id === activeConversation.sectorId
+    );
+    const rawFirstName = (activeContact.name || '').trim().split(' ')[0];
+    const hasReadableClientName =
+      Boolean(rawFirstName) &&
+      !rawFirstName.startsWith('+') &&
+      !/^\d+$/.test(rawFirstName.replace(/\D/g, ''));
+
+    const greetingPrefix = hasReadableClientName ? `Olá, ${rawFirstName}!` : 'Olá!';
+    const sectorPart = currentSector ? ` do setor *${currentSector.name}*` : '';
+    const clientClaimNoticeText = `${greetingPrefix} Meu nome é *${activeUser.name}*${sectorPart} e assumi o seu atendimento. Como posso ajudar?`;
+
     const sysMsg: ChatMessage = {
       id: `sys-${Date.now()}`,
       sender: 'system',
       type: 'system',
       text: `Atendimento assumido por ${activeUser.name}.`,
-      timestamp: formatCurrentTime(),
+      timestamp: nowTime,
+    };
+
+    const clientClaimMsg: ChatMessage = {
+      id: `msg-${Date.now() + 1}`,
+      sender: 'agent',
+      senderName: activeUser.name,
+      type: 'text',
+      text: clientClaimNoticeText,
+      timestamp: nowTime,
+      read: true,
     };
 
     updateActiveCompany((comp) => ({
       ...comp,
+      contacts: comp.contacts.map((ct) =>
+        ct.id === activeContact.id ? { ...ct, assigneeId: activeUser.id } : ct
+      ),
       conversations: comp.conversations.map((c) =>
         c.id === activeConversation.id
           ? {
@@ -1310,14 +1346,44 @@ export const CaixaEntradaScreen: React.FC = () => {
               status: 'aberta',
               assigneeId: activeUser.id,
               claimedByAssignee: true,
-              messages: [...c.messages, sysMsg],
+              unanswered: false,
+              unreadCount: 0,
+              lastMessage: clientClaimNoticeText,
+              lastMessageTime: nowTime,
+              messages: [...c.messages, sysMsg, clientClaimMsg],
             }
           : c
       ),
     }));
 
+    const activeChannel: ChannelType =
+      activeConversation.channel || activeContact.channel || 'whatsapp';
+
+    if (
+      (activeChannel === 'instagram' || activeChannel === 'facebook') &&
+      activeContact.externalRecipientId
+    ) {
+      void sendMetaMessage(
+        activeChannel,
+        activeContact.externalRecipientId,
+        clientClaimNoticeText
+      );
+    } else if (
+      activeCompany.whatsapp.status === 'conectado' &&
+      activeContact.phone
+    ) {
+      void sendWhatsAppMessage(
+        activeContact.phone,
+        clientClaimNoticeText,
+        activeContact.whatsappJid
+      );
+    }
+
     logAudit(`Assumiu atendimento de ${activeContact.name}`, activeContact.name);
-    showToast(`Você assumiu a conversa com ${activeContact.name}.`, 'success');
+    showToast(
+      `Você assumiu a conversa e sua identificação (${activeUser.name}) foi enviada ao cliente.`,
+      'success'
+    );
   };
 
   const handleToggleTag = (tagName: string) => {
@@ -1815,6 +1881,11 @@ export const CaixaEntradaScreen: React.FC = () => {
                             : 'bg-white border border-slate-100/90 text-slate-900'
                         }`}
                       >
+                        {isAgent && msg.senderName && (
+                          <div className="text-[11px] font-bold text-emerald-800 mb-1 flex items-center gap-1">
+                            <span>{msg.senderName}</span>
+                          </div>
+                        )}
                         {/* IMAGE MESSAGE */}
                         {isImage && (
                           <div className="mb-2">
