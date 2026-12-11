@@ -702,64 +702,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
         </div>
       )}
 
-      {/* Modal: Alerta de atendimento transferido para o usuário logado */}
-      {activeCompany.pendingTransferAlert &&
-        activeCompany.pendingTransferAlert.userId === activeUser.id && (
-          <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-            <div className="bg-white rounded-[20px] border border-emerald-200 shadow-2xl w-full max-w-md p-6 space-y-5 animate-in fade-in zoom-in-95 duration-200">
-              <div className="flex items-start gap-4">
-                <div className="w-12 h-12 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0 shadow-inner">
-                  <ArrowRightLeft className="w-6 h-6" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <span className="inline-block text-[10px] font-bold tracking-wider uppercase px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 mb-1 border border-emerald-200">
-                    Novo atendimento transferido
-                  </span>
-                  <h3 className="font-display font-bold text-lg text-slate-900">
-                    Atendimento na sua fila!
-                  </h3>
-                  <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                    O usuário <strong className="text-slate-900">{activeCompany.pendingTransferAlert.fromUser}</strong> transferiu a conversa com o cliente{' '}
-                    <strong className="text-slate-900">&ldquo;{activeCompany.pendingTransferAlert.contactName}&rdquo;</strong> para o setor <strong className="text-slate-900">{activeCompany.pendingTransferAlert.sectorName}</strong>.
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => {
-                    updateActiveCompany((comp) => ({
-                      ...comp,
-                      pendingTransferAlert: undefined,
-                    }));
-                  }}
-                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 transition-colors"
-                >
-                  Fechar
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const convId = activeCompany.pendingTransferAlert?.conversationId;
-                    updateActiveCompany((comp) => ({
-                      ...comp,
-                      pendingTransferAlert: undefined,
-                    }));
-                    if (convId) {
-                      setSelectedConversationId(convId);
-                    }
-                    setActiveSection('caixa');
-                  }}
-                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-md shadow-emerald-600/20 transition-colors inline-flex items-center gap-1.5"
-                >
-                  <MessageSquareText className="w-4 h-4" />
-                  Atender cliente agora
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+      {/* Transfer alerts and message alerts appear quietly in the conversation list and top-right bell dropdown */}
       
 
       {/* Password Prompt Modal for Switching Users */}

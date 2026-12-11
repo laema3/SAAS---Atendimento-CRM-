@@ -1379,11 +1379,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   };
 
-  // Strip only excessively huge base64 data URLs (>6MB) and logoUrl (already stored in config doc)
+  // Replace excessively huge base64 data URLs with permanent server media-raw URLs and omit logoUrl (already stored in config doc)
   const sanitizeWorkspaceForCloud = (
     comp: CompanyWorkspace,
     maxMediaLen = 6_000_000
   ): CompanyWorkspace => {
+    const cid = encodeURIComponent(comp.id || 'laema');
     return {
       ...comp,
       logoUrl: undefined,
@@ -1396,7 +1397,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             m.mediaUrl.startsWith('data:') &&
             m.mediaUrl.length > maxMediaLen
           ) {
-            return { ...m, mediaUrl: undefined };
+            return {
+              ...m,
+              mediaUrl: `/api/whatsapp/media-raw/${cid}/${encodeURIComponent(m.id)}`,
+            };
           }
           return m;
         }),
@@ -2178,13 +2182,13 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         })
       );
     } catch {
-      // Fallback: if full workspace exceeds 5MB browser localStorage quota, store sanitized workspace
+      // Fallback: if full workspace exceeds 5MB browser localStorage quota, store sanitized workspace with /api/whatsapp/media-raw URLs
       try {
-        const { sanitized } = buildSafeCloudWorkspaceJson(activeCompany);
+        const sanitizedForLocal = sanitizeWorkspaceForCloud(activeCompany, 150_000);
         localStorage.setItem(
           STORAGE_KEY,
           JSON.stringify({
-            company: { ...sanitized, logoUrl: activeCompany.logoUrl },
+            company: { ...sanitizedForLocal, logoUrl: activeCompany.logoUrl },
             activeUserId,
             notifications,
             configUpdatedAt: cfgTs,
@@ -2482,16 +2486,6 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ...prev,
           ].slice(0, 20));
 
-          if (currentComp.settings.notifySound) {
-            playNotificationChime();
-          }
-          if (currentComp.settings.notifyBrowser) {
-            triggerBrowserAlert(
-              `WhatsApp de ${msg.pushName || msg.phone}`,
-              msg.text.slice(0, 90)
-            );
-          }
-
           // Automatic replies: Out-of-hours, Welcome/Initial Menu, and Chatbot Option replies
           // Always logged directly into the agent's chat thread so attendants track everything in real time
           const hoursEval = evaluateBusinessHours(currentComp.businessHours);
@@ -2784,10 +2778,6 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 ...prev,
               ].slice(0, 20)
             );
-
-            if (latestComp.settings.notifySound) {
-              playNotificationChime();
-            }
           } else if (
             job.status === 'failed' &&
             (localFu.autoSendStatus !== 'erro' ||
@@ -2977,16 +2967,6 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ].slice(0, 20)
           );
 
-          if (currentComp.settings.notifySound) {
-            playNotificationChime();
-          }
-          if (currentComp.settings.notifyBrowser) {
-            triggerBrowserAlert(
-              `${channelLabel} de ${msg.senderName}`,
-              msg.text.slice(0, 90)
-            );
-          }
-
           // Automatic out-of-hours reply on Instagram / Facebook (60m cooldown per sender)
           const hoursEval = evaluateBusinessHours(currentComp.businessHours);
           if (
@@ -3155,12 +3135,6 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       read: false,
     };
     setNotifications((prev) => [newNotif, ...prev].slice(0, 20));
-    if (activeCompany.settings.notifySound) {
-      playNotificationChime();
-    }
-    if (activeCompany.settings.notifyBrowser) {
-      triggerBrowserAlert(notif.title, notif.description);
-    }
   };
 
   const markNotificationRead = (id: string) => {

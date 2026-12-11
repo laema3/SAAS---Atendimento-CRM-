@@ -132,6 +132,32 @@ export async function disconnectWhatsApp(): Promise<BaileysStatusResponse> {
   return (await res.json()) as BaileysStatusResponse;
 }
 
+export async function storeMessageMediaOnServer(
+  msgId: string,
+  mediaUrl: string,
+  fileName?: string,
+  mediaType?: 'image' | 'video' | 'audio' | 'pdf'
+): Promise<string | null> {
+  try {
+    const res = await fetch(withCompanyQuery('/api/whatsapp/media-store'), {
+      method: 'POST',
+      headers: getHeaders(true),
+      body: JSON.stringify({
+        msgId,
+        mediaUrl,
+        fileName,
+        mediaType,
+        companyId: activeWhatsAppCompanyId,
+      }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { ok?: boolean; rawUrl?: string };
+    return data.ok && data.rawUrl ? data.rawUrl : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function sendWhatsAppMessage(
   phone: string,
   text: string,
@@ -141,6 +167,7 @@ export async function sendWhatsAppMessage(
     mediaUrl: string;
     mediaType: 'image' | 'video' | 'audio' | 'pdf';
     fileName?: string;
+    clientMsgId?: string;
   }
 ): Promise<{ ok: boolean; jid?: string; phone?: string; error?: string }> {
   const res = await fetch(withCompanyQuery('/api/whatsapp/send'), {
@@ -151,6 +178,7 @@ export async function sendWhatsAppMessage(
       text,
       jid,
       dedupeKey,
+      clientMsgId: media?.clientMsgId,
       mediaUrl: media?.mediaUrl,
       mediaType: media?.mediaType,
       fileName: media?.fileName,

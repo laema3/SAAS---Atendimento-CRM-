@@ -190,7 +190,10 @@ export const RedesSociaisScreen: React.FC = () => {
       try {
         const res = await fetch('/api/saas/segments', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'LaemaCRM',
+          },
           body: JSON.stringify({
             id: seg.id,
             label: seg.label,
@@ -230,7 +233,10 @@ export const RedesSociaisScreen: React.FC = () => {
     try {
       const res = await fetch('/api/saas/segments', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'LaemaCRM',
+        },
         body: JSON.stringify({ label: trimmed, hasScheduling: hasSchedulingFlag }),
       });
       const data = (await res.json()) as {
@@ -270,7 +276,10 @@ export const RedesSociaisScreen: React.FC = () => {
     try {
       const res = await fetch('/api/saas/segments', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'LaemaCRM',
+        },
         body: JSON.stringify({
           id: seg.id,
           label: seg.label,
@@ -299,11 +308,20 @@ export const RedesSociaisScreen: React.FC = () => {
     try {
       const res = await fetch(`/api/saas/segments/${encodeURIComponent(segId)}`, {
         method: 'DELETE',
+        headers: {
+          'X-Requested-With': 'LaemaCRM',
+        },
       });
-      const data = (await res.json()) as { ok?: boolean; segments?: SaasSegmentItem[] };
+      const data = (await res.json()) as {
+        ok?: boolean;
+        segments?: SaasSegmentItem[];
+        error?: string;
+      };
       if (res.ok && Array.isArray(data.segments)) {
         setSegments(data.segments);
         showToast('Segmento removido.', 'info');
+      } else {
+        showToast(data.error || 'Não foi possível remover o segmento.', 'warning');
       }
     } catch {
       showToast('Erro ao remover segmento.', 'warning');

@@ -185,21 +185,8 @@ export function playNotificationChime(): void {
   }
 }
 
-export function triggerBrowserAlert(title: string, body: string): void {
-  try {
-    if (typeof window === 'undefined' || !('Notification' in window)) return;
-    if (Notification.permission === 'granted') {
-      new Notification(title, { body });
-    } else if (Notification.permission === 'default') {
-      Notification.requestPermission().then((perm) => {
-        if (perm === 'granted') {
-          new Notification(title, { body });
-        }
-      });
-    }
-  } catch {
-    // Browser notifications unavailable in embedded iframe
-  }
+export function triggerBrowserAlert(_title: string, _body: string): void {
+  // Pop-up notifications disabled by user preference; notifications appear only in the conversation list and top-right bell icon.
 }
 
 export function interpolateTemplate(
