@@ -1572,7 +1572,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                       <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
                         {contact.name}
                       </span>
-                      <span className="text-[10px] text-slate-400 tabular-nums shrink-0 font-medium ml-auto">
+                      <span className="text-[10px] text-red-600 tabular-nums shrink-0 font-semibold ml-auto">
                         {ensureMessageTimestampWithDate(
                           conv.lastMessageTime,
                           conv.messages[conv.messages.length - 1]?.id,
@@ -1831,7 +1831,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                       {dateDividerNode}
                       <div className="flex justify-center my-2">
                         <div className="bg-amber-50/95 border border-amber-200/80 text-amber-900 text-[11px] px-3 py-1.5 rounded-lg max-w-lg text-center shadow-2xs">
-                          {msg.text} · <span className="tabular-nums">{fullMsgTimestamp}</span>
+                          {msg.text} · <span className="tabular-nums text-red-600 font-semibold">{fullMsgTimestamp}</span>
                         </div>
                       </div>
                     </React.Fragment>
@@ -2076,7 +2076,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                           </p>
                         )}
 
-                        <div className="text-[10px] text-slate-500 text-right mt-1.5 tabular-nums font-medium">
+                        <div className="text-[10px] text-red-600 text-right mt-1.5 tabular-nums font-semibold">
                           {fullMsgTimestamp}
                         </div>
                       </div>
