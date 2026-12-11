@@ -75,7 +75,7 @@ export const NICHE_META: Record<
 export const INITIAL_NOTIFICATIONS: NotificationItem[] = [];
 
 export const LS_GUARATO_COMPANY: CompanyWorkspace = {
-  id: 'dedetimax',
+  id: 'ls_guarato',
   name: 'LS Guarato LTDA',
   cnpj: '28.419.650/0001-32',
   niche: 'outro',
@@ -256,21 +256,21 @@ export const LS_GUARATO_COMPANY: CompanyWorkspace = {
     chatbot: {
       trigger: 'sempre',
       welcomeMessage:
-        'Olá! 👋 Bem-vindo à *DedetiMax Controle de Pragas*. Para agilizar seu atendimento, responda com o número da opção desejada:',
+        'Olá! 👋 Bem-vindo à *LS Guarato LTDA*. Para agilizar seu atendimento, responda com o número da opção desejada:',
       options: [
         {
           id: 'opt-1',
           number: 1,
           label: 'Pedir orçamento',
-          replyText: 'Perfeito! Encaminhei seu contato para o setor Comercial. Informe o bairro e o tipo de imóvel enquanto um consultor entra na conversa.',
+          replyText: 'Perfeito! Encaminhei seu contato para o setor Comercial. Informe sua necessidade enquanto um consultor entra na conversa.',
           action: 'enviar_setor',
           targetSectorId: 'sec-comercial',
         },
         {
           id: 'opt-2',
           number: 2,
-          label: 'Agendar ou remarcar visita',
-          replyText: 'Certo! Nosso setor Técnico já vai confirmar o melhor dia e horário para sua visita.',
+          label: 'Agendar ou remarcar atendimento',
+          replyText: 'Certo! Nosso setor Técnico já vai confirmar o melhor dia e horário para seu atendimento.',
           action: 'enviar_setor',
           targetSectorId: 'sec-tecnico',
         },
@@ -278,7 +278,7 @@ export const LS_GUARATO_COMPANY: CompanyWorkspace = {
           id: 'opt-3',
           number: 3,
           label: '2ª via de boleto',
-          replyText: 'Aqui está o acesso rápido à sua 2ª via de boleto atualizada: https://pag.laema.app/dedetimax/2via — Se precisar falar com o Financeiro, digite FINANCEIRO.',
+          replyText: 'Aqui está o acesso rápido à sua 2ª via de boleto atualizada: https://pag.laema.app/2via — Se precisar falar com o Financeiro, digite FINANCEIRO.',
           action: 'resposta_automatica',
         },
         {
@@ -342,28 +342,28 @@ export const LS_GUARATO_COMPANY: CompanyWorkspace = {
         shortcut: '/orcamento',
         title: 'Solicitar dados para orçamento',
         content:
-          'Para preparar seu orçamento certinho, me informe por favor: bairro, tipo de imóvel (casa, apto ou comércio), área aproximada e qual praga tem aparecido.',
+          'Para preparar seu orçamento certinho, me informe por favor o produto ou serviço desejado e seus dados para atendimento.',
       },
       {
         id: 'qr-2',
         shortcut: '/horarios',
         title: 'Horários de atendimento',
         content:
-          'Nosso atendimento técnico funciona de segunda a sexta das 07h30 às 17h30 e aos sábados das 08h00 às 12h00.',
+          'Nosso atendimento funciona de segunda a sexta das 08h00 às 18h00 e aos sábados das 08h00 às 12h00.',
       },
       {
         id: 'qr-3',
         shortcut: '/pix',
         title: 'Chave Pix oficial',
         content:
-          'Nossa chave Pix (CNPJ) é 28.419.650/0001-32 — DedetiMax Controle de Pragas Ltda. Após o pagamento, envie o comprovante por aqui!',
+          'Nossa chave Pix (CNPJ) é 28.419.650/0001-32 — LS Guarato LTDA. Após o pagamento, envie o comprovante por aqui!',
       },
       {
         id: 'qr-4',
         shortcut: '/garantia',
-        title: 'Política de garantia 90 dias',
+        title: 'Política de atendimento e suporte',
         content:
-          'Todos os nossos serviços possuem certificado técnico e garantia de 90 dias. Se houver qualquer reincidência no período, fazemos o reforço sem custo adicional.',
+          'Contamos com equipe dedicada para suporte e pós-atendimento. Caso precise de qualquer ajuste, fale conosco por aqui!',
       },
     ],
     templates: [
@@ -371,19 +371,19 @@ export const LS_GUARATO_COMPANY: CompanyWorkspace = {
         id: 'tpl-1',
         key: 'boas_vindas',
         name: 'Boas-vindas',
-        content: 'Olá {nome}! Sou {atendente} da DedetiMax Controle de Pragas. Como posso ajudar você hoje?',
+        content: 'Olá {nome}! Sou {atendente} da LS Guarato LTDA. Como posso ajudar você hoje?',
       },
       {
         id: 'tpl-2',
         key: 'orcamento_enviado',
         name: 'Orçamento enviado',
-        content: 'Oi {nome}, acabei de enviar o orçamento detalhado para seu imóvel. Ficou alguma dúvida que eu possa esclarecer? – {atendente}',
+        content: 'Oi {nome}, acabei de enviar o orçamento detalhado para você. Ficou alguma dúvida que eu possa esclarecer? – {atendente}',
       },
       {
         id: 'tpl-3',
         key: 'confirmacao_visita',
-        name: 'Confirmação de visita',
-        content: 'Olá {nome}! Confirmamos nossa visita técnica agendada. Não é necessário desocupar o imóvel para aplicação em gel. Qualquer ajuste, responda aqui.',
+        name: 'Confirmação de atendimento',
+        content: 'Olá {nome}! Confirmamos seu atendimento agendado. Qualquer ajuste, responda aqui.',
       },
       {
         id: 'tpl-4',
@@ -395,7 +395,7 @@ export const LS_GUARATO_COMPANY: CompanyWorkspace = {
         id: 'tpl-5',
         key: 'retomar_contato',
         name: 'Retomar contato',
-        content: 'Olá {nome}! Aqui é {atendente} da DedetiMax. Passando para saber se ainda precisa de ajuda com o orçamento que conversamos. Temos agenda para esta semana!',
+        content: 'Olá {nome}! Aqui é {atendente} da LS Guarato LTDA. Passando para saber se ainda precisa de ajuda com o orçamento que conversamos!',
       },
     ],
     settings: {
@@ -409,11 +409,11 @@ export const LS_GUARATO_COMPANY: CompanyWorkspace = {
       lgpdMaskPhone: true,
       lgpdRetentionMonths: 24,
       boletoTemplateBefore:
-        'Olá {nome}! Seu boleto da DedetiMax no valor de {valor} vence em {vencimento}. Você pode baixar ou pagar via Pix aqui: {link_boleto}',
+        'Olá {nome}! Seu boleto da LS Guarato LTDA no valor de {valor} vence em {vencimento}. Você pode baixar ou pagar via Pix aqui: {link_boleto}',
       boletoTemplateOverdue:
         'Olá {nome}, notamos que o boleto no valor de {valor} com vencimento em {vencimento} ainda consta em aberto. Segue a 2ª via atualizada: {link_boleto}',
       followupTemplate:
-        'Olá {nome}! Aqui é {atendente}, da DedetiMax. Passando para dar continuidade ao seu atendimento — posso reservar um horário para você esta semana?',
+        'Olá {nome}! Aqui é {atendente}, da LS Guarato LTDA. Passando para dar continuidade ao seu atendimento — posso ajudar em algo hoje?',
       throttledIntervalSec: 60,
     },
     invites: [],
@@ -424,7 +424,7 @@ export const LS_GUARATO_COMPANY: CompanyWorkspace = {
 export const LAEMA_PRIMARY_COMPANY: CompanyWorkspace = {
   ...LS_GUARATO_COMPANY,
   id: 'laema',
-  name: 'Laema – Produtos e Serviços Digitais',
+  name: 'LAEMA - Soluções Digitais',
   cnpj: '',
   niche: 'outro',
   disabledSections: [],
@@ -473,7 +473,18 @@ export const LAEMA_PRIMARY_COMPANY: CompanyWorkspace = {
   chatbot: {
     ...LS_GUARATO_COMPANY.chatbot,
     welcomeMessage:
-      'Olá! 👋 Bem-vindo à *Laema – Produtos e Serviços Digitais*. Para agilizar seu atendimento, responda com o número da opção desejada:',
+      'Olá! 👋 Bem-vindo à *LAEMA - Soluções Digitais*. Para agilizar seu atendimento, responda com o número da opção desejada:',
+  },
+  templates: LS_GUARATO_COMPANY.templates.map((t) => ({
+    ...t,
+    content: t.content.replace(/LS Guarato LTDA/g, 'LAEMA - Soluções Digitais'),
+  })),
+  settings: {
+    ...LS_GUARATO_COMPANY.settings,
+    boletoTemplateBefore:
+      'Olá {nome}! Seu boleto da LAEMA - Soluções Digitais no valor de {valor} vence em {vencimento}. Você pode baixar ou pagar via Pix aqui: {link_boleto}',
+    followupTemplate:
+      'Olá {nome}! Aqui é {atendente}, da LAEMA - Soluções Digitais. Passando para dar continuidade ao seu atendimento — posso ajudar em algo hoje?',
   },
 };
 

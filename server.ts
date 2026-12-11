@@ -2135,7 +2135,7 @@ async function getOrDownloadMessageMedia(
 
   const candidateIds = Array.from(new Set([exactId, cleanId, rawMsgId].filter(Boolean)));
   const candidateCompanyIds = Array.from(
-    new Set([paths.companyId, DEFAULT_COMPANY_ID, 'dedetimax', 'laema'].filter(Boolean))
+    new Set([paths.companyId, DEFAULT_COMPANY_ID, 'ls_guarato', 'laema'].filter(Boolean))
   );
 
   // 1. Check in-memory mediaDataUrlStore

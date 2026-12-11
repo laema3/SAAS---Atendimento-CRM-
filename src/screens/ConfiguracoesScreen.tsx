@@ -121,7 +121,7 @@ export const ConfiguracoesScreen: React.FC = () => {
     setDiagLoading(true);
     try {
       const res = await fetch(
-        `/api/workspace/diagnostics?companyId=${encodeURIComponent(activeCompany.id || 'dedetimax')}`,
+        `/api/workspace/diagnostics?companyId=${encodeURIComponent(activeCompany.id || 'laema')}`,
         { cache: 'no-store' }
       );
       if (res.ok) {

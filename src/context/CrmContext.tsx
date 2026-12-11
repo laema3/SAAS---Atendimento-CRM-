@@ -329,8 +329,63 @@ function formatPhoneFromContactId(contactId: string): string {
   return digits ? `+${digits}` : 'Contato WhatsApp';
 }
 
+function scrubLegacyTestBrandText(text: string | undefined, companyName: string): string {
+  if (!text) return '';
+  return text
+    .replace(/\/dedet[a-z]*\/2via/gi, '/2via')
+    .replace(/dedet[a-z]*(\s+controle\s+de\s+pragas(\s+ltda)?)?/gi, companyName);
+}
+
+function scrubLegacyTestBrandWorkspace(ws: CompanyWorkspace): CompanyWorkspace {
+  const safeName = ws.name || 'LAEMA - Soluções Digitais';
+  return {
+    ...ws,
+    chatbot: ws.chatbot
+      ? {
+          ...ws.chatbot,
+          welcomeMessage: scrubLegacyTestBrandText(ws.chatbot.welcomeMessage, safeName),
+          options: Array.isArray(ws.chatbot.options)
+            ? ws.chatbot.options.map((opt) => ({
+                ...opt,
+                replyText: scrubLegacyTestBrandText(opt.replyText, safeName),
+              }))
+            : ws.chatbot.options,
+        }
+      : ws.chatbot,
+    quickReplies: Array.isArray(ws.quickReplies)
+      ? ws.quickReplies.map((qr) => ({
+          ...qr,
+          content: scrubLegacyTestBrandText(qr.content, safeName),
+        }))
+      : ws.quickReplies,
+    templates: Array.isArray(ws.templates)
+      ? ws.templates.map((tpl) => ({
+          ...tpl,
+          content: scrubLegacyTestBrandText(tpl.content, safeName),
+        }))
+      : ws.templates,
+    settings: ws.settings
+      ? {
+          ...ws.settings,
+          boletoTemplateBefore: scrubLegacyTestBrandText(
+            ws.settings.boletoTemplateBefore,
+            safeName
+          ),
+          boletoTemplateOverdue: scrubLegacyTestBrandText(
+            ws.settings.boletoTemplateOverdue,
+            safeName
+          ),
+          followupTemplate: scrubLegacyTestBrandText(
+            ws.settings.followupTemplate,
+            safeName
+          ),
+        }
+      : ws.settings,
+  };
+}
+
 function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): CompanyWorkspace {
-  // 0. Primary SaaS Owner Company: Laema – Produtos e Serviços Digitais (id: 'laema')
+  // 0. Primary SaaS Owner Company: LAEMA - Soluções Digitais (id: 'laema')
   if (rawComp.id === 'laema') {
     const laemaSectors =
       Array.isArray(rawComp.sectors) && rawComp.sectors.length > 0
@@ -361,12 +416,14 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
           : DEFAULT_ATENDENTE_SECTIONS,
     }));
 
-    return {
+    return scrubLegacyTestBrandWorkspace({
       ...LAEMA_PRIMARY_COMPANY,
       ...rawComp,
       id: 'laema',
       name:
-        !rawComp.name || rawComp.name === 'LS Guarato LTDA'
+        !rawComp.name ||
+        rawComp.name.trim().toLowerCase().startsWith('ls guarato') ||
+        rawComp.name.trim().toLowerCase() === 'laema – produtos e serviços digitais'
           ? LAEMA_PRIMARY_COMPANY.name
           : rawComp.name,
       cnpj: rawComp.cnpj ?? LAEMA_PRIMARY_COMPANY.cnpj,
@@ -392,11 +449,12 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
           : DEFAULT_CLOSING_REASONS,
       disabledSections: [],
       contactsResetEpoch: Math.max(rawComp.contactsResetEpoch || 0, 3),
-    };
+    });
   }
 
-  // Multi-Tenant Client Company Isolation (other than 'dedetimax' which is LS Guarato LTDA):
-  if (rawComp.id && rawComp.id !== 'dedetimax') {
+  // Multi-Tenant Client Company Isolation (other than 'ls_guarato' which is LS Guarato LTDA):
+  const isLsGuaratoId = !rawComp.id || rawComp.id === 'ls_guarato' || /^dedet/i.test(rawComp.id);
+  if (!isLsGuaratoId && rawComp.id) {
     const clientSectors =
       Array.isArray(rawComp.sectors) && rawComp.sectors.length > 0
         ? rawComp.sectors
@@ -461,7 +519,7 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
           : DEFAULT_ATENDENTE_SECTIONS,
     }));
 
-    return {
+    return scrubLegacyTestBrandWorkspace({
       ...LS_GUARATO_COMPANY,
       ...rawComp,
       id: rawComp.id,
@@ -489,10 +547,10 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
           : DEFAULT_CLOSING_REASONS,
       disabledSections: rawComp.disabledSections || ['redes_sociais'],
       contactsResetEpoch: Math.max(rawComp.contactsResetEpoch || 0, 3),
-    };
+    });
   }
 
-  // Client Company 'dedetimax': LS Guarato LTDA
+  // Client Company 'ls_guarato': LS Guarato LTDA
   // 1. Normalize sectors: unify any duplicate FISCAL sector (like sec-1796837591133) into sec-fiscal
   const rawSectors = Array.isArray(rawComp.sectors) && rawComp.sectors.length > 0
     ? rawComp.sectors
@@ -768,7 +826,7 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
 
   const isLegacyName =
     !rawComp.name ||
-    rawComp.name.includes('DedetiMax') ||
+    /dedet/i.test(rawComp.name) ||
     rawComp.name.trim() === '';
 
   const normalizedTransferAlert = rawComp.pendingTransferAlert
@@ -780,10 +838,10 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
       }
     : undefined;
 
-  return {
+  return scrubLegacyTestBrandWorkspace({
     ...LS_GUARATO_COMPANY,
     ...rawComp,
-    id: rawComp.id || 'dedetimax',
+    id: 'ls_guarato',
     name: isLegacyName ? LS_GUARATO_COMPANY.name : rawComp.name!,
     sectors: baseSectors,
     users: normalizedUsers,
@@ -801,7 +859,7 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
         ? rawComp.closingReasons
         : DEFAULT_CLOSING_REASONS,
     disabledSections: ['redes_sociais'],
-  };
+  });
 }
 
 function isDefaultSeedConfig(cfg: Partial<CompanyWorkspace> | null | undefined): boolean {
@@ -932,7 +990,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Keep WhatsApp API client pointed at the currently active company's isolated Baileys instance
   useEffect(() => {
-    setActiveWhatsAppCompanyId(activeCompany.id || 'dedetimax');
+    setActiveWhatsAppCompanyId(activeCompany.id || 'laema');
   }, [activeCompany.id]);
 
   const refreshSaasCompanies = async (): Promise<void> => {
@@ -956,7 +1014,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const switchActiveCompanyById = async (targetCompanyId: string): Promise<boolean> => {
-    const cleanId = (targetCompanyId || 'dedetimax').trim();
+    const cleanId = (targetCompanyId || 'laema').trim();
     try {
       setActiveWhatsAppCompanyId(cleanId);
       const res = await fetch(
@@ -1213,6 +1271,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       await refreshSaasCompanies();
       if (data.workspace && data.company?.id === activeCompanyRef.current.id) {
         const upgraded = upgradeToLSGuaratoWorkspace(data.workspace);
+        lastSavedConfigJsonRef.current = JSON.stringify(extractCompanyConfig(upgraded));
+        lastSavedOperationalJsonRef.current = extractOperationalFingerprint(upgraded);
+        isApplyingRemoteRef.current = true;
         setActiveCompany(upgraded);
         activeCompanyRef.current = upgraded;
       }
@@ -1324,7 +1385,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   };
 
-  // Lightweight durable company configuration (saved to companies/dedetimax_config so it NEVER hits 1MB limit or resets on deploy)
+  // Lightweight durable company configuration (saved to companies/{companyId}_config so it NEVER hits 1MB limit or resets on deploy)
   type CompanyConfigPayload = Pick<
     CompanyWorkspace,
     | 'name'
@@ -1445,7 +1506,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { sanitized: candidate, json };
     }
 
-    // Step 1: Omit logoUrl from operational doc (it is stored durably in companies/dedetimax_config) and trim messages to 60
+    // Step 1: Omit logoUrl from operational doc (it is stored durably in companies/{companyId}_config) and trim messages to 60
     candidate = {
       ...candidate,
       logoUrl: undefined,
@@ -1791,12 +1852,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let unsubConfig: (() => void) | null = null;
     let unsubWorkspace: (() => void) | null = null;
 
-    const currentCompanyId = activeCompany.id || 'dedetimax';
+    const currentCompanyId = activeCompany.id || 'laema';
 
     const pushCurrentBrowserStateToServer = () => {
       const nowTs = Math.max(Date.now(), lastAppliedConfigTsRef.current || 0);
       const currentComp = activeCompanyRef.current;
-      const cid = currentComp.id || 'dedetimax';
+      const cid = currentComp.id || 'laema';
       const configObj = extractCompanyConfig(currentComp);
       const { sanitized } = buildSafeCloudWorkspaceJson(currentComp);
       lastSavedConfigJsonRef.current = JSON.stringify(configObj);
@@ -1903,7 +1964,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!isInitial && typeof document !== 'undefined' && document.hidden) {
         return;
       }
-      const cid = activeCompanyRef.current.id || currentCompanyId || 'dedetimax';
+      const cid = activeCompanyRef.current.id || currentCompanyId || 'laema';
       const sinceTs = !isInitial
         ? Math.max(lastAppliedServerTsRef.current, lastAppliedConfigTsRef.current)
         : 0;
@@ -2065,7 +2126,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       // 1. Always save to backend server (/api/workspace -> PostgreSQL on Railway or local disk cache) isolated by companyId
-      const cid = activeCompany.id || 'dedetimax';
+      const cid = activeCompany.id || 'laema';
       const { sanitized, json: workspaceJson } = buildSafeCloudWorkspaceJson(activeCompany);
       fetch(`/api/workspace?companyId=${encodeURIComponent(cid)}`, {
         method: 'POST',
@@ -3253,7 +3314,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const { sanitized, json: workspaceJson } = buildSafeCloudWorkspaceJson(activeCompany);
 
       // 1. Save to backend (/api/workspace -> PostgreSQL on Railway or local disk cache) isolated by companyId
-      const cid = activeCompany.id || 'dedetimax';
+      const cid = activeCompany.id || 'laema';
       const serverRes = await fetch(`/api/workspace?companyId=${encodeURIComponent(cid)}`, {
         method: 'POST',
         headers: {
@@ -3795,7 +3856,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } catch {}
 
       // Save immediately to backend server (/api/workspace -> PostgreSQL on Railway + server disk) isolated by companyId
-      const cid = restoredCompany.id || 'dedetimax';
+      const cid = restoredCompany.id || 'laema';
       const { sanitized, json: workspaceJson } =
         buildSafeCloudWorkspaceJson(restoredCompany);
       const serverRes = await fetch(`/api/workspace?companyId=${encodeURIComponent(cid)}`, {

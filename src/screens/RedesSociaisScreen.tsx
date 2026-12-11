@@ -464,6 +464,10 @@ export const RedesSociaisScreen: React.FC = () => {
       showToast('Defina uma senha inicial para o usuário Master.', 'warning');
       return;
     }
+    if (masterPassword.trim().length > 0 && masterPassword.trim().length < 4) {
+      showToast('A nova senha deve ter pelo menos 4 caracteres.', 'warning');
+      return;
+    }
 
     setSavingCompany(true);
     const res = await saveSaasCompany({
@@ -486,11 +490,24 @@ export const RedesSociaisScreen: React.FC = () => {
     if (res.ok) {
       void loadSegments();
       setCompanyModalOpen(false);
+      showToast(
+        editingCompanyId
+          ? masterPassword.trim()
+            ? `Dados e nova senha de "${compName.trim()}" salvos com sucesso!`
+            : `Dados de "${compName.trim()}" atualizados com sucesso!`
+          : `Empresa "${compName.trim()}" cadastrada com sucesso!`,
+        'success'
+      );
       logAudit(
         editingCompanyId
           ? `Editou empresa SaaS: ${compName.trim()}`
           : `Cadastrou nova empresa SaaS: ${compName.trim()}`,
         'Painel Super Admin'
+      );
+    } else {
+      showToast(
+        res.error || 'Não foi possível salvar os dados da empresa.',
+        'warning'
       );
     }
   };
@@ -1392,7 +1409,9 @@ export const RedesSociaisScreen: React.FC = () => {
                 </div>
                 <div>
                   <h3 className="font-display font-bold text-base text-slate-900">
-                    {editingCompanyId
+                    {editingCompanyId === 'laema'
+                      ? 'Editar Conta Principal (Matriz) e Senha Master'
+                      : editingCompanyId
                       ? 'Editar Empresa Cliente e Usuário Master'
                       : 'Cadastrar Nova Empresa Cliente (Multi-Tenant)'}
                   </h3>
@@ -1428,7 +1447,7 @@ export const RedesSociaisScreen: React.FC = () => {
                       required
                       value={compName}
                       onChange={(e) => setCompName(e.target.value)}
-                      placeholder="Ex: Dedetizadora Silva LTDA"
+                      placeholder="Ex: Clínica Bella Estética LTDA"
                       className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
                     />
                   </div>
@@ -1687,7 +1706,7 @@ export const RedesSociaisScreen: React.FC = () => {
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      {editingCompanyId ? 'Nova Senha (opcional)' : 'Senha Inicial *'}
+                      {editingCompanyId ? 'Alterar Senha (opcional)' : 'Senha Inicial *'}
                     </label>
                     <div className="relative">
                       <input
@@ -1695,7 +1714,7 @@ export const RedesSociaisScreen: React.FC = () => {
                         required={!editingCompanyId}
                         value={masterPassword}
                         onChange={(e) => setMasterPassword(e.target.value)}
-                        placeholder={editingCompanyId ? 'Manter senha atual' : 'Ex: 123456'}
+                        placeholder={editingCompanyId ? 'Digite a nova senha (mín. 4 dígitos)' : 'Ex: 123456'}
                         className="w-full rounded-xl border border-slate-300 pl-3 pr-9 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
                       />
                       <button

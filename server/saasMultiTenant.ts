@@ -31,13 +31,14 @@ import {
 } from './postgresStore.ts';
 
 export const DEFAULT_COMPANY_ID = 'laema';
-export const LEGACY_LS_GUARATO_ID = 'dedetimax';
+export const LS_GUARATO_COMPANY_ID = 'ls_guarato';
 const SAAS_REGISTRY_PG_KEY = 'saas_companies_registry';
 
 export function sanitizeCompanyId(raw?: unknown): string {
   if (typeof raw !== 'string') return DEFAULT_COMPANY_ID;
   const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '');
   if (cleaned.length < 2 || cleaned.length > 64) return DEFAULT_COMPANY_ID;
+  if (/^dedet/i.test(cleaned)) return LS_GUARATO_COMPANY_ID;
   return cleaned;
 }
 
@@ -79,8 +80,8 @@ export function getCompanyStoragePaths(
   dataBaseDir: string
 ): CompanyStoragePaths {
   const companyId = sanitizeCompanyId(rawCompanyId);
-  // Keep legacy unprefixed paths/keys for 'dedetimax' (LS Guarato LTDA) so existing DB & WhatsApp sessions are 100% preserved
-  const isLegacyUnprefixed = companyId === LEGACY_LS_GUARATO_ID;
+  // Keep legacy unprefixed paths/keys for 'ls_guarato' (LS Guarato LTDA) so existing DB & WhatsApp sessions are 100% preserved
+  const isLegacyUnprefixed = companyId === LS_GUARATO_COMPANY_ID;
   return {
     companyId,
     authDir: isLegacyUnprefixed ? authBaseDir : path.join(authBaseDir, 'tenants', companyId),
@@ -294,7 +295,7 @@ function getDefaultPrimarySummary(): SaasCompanySummary {
 function getDefaultClientSummaries(): SaasCompanySummary[] {
   return [
     {
-      id: LEGACY_LS_GUARATO_ID,
+      id: LS_GUARATO_COMPANY_ID,
       name: 'LS Guarato LTDA',
       cnpj: '28.419.650/0001-32',
       niche: 'outro',
@@ -353,7 +354,7 @@ export function getSeedWorkspaceForCompanySummary(
   if (summary.id === DEFAULT_COMPANY_ID) {
     return LAEMA_PRIMARY_COMPANY;
   }
-  if (summary.id === LEGACY_LS_GUARATO_ID) {
+  if (summary.id === LS_GUARATO_COMPANY_ID) {
     return LS_GUARATO_COMPANY;
   }
   return buildNewTenantWorkspace({
@@ -417,16 +418,50 @@ export async function loadSaasRegistry(
       }
     }
   } else {
-    // Make sure primary 'laema' has lazaro@laemasolucoes.com.br if still unconfigured
+    // Make sure primary 'laema' uses 'LAEMA - Soluções Digitais' and lazaro@laemasolucoes.com.br if still showing legacy LS Guarato data
     const laemaIdx = items.findIndex((c) => c.id === DEFAULT_COMPANY_ID);
-    if (laemaIdx >= 0 && items[laemaIdx].masterEmail === 'lazaro@lsguarato.com.br') {
-      items[laemaIdx] = {
-        ...items[laemaIdx],
-        name: LAEMA_PRIMARY_COMPANY.name,
-        masterEmail: 'lazaro@laemasolucoes.com.br',
-      };
-      needsSave = true;
+    if (laemaIdx >= 0) {
+      const currentName = (items[laemaIdx].name || '').trim().toLowerCase();
+      const needsNameFix =
+        !currentName ||
+        currentName.startsWith('ls guarato') ||
+        currentName === 'laema – produtos e serviços digitais';
+      const needsEmailFix = items[laemaIdx].masterEmail === 'lazaro@lsguarato.com.br';
+      if (needsNameFix || needsEmailFix) {
+        items[laemaIdx] = {
+          ...items[laemaIdx],
+          name: needsNameFix ? LAEMA_PRIMARY_COMPANY.name : items[laemaIdx].name,
+          masterEmail: needsEmailFix
+            ? 'lazaro@laemasolucoes.com.br'
+            : items[laemaIdx].masterEmail,
+        };
+        needsSave = true;
+      }
     }
+  }
+
+  // Migrate any legacy test-brand company ID to 'ls_guarato' and deduplicate
+  if (items.some((c) => /^dedet/i.test(c.id || '') || /dedet/i.test(c.name || ''))) {
+    const migrated: SaasCompanySummary[] = [];
+    const seenIds = new Set<string>();
+    for (const c of items) {
+      const nextId = /^dedet/i.test(c.id || '') ? LS_GUARATO_COMPANY_ID : c.id;
+      if (seenIds.has(nextId)) {
+        needsSave = true;
+        continue;
+      }
+      seenIds.add(nextId);
+      const nextName = /dedet/i.test(c.name || '') ? 'LS Guarato LTDA' : c.name;
+      if (nextId !== c.id || nextName !== c.name) {
+        needsSave = true;
+      }
+      migrated.push({
+        ...c,
+        id: nextId,
+        name: nextName,
+      });
+    }
+    items = migrated;
   }
 
   if (needsSave) {
@@ -778,9 +813,30 @@ export function registerSaasRoutes(
             ? item.hasScheduling
             : segmentSchedMap.get(effectiveNiche) ?? false;
 
+        let resolvedName = (ws?.name && String(ws.name).trim()) || item.name;
+        if (
+          item.id === DEFAULT_COMPANY_ID &&
+          (!resolvedName ||
+            resolvedName.toLowerCase().startsWith('ls guarato') ||
+            resolvedName.toLowerCase() === 'laema – produtos e serviços digitais')
+        ) {
+          resolvedName = LAEMA_PRIMARY_COMPANY.name;
+          if (ws) {
+            const fixedWs = { ...ws, name: resolvedName };
+            const fixedCfg = wsRecord.config
+              ? { ...wsRecord.config, name: resolvedName }
+              : undefined;
+            void saveCompanyWorkspaceRecord(item.id, authBaseDir, dataBaseDir, {
+              workspace: fixedWs as Record<string, unknown>,
+              config: fixedCfg as Record<string, unknown> | undefined,
+              updatedAt: Date.now(),
+            });
+          }
+        }
+
         enriched.push({
           ...item,
-          name: (ws?.name && String(ws.name).trim()) || item.name,
+          name: resolvedName,
           cnpj: (ws?.cnpj && String(ws.cnpj).trim()) || item.cnpj,
           niche: effectiveNiche,
           hasScheduling: effectiveHasScheduling,
@@ -880,8 +936,19 @@ export function registerSaasRoutes(
           return;
         }
 
+        if (masterPassword.length > 0 && masterPassword.length < 4) {
+          res.status(400).json({
+            ok: false,
+            error: 'A nova senha deve ter pelo menos 4 caracteres.',
+          });
+          return;
+        }
+
         const registry = await loadSaasRegistry(dataBaseDir);
-        const isUpdate = Boolean(body?.id && registry.some((c) => c.id === body.id));
+        const existingSummaryForUpdate = body?.id
+          ? registry.find((c) => c.id === body.id)
+          : undefined;
+        const isUpdate = Boolean(existingSummaryForUpdate);
         const companyId = isUpdate
           ? sanitizeCompanyId(body.id)
           : sanitizeCompanyId(
@@ -894,29 +961,36 @@ export function registerSaasRoutes(
             );
 
         // Check if masterEmail conflicts with another company's user
-        for (const existingComp of registry) {
-          if (existingComp.id === companyId) continue;
-          const wsRec = await loadCompanyWorkspaceRecord(
-            existingComp.id,
-            authBaseDir,
-            dataBaseDir
-          );
-          const ws = (wsRec.workspace || wsRec.config) as Partial<CompanyWorkspace> | null;
-          const seedFallback = getSeedWorkspaceForCompanySummary(existingComp);
-          const existingUsers =
-            Array.isArray(ws?.users) && ws!.users.length > 0
-              ? ws!.users
-              : seedFallback.users;
-          if (
-            existingUsers.some(
-              (u) => (u.email || '').trim().toLowerCase() === masterEmail
-            )
-          ) {
-            res.status(409).json({
-              ok: false,
-              error: `O e-mail "${masterEmail}" já está cadastrado na empresa "${existingComp.name}". No Login Inteligente cada e-mail identifica exclusivamente a empresa do usuário.`,
-            });
-            return;
+        // Skip blocking the primary SaaS owner ('laema') or unchanged emails on existing companies
+        // so editing the primary account's name or password is never blocked by legacy duplicate emails.
+        const emailUnchangedOnUpdate =
+          isUpdate &&
+          (existingSummaryForUpdate?.masterEmail || '').trim().toLowerCase() === masterEmail;
+        if (companyId !== DEFAULT_COMPANY_ID && !emailUnchangedOnUpdate) {
+          for (const existingComp of registry) {
+            if (existingComp.id === companyId) continue;
+            const wsRec = await loadCompanyWorkspaceRecord(
+              existingComp.id,
+              authBaseDir,
+              dataBaseDir
+            );
+            const ws = (wsRec.workspace || wsRec.config) as Partial<CompanyWorkspace> | null;
+            const seedFallback = getSeedWorkspaceForCompanySummary(existingComp);
+            const existingUsers =
+              Array.isArray(ws?.users) && ws!.users.length > 0
+                ? ws!.users
+                : seedFallback.users;
+            if (
+              existingUsers.some(
+                (u) => (u.email || '').trim().toLowerCase() === masterEmail
+              )
+            ) {
+              res.status(409).json({
+                ok: false,
+                error: `O e-mail "${masterEmail}" já está cadastrado na empresa "${existingComp.name}". No Login Inteligente cada e-mail identifica exclusivamente a empresa do usuário.`,
+              });
+              return;
+            }
           }
         }
 
@@ -935,17 +1009,39 @@ export function registerSaasRoutes(
           let updatedWs: CompanyWorkspace | null = null;
           if (baseWs) {
             const nextUsers = Array.isArray(baseWs.users) ? [...baseWs.users] : [];
-            const masterIdx = nextUsers.findIndex((u) => u.role === 'master');
+            const prevEmailLower = (currentSummary.masterEmail || '').trim().toLowerCase();
+            let masterIdx = nextUsers.findIndex(
+              (u) =>
+                (u.email || '').trim().toLowerCase() === masterEmail ||
+                (prevEmailLower && (u.email || '').trim().toLowerCase() === prevEmailLower)
+            );
+            if (masterIdx < 0) {
+              masterIdx = nextUsers.findIndex((u) => u.role === 'master');
+            }
             if (masterIdx >= 0) {
               nextUsers[masterIdx] = {
                 ...nextUsers[masterIdx],
                 name: masterName || nextUsers[masterIdx].name,
                 email: masterEmail || nextUsers[masterIdx].email,
+                role: 'master',
                 password:
                   masterPassword.length >= 4
                     ? masterPassword
                     : nextUsers[masterIdx].password,
               };
+            } else {
+              nextUsers.unshift({
+                id: `usr-master-${Date.now()}`,
+                name: masterName || 'Administrador',
+                email: masterEmail,
+                password: masterPassword.length >= 4 ? masterPassword : '123456',
+                role: 'master',
+                sectorIds: (baseWs.sectors || []).map((s) => s.id),
+                status: 'online',
+                initials: (masterName || 'MA').slice(0, 2).toUpperCase(),
+                avatarBg: '#6D28D9',
+                allowedSections: DEFAULT_MASTER_SECTIONS,
+              });
             }
 
             const prevDisabled = Array.isArray(baseWs.disabledSections)
