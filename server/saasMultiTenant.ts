@@ -98,6 +98,18 @@ export function getCompanyStoragePaths(
   };
 }
 
+const workspaceTimestampCache = new Map<
+  string,
+  { updatedAt: number; configUpdatedAt: number }
+>();
+
+export function getCachedWorkspaceTimestamps(
+  rawCompanyId: string
+): { updatedAt: number; configUpdatedAt: number } | null {
+  const companyId = sanitizeCompanyId(rawCompanyId);
+  return workspaceTimestampCache.get(companyId) || null;
+}
+
 export async function loadCompanyWorkspaceRecord(
   rawCompanyId: string,
   authBaseDir: string,
@@ -130,11 +142,13 @@ export async function loadCompanyWorkspaceRecord(
         ? { ...cfgRec.payload, id: paths.companyId }
         : null;
       const updatedAt = Math.max(wsRec?.updatedAt || 0, cfgRec?.updatedAt || 0);
+      const configUpdatedAt = cfgRec?.updatedAt || updatedAt;
+      workspaceTimestampCache.set(paths.companyId, { updatedAt, configUpdatedAt });
       return {
         workspace: mergedWorkspace,
         config: cfgRec?.payload || null,
         updatedAt,
-        configUpdatedAt: cfgRec?.updatedAt || updatedAt,
+        configUpdatedAt,
       };
     }
   }
@@ -151,17 +165,21 @@ export async function loadCompanyWorkspaceRecord(
       const ws = parsed.workspace
         ? { ...parsed.workspace, ...(parsed.config || {}), id: paths.companyId }
         : null;
+      const updatedAt = Number(parsed.updatedAt) || 0;
+      const configUpdatedAt = Number(parsed.configUpdatedAt) || updatedAt;
+      workspaceTimestampCache.set(paths.companyId, { updatedAt, configUpdatedAt });
       return {
         workspace: ws,
         config: parsed.config || null,
-        updatedAt: Number(parsed.updatedAt) || 0,
-        configUpdatedAt: Number(parsed.configUpdatedAt) || Number(parsed.updatedAt) || 0,
+        updatedAt,
+        configUpdatedAt,
       };
     } catch {
       // Ignore parse error
     }
   }
 
+  workspaceTimestampCache.set(paths.companyId, { updatedAt: 0, configUpdatedAt: 0 });
   return {
     workspace: null,
     config: null,
@@ -192,6 +210,12 @@ export async function saveCompanyWorkspaceRecord(
     body.workspace && typeof body.workspace === 'object'
       ? { ...body.workspace, id: paths.companyId }
       : undefined;
+
+  const prevCached = workspaceTimestampCache.get(paths.companyId);
+  workspaceTimestampCache.set(paths.companyId, {
+    updatedAt,
+    configUpdatedAt: normalizedConfig ? updatedAt : prevCached?.configUpdatedAt || updatedAt,
+  });
 
   let pgSaved = false;
   if (isPostgresReady()) {

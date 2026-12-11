@@ -61,6 +61,8 @@ export function getPostgresDiagnostics(): PostgresDiagnostics {
   };
 }
 
+let initPromise: Promise<boolean> | null = null;
+
 async function tryConnectWithSsl(
   url: string,
   sslOption: boolean | 'prefer' | { rejectUnauthorized: boolean },
@@ -70,61 +72,77 @@ async function tryConnectWithSsl(
     ssl: sslOption as any,
     max: 5,
     idle_timeout: 20,
-    connect_timeout: 10,
+    connect_timeout: 5,
     onnotice: () => {},
   });
 
-  await client`
-    CREATE TABLE IF NOT EXISTS laema_crm_storage (
-      store_key TEXT PRIMARY KEY,
-      payload JSONB NOT NULL,
-      updated_at BIGINT NOT NULL
-    )
-  `;
-  pgSslModeUsed = label;
-  return client;
+  try {
+    await client`
+      CREATE TABLE IF NOT EXISTS laema_crm_storage (
+        store_key TEXT PRIMARY KEY,
+        payload JSONB NOT NULL,
+        updated_at BIGINT NOT NULL
+      )
+    `;
+    pgSslModeUsed = label;
+    return client;
+  } catch (err) {
+    await client.end({ timeout: 1 }).catch(() => {});
+    throw err;
+  }
 }
 
 export async function initPostgresStore(): Promise<boolean> {
-  const { url, sourceVar } = resolveDatabaseUrl();
-  pgSourceVar = sourceVar;
+  if (pgReady && sqlClient !== null) return true;
+  if (initPromise) return initPromise;
 
-  if (!url) {
+  initPromise = (async () => {
+    const { url, sourceVar } = resolveDatabaseUrl();
+    pgSourceVar = sourceVar;
+
+    if (!url) {
+      pgReady = false;
+      pgLastError =
+        'Variável DATABASE_URL não encontrada no serviço Node.js. Na Railway, adicione a variável DATABASE_URL = ${{Postgres.DATABASE_URL}} nas variáveis deste serviço.';
+      return false;
+    }
+
+    const attempts: Array<{
+      ssl: boolean | 'prefer' | { rejectUnauthorized: boolean };
+      label: string;
+    }> = [
+      { ssl: 'prefer', label: 'prefer' },
+      { ssl: { rejectUnauthorized: false }, label: 'ssl-no-verify' },
+      { ssl: false, label: 'no-ssl' },
+    ];
+
+    let lastErr: unknown = null;
+    for (const attempt of attempts) {
+      try {
+        sqlClient = await tryConnectWithSsl(url, attempt.ssl, attempt.label);
+        pgReady = true;
+        pgLastError = null;
+        console.log(
+          `[PostgreSQL] Conectado com sucesso via ${sourceVar} (SSL: ${attempt.label}).`
+        );
+        return true;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+
     pgReady = false;
     pgLastError =
-      'Variável DATABASE_URL não encontrada no serviço Node.js. Na Railway, adicione a variável DATABASE_URL = ${{Postgres.DATABASE_URL}} nas variáveis deste serviço.';
+      lastErr instanceof Error ? lastErr.message : String(lastErr || 'Erro desconhecido');
+    console.error('[PostgreSQL] Falha ao inicializar conexão PostgreSQL:', pgLastError);
     return false;
+  })();
+
+  try {
+    return await initPromise;
+  } finally {
+    initPromise = null;
   }
-
-  const attempts: Array<{
-    ssl: boolean | 'prefer' | { rejectUnauthorized: boolean };
-    label: string;
-  }> = [
-    { ssl: 'prefer', label: 'prefer' },
-    { ssl: { rejectUnauthorized: false }, label: 'ssl-no-verify' },
-    { ssl: false, label: 'no-ssl' },
-  ];
-
-  let lastErr: unknown = null;
-  for (const attempt of attempts) {
-    try {
-      sqlClient = await tryConnectWithSsl(url, attempt.ssl, attempt.label);
-      pgReady = true;
-      pgLastError = null;
-      console.log(
-        `[PostgreSQL] Conectado com sucesso via ${sourceVar} (SSL: ${attempt.label}).`
-      );
-      return true;
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-
-  pgReady = false;
-  pgLastError =
-    lastErr instanceof Error ? lastErr.message : String(lastErr || 'Erro desconhecido');
-  console.error('[PostgreSQL] Falha ao inicializar conexão PostgreSQL:', pgLastError);
-  return false;
 }
 
 export async function pgGetRecord<T = unknown>(

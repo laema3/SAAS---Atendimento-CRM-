@@ -1826,8 +1826,15 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     const syncFromBackendServer = (isInitial: boolean) => {
+      if (!isInitial && typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
       const cid = activeCompanyRef.current.id || currentCompanyId || 'dedetimax';
-      fetch(`/api/workspace?companyId=${encodeURIComponent(cid)}`, {
+      const sinceTs = !isInitial
+        ? Math.max(lastAppliedServerTsRef.current, lastAppliedConfigTsRef.current)
+        : 0;
+      const sinceQuery = sinceTs > 0 ? `&since=${sinceTs}` : '';
+      fetch(`/api/workspace?companyId=${encodeURIComponent(cid)}${sinceQuery}`, {
         headers: { 'X-Company-Id': cid },
         cache: 'no-store',
       })
@@ -1835,6 +1842,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         .then((res) => {
           if (cancelled || !res) {
             if (isInitial) attachFirestoreFallback();
+            return;
+          }
+
+          if (res.notModified) {
+            if (res.storageEngine === 'postgres') {
+              postgresBackendActiveRef.current = true;
+              setCloudSyncStatus('synced');
+            }
             return;
           }
 
@@ -1908,11 +1923,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     syncFromBackendServer(true);
-    const pollTimer = window.setInterval(() => syncFromBackendServer(false), 3000);
+    const pollTimer = window.setInterval(() => syncFromBackendServer(false), 5000);
+    const handleVisibility = () => {
+      if (!document.hidden) syncFromBackendServer(false);
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
       cancelled = true;
       window.clearInterval(pollTimer);
+      document.removeEventListener('visibilitychange', handleVisibility);
       if (unsubConfig) unsubConfig();
       if (unsubWorkspace) unsubWorkspace();
     };
@@ -2120,6 +2140,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     let active = true;
     const syncBaileys = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       try {
         const snapshot = await getWhatsAppStatus();
         if (!active) return;
@@ -2719,6 +2740,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let active = true;
 
     const syncMeta = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       try {
         const snapshot = await getMetaStatus();
         if (!active) return;
@@ -2934,7 +2956,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     void syncMeta();
     const metaInterval = window.setInterval(() => {
       void syncMeta();
-    }, 6000);
+    }, 15000);
     return () => {
       active = false;
       window.clearInterval(metaInterval);

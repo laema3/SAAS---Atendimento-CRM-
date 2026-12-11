@@ -27,6 +27,7 @@ import {
 import {
   DEFAULT_COMPANY_ID,
   extractCompanyIdFromReq,
+  getCachedWorkspaceTimestamps,
   getCompanyStoragePaths,
   getSeedWorkspaceForCompanySummary,
   loadCompanyWorkspaceRecord,
@@ -1549,10 +1550,31 @@ async function bootstrap(): Promise<void> {
   // --- Shared Multi-Tenant Workspace Sync (Isolated per companyId in PostgreSQL & Disk) ---
   app.get('/api/workspace', async (req: Request, res: Response) => {
     const companyId = extractCompanyIdFromReq(req);
+    const sinceParam = Number(req.query?.since) || 0;
     if (hasPostgresConfig() && !isPostgresReady()) {
       await initPostgresStore();
     }
     const storageEngine = isPostgresReady() ? 'postgres' : 'disk';
+
+    // Fast path: if client already has the latest version in memory, skip DB SELECT & JSON serialization
+    if (sinceParam > 0) {
+      const cachedTs = getCachedWorkspaceTimestamps(companyId);
+      if (
+        cachedTs &&
+        cachedTs.updatedAt > 0 &&
+        Math.max(cachedTs.updatedAt, cachedTs.configUpdatedAt) <= sinceParam
+      ) {
+        res.json({
+          companyId,
+          notModified: true,
+          updatedAt: cachedTs.updatedAt,
+          configUpdatedAt: cachedTs.configUpdatedAt,
+          storageEngine,
+        });
+        return;
+      }
+    }
+
     const pgDiag = getPostgresDiagnostics();
 
     try {
