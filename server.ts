@@ -3728,6 +3728,72 @@ async function bootstrap(): Promise<void> {
     }
   }, 10_000);
 
+  // Serve Laema brand favicon (uses uploaded Laema logo from PostgreSQL/disk when configured, or falls back to /public/favicon.svg)
+  const serveLaemaFavicon = async (_req: Request, res: Response) => {
+    try {
+      const rec = await loadCompanyWorkspaceRecord(
+        DEFAULT_COMPANY_ID,
+        BASE_AUTH_DIR,
+        DATA_DIR
+      );
+      const rawLogo =
+        (typeof rec.config?.logoUrl === 'string' && rec.config.logoUrl.trim()) ||
+        (typeof rec.workspace?.logoUrl === 'string' && rec.workspace.logoUrl.trim()) ||
+        '';
+
+      if (rawLogo.startsWith('data:image/')) {
+        const match = rawLogo.match(
+          /^data:(image\/(?:png|jpeg|jpg|webp|gif|x-icon|vnd\.microsoft\.icon|svg\+xml));base64,([A-Za-z0-9+/=\s]+)$/i
+        );
+        if (match) {
+          const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+          const buf = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+          res.setHeader('Content-Type', mime);
+          res.setHeader('Cache-Control', 'no-cache');
+          if (mime === 'image/svg+xml') {
+            res.setHeader('Content-Security-Policy', 'sandbox');
+          }
+          res.send(buf);
+          return;
+        }
+      } else if (/^https:\/\//i.test(rawLogo)) {
+        try {
+          const parsedUrl = new URL(rawLogo);
+          if (parsedUrl.protocol === 'https:') {
+            res.setHeader('Cache-Control', 'no-cache');
+            res.redirect(302, parsedUrl.toString());
+            return;
+          }
+        } catch {
+          // Invalid URL -> fall back to static SVG favicon
+        }
+      }
+    } catch {
+      // Fall back to static SVG favicon
+    }
+
+    const candidates = [
+      path.resolve(__dirname, 'public', 'favicon.svg'),
+      path.resolve(__dirname, 'dist', 'favicon.svg'),
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) {
+        res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.sendFile(candidate);
+        return;
+      }
+    }
+    res.status(404).end();
+  };
+
+  app.get('/api/brand/favicon', (req, res) => {
+    void serveLaemaFavicon(req, res);
+  });
+  app.get('/favicon.ico', (req, res) => {
+    void serveLaemaFavicon(req, res);
+  });
+
   // Mount Vite dev server in development or static dist in production
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

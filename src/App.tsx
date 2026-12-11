@@ -53,7 +53,25 @@ const ActiveScreenRouter: React.FC = () => {
 };
 
 const MainApp: React.FC = () => {
-  const { isAuthenticated } = useCrm();
+  const { isAuthenticated, activeCompany } = useCrm();
+
+  React.useEffect(() => {
+    if (activeCompany.id !== 'laema') return;
+    const href =
+      activeCompany.logoUrl && activeCompany.logoUrl.trim()
+        ? activeCompany.logoUrl.trim()
+        : `/api/brand/favicon?v=${Date.now()}`;
+    const rels = ['icon', 'shortcut icon', 'apple-touch-icon'];
+    for (const rel of rels) {
+      let link = document.querySelector<HTMLLinkElement>(`link[rel="${rel}"]`);
+      if (!link) {
+        link = document.createElement('link');
+        link.rel = rel;
+        document.head.appendChild(link);
+      }
+      link.href = href;
+    }
+  }, [activeCompany.id, activeCompany.logoUrl]);
 
   if (!isAuthenticated) {
     return <LoginScreen />;
