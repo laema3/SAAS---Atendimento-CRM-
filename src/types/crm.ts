@@ -1,6 +1,7 @@
 export type SectionId =
   | 'painel'
   | 'caixa'
+  | 'agendamentos'
   | 'chatbot'
   | 'followups'
   | 'funil'
@@ -20,6 +21,11 @@ export type CompanyNiche =
   | 'controle_de_pragas'
   | 'madeireira'
   | 'supermercado'
+  | 'clinica_estetica'
+  | 'academia'
+  | 'salao_beleza'
+  | 'barbearia'
+  | 'profissionais_agendamento'
   | 'outro'
   | string;
 
@@ -28,6 +34,7 @@ export type NicheType = CompanyNiche;
 export interface SaasSegmentItem {
   id: string;
   label: string;
+  hasScheduling?: boolean;
 }
 
 export interface TeamUser {
@@ -64,6 +71,13 @@ export const ALL_MENU_SECTIONS: MenuSectionDef[] = [
     label: 'Caixa de entrada',
     description: 'Conversas, chat e mensagens em tempo real',
     dotColor: '#16A34A',
+    category: 'operacional',
+  },
+  {
+    id: 'agendamentos',
+    label: 'Agendamentos',
+    description: 'Agenda por dia e horário (08:00 às 18:00 personalizável)',
+    dotColor: '#0EA5E9',
     category: 'operacional',
   },
   {
@@ -141,6 +155,7 @@ export const ALL_MENU_SECTIONS: MenuSectionDef[] = [
 export const DEFAULT_MASTER_SECTIONS: SectionId[] = [
   'painel',
   'caixa',
+  'agendamentos',
   'chatbot',
   'followups',
   'funil',
@@ -156,6 +171,7 @@ export const DEFAULT_MASTER_SECTIONS: SectionId[] = [
 export const DEFAULT_ADMIN_SECTIONS: SectionId[] = [
   'painel',
   'caixa',
+  'agendamentos',
   'chatbot',
   'followups',
   'funil',
@@ -169,6 +185,7 @@ export const DEFAULT_ADMIN_SECTIONS: SectionId[] = [
 export const DEFAULT_ATENDENTE_SECTIONS: SectionId[] = [
   'painel',
   'caixa',
+  'agendamentos',
   'chatbot',
   'followups',
   'funil',
@@ -188,12 +205,18 @@ export const getMenuSectionLabel = (
 };
 
 export const isSectionEnabledForCompany = (
-  company?: { disabledSections?: SectionId[] } | null,
+  company?: { disabledSections?: SectionId[]; hasScheduling?: boolean } | null,
   sectionId?: SectionId | null
 ): boolean => {
   if (!sectionId) return false;
   if (PROTECTED_MENU_SECTIONS.includes(sectionId)) return true;
+  if (sectionId === 'agendamentos' && company?.hasScheduling === false) {
+    return false;
+  }
   if (!company?.disabledSections || !Array.isArray(company.disabledSections)) {
+    return true;
+  }
+  if (sectionId === 'agendamentos' && company?.hasScheduling === true) {
     return true;
   }
   return !company.disabledSections.includes(sectionId);
@@ -467,12 +490,63 @@ export interface BusinessHoursConfig {
   holidays: HolidayDate[];
 }
 
+export type AppointmentStatus = 'agendado' | 'confirmado' | 'concluido' | 'cancelado';
+
+export interface AppointmentItem {
+  id: string;
+  contactId?: string;
+  clientName: string;
+  clientPhone: string;
+  serviceName: string;
+  professionalName: string;
+  assigneeId?: string;
+  date: string; // YYYY-MM-DD
+  timeSlot: string; // HH:mm
+  status: AppointmentStatus;
+  notes?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface SchedulingConfig {
+  enabled: boolean;
+  startTime: string; // e.g., '08:00'
+  endTime: string; // e.g., '18:00'
+  slotIntervalMinutes: 30 | 60;
+  activeDays: number[]; // 0 = Dom, 1 = Seg, ..., 6 = Sáb
+  timeSlots: string[]; // e.g. ['08:00', '09:00', ..., '18:00']
+}
+
+export const DEFAULT_SCHEDULING_CONFIG: SchedulingConfig = {
+  enabled: true,
+  startTime: '08:00',
+  endTime: '18:00',
+  slotIntervalMinutes: 60,
+  activeDays: [1, 2, 3, 4, 5, 6], // Segunda a Sábado por padrão
+  timeSlots: [
+    '08:00',
+    '09:00',
+    '10:00',
+    '11:00',
+    '12:00',
+    '13:00',
+    '14:00',
+    '15:00',
+    '16:00',
+    '17:00',
+    '18:00',
+  ],
+};
+
 export interface CompanyWorkspace {
   id: string;
   name: string;
   cnpj: string;
   logoUrl?: string;
   niche: CompanyNiche;
+  hasScheduling?: boolean;
+  schedulingConfig?: SchedulingConfig;
+  appointments?: AppointmentItem[];
   whatsapp: WhatsAppConnectionInfo;
   businessHours: BusinessHoursConfig;
   sectors: Sector[];
@@ -523,6 +597,7 @@ export interface SaasCompanySummary {
   name: string;
   cnpj: string;
   niche: CompanyNiche;
+  hasScheduling?: boolean;
   status: SaasCompanyStatus;
   plan: SaasPlanId;
   monthlyPrice: number;
@@ -535,4 +610,5 @@ export interface SaasCompanySummary {
   expiresAt?: string;
   createdAt: string;
 }
+
 

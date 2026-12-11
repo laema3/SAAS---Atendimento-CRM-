@@ -2,6 +2,7 @@ import React from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LayoutShell } from './components/LayoutShell';
 import { CrmProvider, useCrm } from './context/CrmContext';
+import { AgendamentosScreen } from './screens/AgendamentosScreen';
 import { CaixaEntradaScreen } from './screens/CaixaEntradaScreen';
 import { ChatbotScreen } from './screens/ChatbotScreen';
 import { CobrancasScreen } from './screens/CobrancasScreen';
@@ -24,6 +25,8 @@ const ActiveScreenRouter: React.FC = () => {
       return <PainelScreen />;
     case 'caixa':
       return <CaixaEntradaScreen />;
+    case 'agendamentos':
+      return <AgendamentosScreen />;
     case 'chatbot':
       return <ChatbotScreen />;
     case 'followups':

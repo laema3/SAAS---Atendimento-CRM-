@@ -4,8 +4,10 @@ import {
   ArrowUpRight,
   Ban,
   Building2,
+  Calendar,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Crown,
   DollarSign,
@@ -72,6 +74,11 @@ const PLAN_LABELS: Record<SaasPlanId, { label: string; color: string; defaultPri
 };
 
 const NICHE_LABELS: Record<NicheType, string> = {
+  clinica_estetica: 'Clínica de Estética',
+  academia: 'Academia / Studio',
+  salao_beleza: 'Salão de Beleza',
+  barbearia: 'Barbearia',
+  profissionais_agendamento: 'Profissionais / Consultório (Com Agendamento)',
   controle_de_pragas: 'Controle de Pragas / Serviços',
   madeireira: 'Madeireira / Materiais',
   supermercado: 'Supermercado / Varejo',
@@ -113,7 +120,8 @@ export const RedesSociaisScreen: React.FC = () => {
   const [editingCompanyId, setEditingCompanyId] = useState<string | null>(null);
   const [compName, setCompName] = useState('');
   const [compCnpj, setCompCnpj] = useState('');
-  const [compNiche, setCompNiche] = useState<NicheType>('outro');
+  const [compNiche, setCompNiche] = useState<NicheType>('clinica_estetica');
+  const [compHasScheduling, setCompHasScheduling] = useState<boolean>(true);
   const [compPlan, setCompPlan] = useState<SaasPlanId>('profissional');
   const [compStatus, setCompStatus] = useState<SaasCompanyStatus>('ativo');
   const [compPrice, setCompPrice] = useState<number>(297);
@@ -131,15 +139,26 @@ export const RedesSociaisScreen: React.FC = () => {
 
   // Custom Segments / Niches state
   const [segments, setSegments] = useState<SaasSegmentItem[]>([
-    { id: 'controle_de_pragas', label: 'Controle de Pragas / Serviços' },
-    { id: 'madeireira', label: 'Madeireira / Materiais' },
-    { id: 'supermercado', label: 'Supermercado / Varejo' },
-    { id: 'outro', label: 'Outro Segmento / Geral' },
+    { id: 'clinica_estetica', label: 'Clínica de Estética', hasScheduling: true },
+    { id: 'academia', label: 'Academia / Studio', hasScheduling: true },
+    { id: 'salao_beleza', label: 'Salão de Beleza', hasScheduling: true },
+    { id: 'barbearia', label: 'Barbearia', hasScheduling: true },
+    {
+      id: 'profissionais_agendamento',
+      label: 'Profissionais / Consultório (Com Agendamento)',
+      hasScheduling: true,
+    },
+    { id: 'controle_de_pragas', label: 'Controle de Pragas / Serviços', hasScheduling: false },
+    { id: 'madeireira', label: 'Madeireira / Materiais', hasScheduling: false },
+    { id: 'supermercado', label: 'Supermercado / Varejo', hasScheduling: false },
+    { id: 'outro', label: 'Outro Segmento / Geral', hasScheduling: false },
   ]);
   const [segmentsModalOpen, setSegmentsModalOpen] = useState(false);
   const [newSegmentLabel, setNewSegmentLabel] = useState('');
+  const [newSegmentHasScheduling, setNewSegmentHasScheduling] = useState(true);
   const [inlineNewSegmentOpen, setInlineNewSegmentOpen] = useState(false);
   const [inlineNewSegmentLabel, setInlineNewSegmentLabel] = useState('');
+  const [inlineNewSegmentHasScheduling, setInlineNewSegmentHasScheduling] = useState(true);
   const [savingSegment, setSavingSegment] = useState(false);
 
   const loadSegments = async () => {
@@ -156,7 +175,52 @@ export const RedesSociaisScreen: React.FC = () => {
     }
   };
 
-  const handleCreateSegment = async (labelToCreate: string, selectAfter = false) => {
+  const handleSelectCompanyNiche = (nextNiche: NicheType) => {
+    setCompNiche(nextNiche);
+    const seg = segments.find((s) => s.id === nextNiche);
+    if (seg && typeof seg.hasScheduling === 'boolean') {
+      setCompHasScheduling(seg.hasScheduling);
+    }
+  };
+
+  const handleToggleCompanySchedulingChoice = async (useScheduling: boolean) => {
+    setCompHasScheduling(useScheduling);
+    const seg = segments.find((s) => s.id === compNiche);
+    if (seg && seg.hasScheduling !== useScheduling) {
+      try {
+        const res = await fetch('/api/saas/segments', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: seg.id,
+            label: seg.label,
+            hasScheduling: useScheduling,
+          }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          segments?: SaasSegmentItem[];
+        };
+        if (res.ok && data.ok && Array.isArray(data.segments)) {
+          setSegments(data.segments);
+          if (useScheduling) {
+            showToast(
+              `Categoria "${seg.label}" vinculada automaticamente ao sistema de Agendamento (08:00 às 18:00)!`,
+              'success'
+            );
+          }
+        }
+      } catch {
+        // ignore transient network error; saveSaasCompany also syncs hasScheduling
+      }
+    }
+  };
+
+  const handleCreateSegment = async (
+    labelToCreate: string,
+    selectAfter = false,
+    hasSchedulingFlag = true
+  ) => {
     const trimmed = labelToCreate.trim();
     if (!trimmed) {
       showToast('Digite o nome do segmento para cadastrar.', 'warning');
@@ -167,7 +231,7 @@ export const RedesSociaisScreen: React.FC = () => {
       const res = await fetch('/api/saas/segments', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ label: trimmed }),
+        body: JSON.stringify({ label: trimmed, hasScheduling: hasSchedulingFlag }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
@@ -179,12 +243,18 @@ export const RedesSociaisScreen: React.FC = () => {
         setSegments(data.segments);
         if (selectAfter && data.created) {
           setCompNiche(data.created.id);
+          setCompHasScheduling(Boolean(data.created.hasScheduling));
           setInlineNewSegmentOpen(false);
           setInlineNewSegmentLabel('');
         } else {
           setNewSegmentLabel('');
         }
-        showToast(`Segmento "${trimmed}" cadastrado com sucesso!`, 'success');
+        showToast(
+          hasSchedulingFlag
+            ? `Categoria "${trimmed}" cadastrada e vinculada ao Agendamento!`
+            : `Categoria "${trimmed}" cadastrada com sucesso!`,
+          'success'
+        );
       } else {
         showToast(data.error || 'Não foi possível salvar o segmento.', 'warning');
       }
@@ -192,6 +262,36 @@ export const RedesSociaisScreen: React.FC = () => {
       showToast('Erro de conexão ao salvar segmento.', 'warning');
     } finally {
       setSavingSegment(false);
+    }
+  };
+
+  const handleToggleSegmentScheduling = async (seg: SaasSegmentItem) => {
+    const nextVal = !seg.hasScheduling;
+    try {
+      const res = await fetch('/api/saas/segments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: seg.id,
+          label: seg.label,
+          hasScheduling: nextVal,
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; segments?: SaasSegmentItem[] };
+      if (res.ok && data.ok && Array.isArray(data.segments)) {
+        setSegments(data.segments);
+        if (compNiche === seg.id) {
+          setCompHasScheduling(nextVal);
+        }
+        showToast(
+          nextVal
+            ? `Categoria "${seg.label}" vinculada ao Agendamento!`
+            : `Agendamento desvinculado da categoria "${seg.label}".`,
+          'info'
+        );
+      }
+    } catch {
+      showToast('Erro ao atualizar vínculo de agendamento.', 'warning');
     }
   };
 
@@ -214,6 +314,11 @@ export const RedesSociaisScreen: React.FC = () => {
     const found = segments.find((s) => s.id === nicheId);
     if (found) return found.label;
     return NICHE_LABELS[nicheId] || nicheId || 'Outro Segmento / Geral';
+  };
+
+  const isSegmentLinkedToScheduling = (nicheId: string): boolean => {
+    const found = segments.find((s) => s.id === nicheId);
+    return Boolean(found?.hasScheduling);
   };
 
   useEffect(() => {
@@ -280,7 +385,9 @@ export const RedesSociaisScreen: React.FC = () => {
     setEditingCompanyId(null);
     setCompName('');
     setCompCnpj('');
-    setCompNiche('outro');
+    const defaultSeg = segments[0] || { id: 'clinica_estetica', hasScheduling: true };
+    setCompNiche(defaultSeg.id);
+    setCompHasScheduling(Boolean(defaultSeg.hasScheduling ?? true));
     setCompPlan('profissional');
     setCompStatus('ativo');
     setCompPrice(297);
@@ -297,7 +404,14 @@ export const RedesSociaisScreen: React.FC = () => {
     setEditingCompanyId(comp.id);
     setCompName(comp.name);
     setCompCnpj(comp.cnpj || '');
-    setCompNiche(comp.niche || 'outro');
+    const targetNiche = comp.niche || 'outro';
+    setCompNiche(targetNiche);
+    const seg = segments.find((s) => s.id === targetNiche);
+    setCompHasScheduling(
+      typeof comp.hasScheduling === 'boolean'
+        ? comp.hasScheduling
+        : Boolean(seg?.hasScheduling)
+    );
     setCompPlan(comp.plan || 'profissional');
     setCompStatus(comp.status || 'ativo');
     setCompPrice(comp.monthlyPrice ?? PLAN_LABELS[comp.plan || 'profissional'].defaultPrice);
@@ -339,6 +453,7 @@ export const RedesSociaisScreen: React.FC = () => {
       name: compName.trim(),
       cnpj: compCnpj.trim(),
       niche: compNiche,
+      hasScheduling: compHasScheduling,
       plan: compPlan,
       status: compStatus,
       monthlyPrice: Number(compPrice) || 0,
@@ -351,6 +466,7 @@ export const RedesSociaisScreen: React.FC = () => {
     setSavingCompany(false);
 
     if (res.ok) {
+      void loadSegments();
       setCompanyModalOpen(false);
       logAudit(
         editingCompanyId
@@ -756,6 +872,13 @@ export const RedesSociaisScreen: React.FC = () => {
                           >
                             Plano {planMeta.label}
                           </span>
+
+                          {(comp.hasScheduling || isSegmentLinkedToScheduling(comp.niche)) && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-sky-50 text-sky-700 border border-sky-200">
+                              <Calendar className="w-3.5 h-3.5" />
+                              Agendamento Ativo (08:00–18:00)
+                            </span>
+                          )}
                         </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 pt-1 text-xs">
@@ -1308,7 +1431,7 @@ export const RedesSociaisScreen: React.FC = () => {
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="block text-xs font-semibold text-slate-700">
-                        Segmento / Nicho
+                        Categoria / Segmento
                       </label>
                       <button
                         type="button"
@@ -1316,17 +1439,17 @@ export const RedesSociaisScreen: React.FC = () => {
                         className="text-[11px] font-semibold text-[#6D28D9] hover:underline inline-flex items-center gap-0.5"
                       >
                         <Plus className="w-3 h-3" />
-                        Novo segmento
+                        Nova categoria
                       </button>
                     </div>
                     <select
                       value={compNiche}
-                      onChange={(e) => setCompNiche(e.target.value as NicheType)}
+                      onChange={(e) => handleSelectCompanyNiche(e.target.value as NicheType)}
                       className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
                     >
                       {segments.map((seg) => (
                         <option key={seg.id} value={seg.id}>
-                          {seg.label}
+                          {seg.label} {seg.hasScheduling ? '• (Com Agendamento)' : ''}
                         </option>
                       ))}
                       {!segments.some((s) => s.id === compNiche) && compNiche && (
@@ -1335,24 +1458,105 @@ export const RedesSociaisScreen: React.FC = () => {
                     </select>
 
                     {inlineNewSegmentOpen && (
-                      <div className="mt-2 flex items-center gap-1.5">
-                        <input
-                          type="text"
-                          value={inlineNewSegmentLabel}
-                          onChange={(e) => setInlineNewSegmentLabel(e.target.value)}
-                          placeholder="Ex: Clínica Odontológica, Contabilidade..."
-                          className="flex-1 rounded-lg border border-purple-300 px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25"
-                        />
-                        <button
-                          type="button"
-                          disabled={savingSegment}
-                          onClick={() => void handleCreateSegment(inlineNewSegmentLabel, true)}
-                          className="px-3 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold shrink-0"
-                        >
-                          Salvar
-                        </button>
+                      <div className="mt-2 p-2.5 rounded-xl bg-purple-50/70 border border-purple-200 space-y-2">
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={inlineNewSegmentLabel}
+                            onChange={(e) => setInlineNewSegmentLabel(e.target.value)}
+                            placeholder="Ex: Clínica de Estética, Barbearia, Academia..."
+                            className="flex-1 rounded-lg border border-purple-300 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25"
+                          />
+                          <button
+                            type="button"
+                            disabled={savingSegment}
+                            onClick={() =>
+                              void handleCreateSegment(
+                                inlineNewSegmentLabel,
+                                true,
+                                inlineNewSegmentHasScheduling
+                              )
+                            }
+                            className="px-3 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold shrink-0"
+                          >
+                            Salvar
+                          </button>
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-slate-700">
+                          <span className="font-semibold">
+                            Esta nova categoria trabalha com agendamento?
+                          </span>
+                          <div className="inline-flex rounded-lg border border-purple-200 bg-white p-0.5 font-semibold">
+                            <button
+                              type="button"
+                              onClick={() => setInlineNewSegmentHasScheduling(true)}
+                              className={`px-2 py-0.5 rounded-md ${
+                                inlineNewSegmentHasScheduling
+                                  ? 'bg-[#6D28D9] text-white'
+                                  : 'text-slate-600'
+                              }`}
+                            >
+                              Sim
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setInlineNewSegmentHasScheduling(false)}
+                              className={`px-2 py-0.5 rounded-md ${
+                                !inlineNewSegmentHasScheduling
+                                  ? 'bg-slate-700 text-white'
+                                  : 'text-slate-600'
+                              }`}
+                            >
+                              Não
+                            </button>
+                          </div>
+                        </div>
                       </div>
                     )}
+                  </div>
+
+                  {/* Pergunta: Vai trabalhar com agendamento? (Vincula automaticamente a categoria) */}
+                  <div className="sm:col-span-2 rounded-xl border border-sky-200 bg-sky-50/70 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-sky-100 text-sky-700 flex items-center justify-center shrink-0 mt-0.5">
+                        <Calendar className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <div className="text-xs font-bold text-slate-900">
+                          Vai trabalhar com agendamento por dia e horário?
+                        </div>
+                        <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
+                          Ao clicar em <strong>Sim</strong>, a categoria{' '}
+                          <strong>{getSegmentLabel(compNiche)}</strong> já fica vinculada automaticamente ao sistema de Agendamento (padrão <strong>08:00 às 18:00</strong>, com dias e horários personalizáveis).
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="inline-flex rounded-xl border border-sky-200 bg-white p-1 text-xs font-bold shrink-0 self-start sm:self-center">
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleCompanySchedulingChoice(true)}
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg transition-colors ${
+                          compHasScheduling
+                            ? 'bg-sky-600 text-white shadow-2xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        Sim (Vincular Agendamento)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleCompanySchedulingChoice(false)}
+                        className={`px-3.5 py-1.5 rounded-lg transition-colors ${
+                          !compHasScheduling
+                            ? 'bg-slate-800 text-white shadow-2xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Não
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1597,29 +1801,62 @@ export const RedesSociaisScreen: React.FC = () => {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                void handleCreateSegment(newSegmentLabel, false);
+                void handleCreateSegment(newSegmentLabel, false, newSegmentHasScheduling);
               }}
-              className="flex items-center gap-2"
+              className="space-y-2.5 bg-slate-50 p-3 rounded-xl border border-slate-200"
             >
-              <input
-                type="text"
-                value={newSegmentLabel}
-                onChange={(e) => setNewSegmentLabel(e.target.value)}
-                placeholder="Ex: Clínica / Saúde, Imobiliária, Contabilidade, Advocacia..."
-                className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
-              />
-              <button
-                type="submit"
-                disabled={savingSegment}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 text-white text-xs sm:text-sm font-semibold shrink-0"
-              >
-                {savingSegment ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Plus className="w-4 h-4" />
-                )}
-                Adicionar
-              </button>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={newSegmentLabel}
+                  onChange={(e) => setNewSegmentLabel(e.target.value)}
+                  placeholder="Ex: Clínica de Estética, Academia, Salão de Beleza, Barbearia..."
+                  className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
+                />
+                <button
+                  type="submit"
+                  disabled={savingSegment}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 text-white text-xs sm:text-sm font-semibold shrink-0"
+                >
+                  {savingSegment ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Plus className="w-4 h-4" />
+                  )}
+                  Adicionar
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between text-xs text-slate-700 pt-1">
+                <span className="font-semibold flex items-center gap-1.5">
+                  <Calendar className="w-3.5 h-3.5 text-sky-600" />
+                  Vai trabalhar com agendamento (08:00 às 18:00)?
+                </span>
+                <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setNewSegmentHasScheduling(true)}
+                    className={`px-2.5 py-1 rounded-md text-xs ${
+                      newSegmentHasScheduling
+                        ? 'bg-sky-600 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Sim (Vincular Agendamento)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewSegmentHasScheduling(false)}
+                    className={`px-2.5 py-1 rounded-md text-xs ${
+                      !newSegmentHasScheduling
+                        ? 'bg-slate-800 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Não
+                  </button>
+                </div>
+              </div>
             </form>
 
             <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl">
@@ -1628,22 +1865,48 @@ export const RedesSociaisScreen: React.FC = () => {
                 return (
                   <div
                     key={seg.id}
-                    className="flex items-center justify-between px-3.5 py-2.5 text-xs hover:bg-slate-50"
+                    className="flex items-center justify-between px-3.5 py-2.5 text-xs hover:bg-slate-50 gap-2"
                   >
-                    <div>
-                      <div className="font-semibold text-slate-800">{seg.label}</div>
+                    <div className="min-w-0">
+                      <div className="font-semibold text-slate-800 flex items-center gap-2 flex-wrap">
+                        <span>{seg.label}</span>
+                        {seg.hasScheduling ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-sky-50 text-sky-700 border border-sky-200">
+                            <Clock className="w-3 h-3" />
+                            Vinculado ao Agendamento
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-slate-100 text-slate-500">
+                            Sem agendamento
+                          </span>
+                        )}
+                      </div>
                       <div className="font-mono text-[10px] text-slate-400">ID: {seg.id}</div>
                     </div>
-                    {!isProtected && (
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
-                        onClick={() => void handleDeleteSegment(seg.id)}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors"
-                        title="Remover segmento"
+                        onClick={() => void handleToggleSegmentScheduling(seg)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                          seg.hasScheduling
+                            ? 'border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100'
+                            : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                        }`}
+                        title="Ativar ou desativar vínculo com Agendamento"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        {seg.hasScheduling ? 'Agendamento: SIM' : 'Agendamento: NÃO'}
                       </button>
-                    )}
+                      {!isProtected && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteSegment(seg.id)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors"
+                          title="Remover segmento"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })}

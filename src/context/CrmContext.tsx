@@ -259,6 +259,7 @@ interface CrmContextValue {
     name: string;
     cnpj: string;
     niche: CompanyNiche;
+    hasScheduling?: boolean;
     status: SaasCompanyStatus;
     plan: SaasPlanId;
     monthlyPrice: number;
@@ -1181,6 +1182,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     name: string;
     cnpj: string;
     niche: CompanyNiche;
+    hasScheduling?: boolean;
     status: SaasCompanyStatus;
     plan: SaasPlanId;
     monthlyPrice: number;
@@ -1327,6 +1329,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     | 'cnpj'
     | 'logoUrl'
     | 'niche'
+    | 'hasScheduling'
+    | 'schedulingConfig'
     | 'businessHours'
     | 'chatbot'
     | 'settings'
@@ -1353,6 +1357,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       cnpj: comp.cnpj,
       logoUrl: safeLogo,
       niche: comp.niche,
+      hasScheduling: comp.hasScheduling,
+      schedulingConfig: comp.schedulingConfig,
       businessHours: comp.businessHours,
       chatbot: comp.chatbot,
       settings: comp.settings,
@@ -1403,6 +1409,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     JSON.stringify({
       contacts: comp.contacts,
       conversations: comp.conversations,
+      appointments: comp.appointments,
       deals: comp.deals,
       followups: comp.followups,
       invoices: comp.invoices,
@@ -1537,6 +1544,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         cnpj: remoteConfig.cnpj !== undefined ? remoteConfig.cnpj : prev.cnpj,
         logoUrl: remoteConfig.logoUrl !== undefined ? remoteConfig.logoUrl : prev.logoUrl,
         niche: remoteConfig.niche ?? prev.niche,
+        hasScheduling:
+          remoteConfig.hasScheduling !== undefined
+            ? remoteConfig.hasScheduling
+            : prev.hasScheduling,
+        schedulingConfig: remoteConfig.schedulingConfig ?? prev.schedulingConfig,
         businessHours: remoteConfig.businessHours ?? prev.businessHours,
         chatbot: remoteConfig.chatbot ?? prev.chatbot,
         settings: remoteConfig.settings
@@ -1733,6 +1745,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : [...remoteUsers, ...localUsers],
         contacts: Array.from(contactMap.values()),
         conversations: Array.from(convMap.values()),
+        appointments: Array.isArray(remoteCompany.appointments)
+          ? remoteCompany.appointments
+          : prev.appointments || [],
         businessHours: preserveAuthoritativeConfig
           ? prev.businessHours
           : remoteCompany.businessHours || prev.businessHours || INITIAL_COMPANY.businessHours,

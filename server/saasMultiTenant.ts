@@ -12,11 +12,14 @@ import type {
   SaasCompanyStatus,
   SaasCompanySummary,
   SaasPlanId,
+  SaasSegmentItem,
+  SectionId,
   TeamUser,
 } from '../src/types/crm.ts';
 import {
   DEFAULT_CLOSING_REASONS,
   DEFAULT_MASTER_SECTIONS,
+  DEFAULT_SCHEDULING_CONFIG,
 } from '../src/types/crm.ts';
 import {
   hasPostgresConfig,
@@ -358,6 +361,7 @@ export function getSeedWorkspaceForCompanySummary(
     name: summary.name,
     cnpj: summary.cnpj || '',
     niche: summary.niche || 'outro',
+    hasScheduling: summary.hasScheduling,
     status: summary.status || 'ativo',
     plan: summary.plan || 'profissional',
     monthlyPrice: summary.monthlyPrice ?? 297,
@@ -453,11 +457,20 @@ export async function saveSaasRegistry(
   }
 }
 
+const SCHEDULING_DEFAULT_NICHES = new Set([
+  'clinica_estetica',
+  'academia',
+  'salao_beleza',
+  'barbearia',
+  'profissionais_agendamento',
+]);
+
 export function buildNewTenantWorkspace(params: {
   id: string;
   name: string;
   cnpj: string;
   niche: CompanyNiche;
+  hasScheduling?: boolean;
   status: SaasCompanyStatus;
   plan: SaasPlanId;
   monthlyPrice: number;
@@ -467,6 +480,11 @@ export function buildNewTenantWorkspace(params: {
   masterEmail: string;
   masterPassword: string;
 }): CompanyWorkspace {
+  const effectiveHasScheduling =
+    typeof params.hasScheduling === 'boolean'
+      ? params.hasScheduling
+      : SCHEDULING_DEFAULT_NICHES.has(params.niche);
+
   const initials =
     params.masterName
       .trim()
@@ -501,7 +519,7 @@ export function buildNewTenantWorkspace(params: {
 
   // Filter out 'redes_sociais' from normal client company master sections so only the SaaS Super Admin sees the global SaaS admin panel by default
   const clientMasterSections = DEFAULT_MASTER_SECTIONS.filter(
-    (s) => s !== 'redes_sociais'
+    (s) => s !== 'redes_sociais' && (effectiveHasScheduling || s !== 'agendamentos')
   );
 
   const masterUser: TeamUser = {
@@ -517,6 +535,10 @@ export function buildNewTenantWorkspace(params: {
     allowedSections: clientMasterSections,
   };
 
+  const disabledSections: SectionId[] = effectiveHasScheduling
+    ? ['redes_sociais']
+    : ['redes_sociais', 'agendamentos'];
+
   return {
     ...INITIAL_COMPANY,
     id: params.id,
@@ -524,6 +546,12 @@ export function buildNewTenantWorkspace(params: {
     cnpj: params.cnpj.trim(),
     logoUrl: undefined,
     niche: params.niche,
+    hasScheduling: effectiveHasScheduling,
+    schedulingConfig: {
+      ...DEFAULT_SCHEDULING_CONFIG,
+      enabled: effectiveHasScheduling,
+    },
+    appointments: [],
     whatsapp: {
       status: 'desconectado',
       number: '',
@@ -619,7 +647,7 @@ export function buildNewTenantWorkspace(params: {
     ],
     closingReasons: DEFAULT_CLOSING_REASONS,
     contactsResetEpoch: 3,
-    disabledSections: ['redes_sociais'],
+    disabledSections,
     saasStatus: params.status,
     saasPlan: params.plan,
     saasMonthlyPrice: params.monthlyPrice,
@@ -641,10 +669,94 @@ export function registerSaasRoutes(
   },
   cleanupWaForCompany: (companyId: string) => Promise<void>
 ): void {
+  // --- Custom SaaS Segments / Niches Registry ---
+  const SAAS_SEGMENTS_PG_KEY = 'saas_segments_registry';
+  const DEFAULT_SEGMENTS: SaasSegmentItem[] = [
+    { id: 'clinica_estetica', label: 'Clínica de Estética', hasScheduling: true },
+    { id: 'academia', label: 'Academia / Studio', hasScheduling: true },
+    { id: 'salao_beleza', label: 'Salão de Beleza', hasScheduling: true },
+    { id: 'barbearia', label: 'Barbearia', hasScheduling: true },
+    {
+      id: 'profissionais_agendamento',
+      label: 'Profissionais / Consultório (Com Agendamento)',
+      hasScheduling: true,
+    },
+    { id: 'controle_de_pragas', label: 'Controle de Pragas / Serviços', hasScheduling: false },
+    { id: 'madeireira', label: 'Madeireira / Materiais', hasScheduling: false },
+    { id: 'supermercado', label: 'Supermercado / Varejo', hasScheduling: false },
+    { id: 'outro', label: 'Outro Segmento / Geral', hasScheduling: false },
+  ];
+
+  const mergeWithDefaultSegments = (loaded: SaasSegmentItem[]): SaasSegmentItem[] => {
+    const map = new Map<string, SaasSegmentItem>();
+    for (const def of DEFAULT_SEGMENTS) {
+      map.set(def.id, { ...def });
+    }
+    for (const item of loaded) {
+      if (!item || !item.id) continue;
+      const existing = map.get(item.id);
+      map.set(item.id, {
+        id: item.id,
+        label: item.label || existing?.label || item.id,
+        hasScheduling:
+          typeof item.hasScheduling === 'boolean'
+            ? item.hasScheduling
+            : existing?.hasScheduling ?? SCHEDULING_DEFAULT_NICHES.has(item.id),
+      });
+    }
+    return Array.from(map.values());
+  };
+
+  const loadSaasSegments = async (): Promise<SaasSegmentItem[]> => {
+    const filePath = path.join(dataBaseDir, 'saas_segments.json');
+    if (hasPostgresConfig()) {
+      await initPostgresStore();
+      if (isPostgresReady()) {
+        const rec = await pgGetRecord<SaasSegmentItem[]>(SAAS_SEGMENTS_PG_KEY);
+        if (rec && Array.isArray(rec.payload) && rec.payload.length > 0) {
+          return mergeWithDefaultSegments(rec.payload);
+        }
+      }
+    }
+    try {
+      if (fs.existsSync(filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return mergeWithDefaultSegments(parsed);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_SEGMENTS;
+  };
+
+  const saveSaasSegments = async (segments: SaasSegmentItem[]): Promise<void> => {
+    const filePath = path.join(dataBaseDir, 'saas_segments.json');
+    try {
+      fs.mkdirSync(dataBaseDir, { recursive: true });
+      fs.writeFileSync(filePath, JSON.stringify(segments, null, 2), 'utf-8');
+    } catch {
+      // ignore
+    }
+    if (hasPostgresConfig()) {
+      await initPostgresStore();
+      if (isPostgresReady()) {
+        await pgSetRecord(SAAS_SEGMENTS_PG_KEY, segments);
+      }
+    }
+  };
+
   // List all SaaS tenant companies enriched with live workspace & WhatsApp info
   app.get('/api/saas/companies', async (_req: Request, res: Response) => {
     try {
-      const registry = await loadSaasRegistry(dataBaseDir);
+      const [registry, segments] = await Promise.all([
+        loadSaasRegistry(dataBaseDir),
+        loadSaasSegments(),
+      ]);
+      const segmentSchedMap = new Map<string, boolean>(
+        segments.map((s) => [s.id, Boolean(s.hasScheduling)])
+      );
       const enriched: SaasCompanySummary[] = [];
 
       for (const item of registry) {
@@ -658,12 +770,20 @@ export function registerSaasRoutes(
         const master =
           users.find((u) => u.role === 'master') || users[0] || null;
         const waInfo = getWaSummaryForCompany(item.id);
+        const effectiveNiche = (ws?.niche as CompanyNiche) || item.niche || 'outro';
+        const effectiveHasScheduling =
+          typeof ws?.hasScheduling === 'boolean'
+            ? ws.hasScheduling
+            : typeof item.hasScheduling === 'boolean'
+            ? item.hasScheduling
+            : segmentSchedMap.get(effectiveNiche) ?? false;
 
         enriched.push({
           ...item,
           name: (ws?.name && String(ws.name).trim()) || item.name,
           cnpj: (ws?.cnpj && String(ws.cnpj).trim()) || item.cnpj,
-          niche: (ws?.niche as CompanyNiche) || item.niche || 'outro',
+          niche: effectiveNiche,
+          hasScheduling: effectiveHasScheduling,
           usersCount: users.length > 0 ? users.length : item.usersCount || 1,
           masterName: master?.name || item.masterName,
           masterEmail: master?.email || item.masterEmail,
@@ -690,6 +810,7 @@ export function registerSaasRoutes(
           name?: string;
           cnpj?: string;
           niche?: CompanyNiche;
+          hasScheduling?: boolean;
           status?: SaasCompanyStatus;
           plan?: SaasPlanId;
           monthlyPrice?: number;
@@ -706,6 +827,28 @@ export function registerSaasRoutes(
         const masterEmail = (body?.masterEmail || '').trim().toLowerCase();
         const masterPassword = (body?.masterPassword || '').trim();
         const niche: CompanyNiche = body?.niche || 'outro';
+
+        // Load segments and check/update scheduling linkage for this category
+        const currentSegments = await loadSaasSegments();
+        const segIdx = currentSegments.findIndex((s) => s.id === niche);
+        const hasScheduling: boolean =
+          typeof body?.hasScheduling === 'boolean'
+            ? body.hasScheduling
+            : segIdx >= 0
+            ? Boolean(currentSegments[segIdx].hasScheduling)
+            : SCHEDULING_DEFAULT_NICHES.has(niche);
+
+        // If user answered "Sim" (or explicitly toggled hasScheduling) when registering the company, link this category automatically to scheduling!
+        if (typeof body?.hasScheduling === 'boolean' && segIdx >= 0) {
+          if (currentSegments[segIdx].hasScheduling !== body.hasScheduling) {
+            currentSegments[segIdx] = {
+              ...currentSegments[segIdx],
+              hasScheduling: body.hasScheduling,
+            };
+            await saveSaasSegments(currentSegments);
+          }
+        }
+
         const status: SaasCompanyStatus =
           body?.status === 'bloqueado' ? 'bloqueado' : 'ativo';
         const plan: SaasPlanId =
@@ -804,11 +947,27 @@ export function registerSaasRoutes(
                     : nextUsers[masterIdx].password,
               };
             }
+
+            const prevDisabled = Array.isArray(baseWs.disabledSections)
+              ? baseWs.disabledSections.filter((s) => s !== 'agendamentos')
+              : companyId === DEFAULT_COMPANY_ID
+              ? []
+              : (['redes_sociais'] as SectionId[]);
+            const nextDisabled: SectionId[] = hasScheduling
+              ? prevDisabled
+              : Array.from(new Set([...prevDisabled, 'agendamentos' as SectionId]));
+
             updatedWs = {
               ...baseWs,
               name,
               cnpj,
               niche,
+              hasScheduling,
+              schedulingConfig: baseWs.schedulingConfig
+                ? { ...baseWs.schedulingConfig, enabled: hasScheduling }
+                : { ...DEFAULT_SCHEDULING_CONFIG, enabled: hasScheduling },
+              appointments: Array.isArray(baseWs.appointments) ? baseWs.appointments : [],
+              disabledSections: nextDisabled,
               users: nextUsers,
               saasStatus: status,
               saasPlan: plan,
@@ -830,6 +989,7 @@ export function registerSaasRoutes(
             name,
             cnpj,
             niche,
+            hasScheduling,
             status,
             plan,
             monthlyPrice,
@@ -846,6 +1006,7 @@ export function registerSaasRoutes(
             ok: true,
             company: updatedSummary,
             workspace: updatedWs,
+            segments: currentSegments,
           });
           return;
         }
@@ -857,6 +1018,7 @@ export function registerSaasRoutes(
           name,
           cnpj,
           niche,
+          hasScheduling,
           status,
           plan,
           monthlyPrice,
@@ -878,6 +1040,7 @@ export function registerSaasRoutes(
           name,
           cnpj,
           niche,
+          hasScheduling,
           status,
           plan,
           monthlyPrice,
@@ -898,6 +1061,7 @@ export function registerSaasRoutes(
           ok: true,
           company: newSummary,
           workspace: newWorkspace,
+          segments: currentSegments,
         });
       } catch (err) {
         console.error('[SaaS] Error creating/updating company:', err);
@@ -1109,59 +1273,6 @@ export function registerSaasRoutes(
     }
   });
 
-  // --- Custom SaaS Segments / Niches Registry ---
-  const SAAS_SEGMENTS_PG_KEY = 'saas_segments_registry';
-  const DEFAULT_SEGMENTS: Array<{ id: string; label: string }> = [
-    { id: 'controle_de_pragas', label: 'Controle de Pragas / Serviços' },
-    { id: 'madeireira', label: 'Madeireira / Materiais' },
-    { id: 'supermercado', label: 'Supermercado / Varejo' },
-    { id: 'outro', label: 'Outro Segmento / Geral' },
-  ];
-
-  const loadSaasSegments = async (): Promise<Array<{ id: string; label: string }>> => {
-    const filePath = path.join(dataBaseDir, 'saas_segments.json');
-    if (hasPostgresConfig()) {
-      await initPostgresStore();
-      if (isPostgresReady()) {
-        const rec = await pgGetRecord<Array<{ id: string; label: string }>>(
-          SAAS_SEGMENTS_PG_KEY
-        );
-        if (rec && Array.isArray(rec.payload) && rec.payload.length > 0) {
-          return rec.payload;
-        }
-      }
-    }
-    try {
-      if (fs.existsSync(filePath)) {
-        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return DEFAULT_SEGMENTS;
-  };
-
-  const saveSaasSegments = async (
-    segments: Array<{ id: string; label: string }>
-  ): Promise<void> => {
-    const filePath = path.join(dataBaseDir, 'saas_segments.json');
-    try {
-      fs.mkdirSync(dataBaseDir, { recursive: true });
-      fs.writeFileSync(filePath, JSON.stringify(segments, null, 2), 'utf-8');
-    } catch {
-      // ignore
-    }
-    if (hasPostgresConfig()) {
-      await initPostgresStore();
-      if (isPostgresReady()) {
-        await pgSetRecord(SAAS_SEGMENTS_PG_KEY, segments);
-      }
-    }
-  };
-
   app.get('/api/saas/segments', async (_req: Request, res: Response) => {
     try {
       const segments = await loadSaasSegments();
@@ -1176,7 +1287,9 @@ export function registerSaasRoutes(
     requireSameOriginClient,
     async (req: Request, res: Response) => {
       try {
-        const body = req.body as { label?: string; id?: string } | undefined;
+        const body = req.body as
+          | { label?: string; id?: string; hasScheduling?: boolean }
+          | undefined;
         const label = (body?.label || '').trim();
         if (!label) {
           res.status(400).json({ ok: false, error: 'Informe o nome do segmento.' });
@@ -1194,13 +1307,27 @@ export function registerSaasRoutes(
         const existingIdx = current.findIndex(
           (s) => s.id === rawId || s.label.toLowerCase() === label.toLowerCase()
         );
+        const hasScheduling =
+          typeof body?.hasScheduling === 'boolean'
+            ? body.hasScheduling
+            : existingIdx >= 0
+            ? Boolean(current[existingIdx].hasScheduling)
+            : false;
+
+        let savedSeg: SaasSegmentItem;
         if (existingIdx >= 0) {
-          current[existingIdx] = { id: current[existingIdx].id, label };
+          savedSeg = {
+            id: current[existingIdx].id,
+            label,
+            hasScheduling,
+          };
+          current[existingIdx] = savedSeg;
         } else {
-          current.push({ id: rawId, label });
+          savedSeg = { id: rawId, label, hasScheduling };
+          current.push(savedSeg);
         }
         await saveSaasSegments(current);
-        res.json({ ok: true, segments: current, created: { id: rawId, label } });
+        res.json({ ok: true, segments: current, created: savedSeg });
       } catch {
         res.status(500).json({ ok: false, error: 'Erro ao salvar segmento.' });
       }

@@ -16,6 +16,36 @@ export const NICHE_META: Record<
   CompanyNiche,
   { label: string; fieldLabel: string; propertyLabel: string; placeholder: string }
 > = {
+  clinica_estetica: {
+    label: 'Clínica de Estética',
+    fieldLabel: 'Procedimento / Tratamento',
+    propertyLabel: 'Área / Protocolo',
+    placeholder: 'Ex.: Limpeza de pele, drenagem linfática, botox',
+  },
+  academia: {
+    label: 'Academia / Studio',
+    fieldLabel: 'Modalidade / Treino',
+    propertyLabel: 'Plano / Objetivo',
+    placeholder: 'Ex.: Musculação, avaliação física, pilates',
+  },
+  salao_beleza: {
+    label: 'Salão de Beleza',
+    fieldLabel: 'Serviço desejado',
+    propertyLabel: 'Preferência / Profissional',
+    placeholder: 'Ex.: Corte e escova, mechas, manicure',
+  },
+  barbearia: {
+    label: 'Barbearia',
+    fieldLabel: 'Corte / Barba',
+    propertyLabel: 'Barbeiro / Estilo',
+    placeholder: 'Ex.: Combo corte + barba, degradê, sobrancelha',
+  },
+  profissionais_agendamento: {
+    label: 'Profissionais / Consultório',
+    fieldLabel: 'Especialidade / Consulta',
+    propertyLabel: 'Convênio / Particular',
+    placeholder: 'Ex.: Consulta inicial, retorno, procedimento',
+  },
   controle_de_pragas: {
     label: 'Controle de pragas',
     fieldLabel: 'Praga relatada',

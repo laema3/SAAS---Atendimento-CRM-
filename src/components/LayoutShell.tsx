@@ -4,6 +4,7 @@ import {
   BarChart3,
   Bell,
   Bot,
+  Calendar,
   CalendarClock,
   CheckCheck,
   ChevronDown,
@@ -57,6 +58,13 @@ export const NAV_ITEMS: NavItemDef[] = [
     icon: MessageSquare,
     dotColor: '#16A34A',
     badgeBg: '#15803D',
+  },
+  {
+    id: 'agendamentos',
+    label: 'Agendamentos',
+    icon: Calendar,
+    dotColor: '#0EA5E9',
+    badgeBg: '#0369A1',
   },
   {
     id: 'chatbot',
