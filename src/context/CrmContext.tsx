@@ -921,12 +921,18 @@ function loadInitialState(): {
     const rawCfgBackup = localStorage.getItem(CONFIG_BACKUP_STORAGE_KEY);
     if (rawCfgBackup) {
       const parsedCfg = JSON.parse(rawCfgBackup) as {
+        companyId?: string;
         config?: Partial<CompanyWorkspace>;
         updatedAt?: number;
       };
       if (parsedCfg && parsedCfg.config && typeof parsedCfg.config === 'object') {
         const cfgTs = Number(parsedCfg.updatedAt) || 0;
-        if (!parsedCompany || cfgTs >= configUpdatedAt) {
+        const sameCompany =
+          !parsedCompany ||
+          !parsedCompany.id ||
+          !parsedCfg.companyId ||
+          parsedCfg.companyId === parsedCompany.id;
+        if (sameCompany && (!parsedCompany || cfgTs >= configUpdatedAt)) {
           parsedCompany = {
             ...(parsedCompany || INITIAL_COMPANY),
             ...parsedCfg.config,
@@ -1068,6 +1074,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       hasPendingLocalConfigEditRef.current = false;
       hasPendingLocalWorkspaceEditRef.current = false;
       isApplyingRemoteRef.current = true;
+      lastIncomingTsRef.current = 0;
+      seenIncomingIdsRef.current.clear();
+      lastAutoSyncedContactsCountRef.current = -1;
 
       setActiveCompany(nextComp);
       activeCompanyRef.current = nextComp;
@@ -1145,6 +1154,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         hasPendingLocalConfigEditRef.current = false;
         hasPendingLocalWorkspaceEditRef.current = false;
         isApplyingRemoteRef.current = true;
+        lastIncomingTsRef.current = 0;
+        seenIncomingIdsRef.current.clear();
+        lastAutoSyncedContactsCountRef.current = -1;
 
         setActiveCompany(targetWorkspace);
         activeCompanyRef.current = targetWorkspace;
@@ -1561,9 +1573,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const applyRemoteConfig = (
     remoteConfig: Partial<CompanyConfigPayload>,
     remoteTs: number,
-    isInitialLoad: boolean
+    isInitialLoad: boolean,
+    expectedCompanyId?: string
   ) => {
     if (!remoteConfig || typeof remoteConfig !== 'object') return;
+    if (expectedCompanyId && activeCompanyRef.current.id !== expectedCompanyId) return;
 
     const currentLocalComp = activeCompanyRef.current;
     const localIsCustomized = !isDefaultSeedConfig(currentLocalComp);
@@ -1604,9 +1618,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     setActiveCompany((prev) => {
+      if (expectedCompanyId && prev.id !== expectedCompanyId) return prev;
       const merged = upgradeToLSGuaratoWorkspace({
         ...prev,
         ...remoteConfig,
+        id: prev.id,
         name: remoteConfig.name ?? prev.name,
         cnpj: remoteConfig.cnpj !== undefined ? remoteConfig.cnpj : prev.cnpj,
         logoUrl: remoteConfig.logoUrl !== undefined ? remoteConfig.logoUrl : prev.logoUrl,
@@ -1671,10 +1687,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     isInitialLoad = false
   ) => {
     if (!remoteCompany || !remoteCompany.id) return;
+    if (activeCompanyRef.current.id !== remoteCompany.id) return;
+
+    const remoteIsAuthoritativeReset =
+      (remoteCompany.contactsResetEpoch || 0) >
+      (activeCompanyRef.current.contactsResetEpoch || 0);
 
     // Protect fresh local edits (e.g. saving CNPJ, logo, menu config) from being overwritten by an older poll/snapshot
     const msSinceLocalEdit = Date.now() - lastLocalMutationAtRef.current;
     if (
+      !remoteIsAuthoritativeReset &&
       !isInitialLoad &&
       hasLoadedRemoteRef.current &&
       msSinceLocalEdit < 4000 &&
@@ -1684,6 +1706,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     if (
+      !remoteIsAuthoritativeReset &&
       (source === 'server' || source === 'postgres') &&
       !isInitialLoad &&
       remoteTs > 0 &&
@@ -1692,6 +1715,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
     if (
+      !remoteIsAuthoritativeReset &&
       source === 'firestore' &&
       !isInitialLoad &&
       remoteTs > 0 &&
@@ -1731,101 +1755,117 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     setActiveCompany((prev) => {
+      if (prev.id !== remoteCompany.id) return prev;
+
+      const isAuthoritativeReset =
+        (remoteCompany.contactsResetEpoch || 0) > (prev.contactsResetEpoch || 0);
+
       const remoteUsers = Array.isArray(remoteCompany.users) ? remoteCompany.users : [];
       const localUsers = Array.isArray(prev.users) ? prev.users : [];
 
-      // Merge contacts so contacts created locally from incoming WhatsApp messages are never lost
       const remoteContacts = Array.isArray(remoteCompany.contacts) ? remoteCompany.contacts : [];
-      const localContacts = Array.isArray(prev.contacts) ? prev.contacts : [];
-      const contactMap = new Map<string, Contact>();
-      for (const c of remoteContacts) {
-        if (c && c.id) contactMap.set(c.id, c);
-      }
-      for (const lc of localContacts) {
-        if (!lc || !lc.id) continue;
-        if (!contactMap.has(lc.id)) {
-          contactMap.set(lc.id, lc);
-        }
-      }
-
-      // Merge conversations and union their messages so incoming WhatsApp messages on any PC are never overwritten
       const remoteConvs = Array.isArray(remoteCompany.conversations)
         ? remoteCompany.conversations
         : [];
-      const localConvs = Array.isArray(prev.conversations) ? prev.conversations : [];
-      const convMap = new Map<string, Conversation>();
-      for (const c of localConvs) {
-        if (c && c.id) convMap.set(c.id, c);
-      }
-      for (const rc of remoteConvs) {
-        if (!rc || !rc.id) continue;
-        const lc = convMap.get(rc.id);
-        if (!lc) {
-          convMap.set(rc.id, rc);
-        } else {
-          const msgIndexById = new Map<string, number>();
-          const mergedMsgs: Conversation['messages'] = [];
-          for (const m of [...(lc.messages || []), ...(rc.messages || [])]) {
-            if (!m || !m.id) continue;
-            const existingIdx = msgIndexById.get(m.id);
-            if (existingIdx !== undefined) {
-              const prevMsg = mergedMsgs[existingIdx];
-              if (
-                (!prevMsg.mediaUrl && m.mediaUrl) ||
-                (!prevMsg.fileName && m.fileName)
-              ) {
-                mergedMsgs[existingIdx] = {
-                  ...prevMsg,
-                  mediaUrl: prevMsg.mediaUrl || m.mediaUrl,
-                  fileName: prevMsg.fileName || m.fileName,
-                };
-              }
-              continue;
-            }
-            msgIndexById.set(m.id, mergedMsgs.length);
-            mergedMsgs.push(m);
-          }
-          mergedMsgs.sort((a, b) => {
-            const ta = parseMessageTimestampMs(a.timestamp, a.id);
-            const tb = parseMessageTimestampMs(b.timestamp, b.id);
-            return ta - tb;
-          });
-          const lastMsgObj = mergedMsgs[mergedMsgs.length - 1];
-          const preferRemoteMeta =
-            (rc.transfersCount || 0) >= (lc.transfersCount || 0);
-          const baseConv = preferRemoteMeta ? rc : lc;
-          convMap.set(rc.id, {
-            ...lc,
-            ...baseConv,
-            messages: mergedMsgs,
-            lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
-            lastMessageTime:
-              lastMsgObj?.timestamp || baseConv.lastMessageTime || lc.lastMessageTime,
-          });
+
+      let finalContacts: Contact[];
+      let finalConversations: Conversation[];
+
+      if (isAuthoritativeReset) {
+        // Server bumped contactsResetEpoch (e.g. tenant isolation reset): replace local cache authoritatively
+        finalContacts = remoteContacts;
+        finalConversations = remoteConvs;
+      } else {
+        // Merge contacts so contacts created locally from incoming WhatsApp messages are never lost
+        const localContacts = Array.isArray(prev.contacts) ? prev.contacts : [];
+        const contactMap = new Map<string, Contact>();
+        for (const c of remoteContacts) {
+          if (c && c.id) contactMap.set(c.id, c);
         }
+        for (const lc of localContacts) {
+          if (!lc || !lc.id) continue;
+          if (!contactMap.has(lc.id)) {
+            contactMap.set(lc.id, lc);
+          }
+        }
+        finalContacts = Array.from(contactMap.values());
+
+        // Merge conversations and union their messages so incoming WhatsApp messages on any PC are never overwritten
+        const localConvs = Array.isArray(prev.conversations) ? prev.conversations : [];
+        const convMap = new Map<string, Conversation>();
+        for (const c of localConvs) {
+          if (c && c.id) convMap.set(c.id, c);
+        }
+        for (const rc of remoteConvs) {
+          if (!rc || !rc.id) continue;
+          const lc = convMap.get(rc.id);
+          if (!lc) {
+            convMap.set(rc.id, rc);
+          } else {
+            const msgIndexById = new Map<string, number>();
+            const mergedMsgs: Conversation['messages'] = [];
+            for (const m of [...(lc.messages || []), ...(rc.messages || [])]) {
+              if (!m || !m.id) continue;
+              const existingIdx = msgIndexById.get(m.id);
+              if (existingIdx !== undefined) {
+                const prevMsg = mergedMsgs[existingIdx];
+                if (
+                  (!prevMsg.mediaUrl && m.mediaUrl) ||
+                  (!prevMsg.fileName && m.fileName)
+                ) {
+                  mergedMsgs[existingIdx] = {
+                    ...prevMsg,
+                    mediaUrl: prevMsg.mediaUrl || m.mediaUrl,
+                    fileName: prevMsg.fileName || m.fileName,
+                  };
+                }
+                continue;
+              }
+              msgIndexById.set(m.id, mergedMsgs.length);
+              mergedMsgs.push(m);
+            }
+            mergedMsgs.sort((a, b) => {
+              const ta = parseMessageTimestampMs(a.timestamp, a.id);
+              const tb = parseMessageTimestampMs(b.timestamp, b.id);
+              return ta - tb;
+            });
+            const lastMsgObj = mergedMsgs[mergedMsgs.length - 1];
+            const preferRemoteMeta =
+              (rc.transfersCount || 0) >= (lc.transfersCount || 0);
+            const baseConv = preferRemoteMeta ? rc : lc;
+            convMap.set(rc.id, {
+              ...lc,
+              ...baseConv,
+              messages: mergedMsgs,
+              lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
+              lastMessageTime:
+                lastMsgObj?.timestamp || baseConv.lastMessageTime || lc.lastMessageTime,
+            });
+          }
+        }
+        finalConversations = Array.from(convMap.values()).sort((a, b) => {
+          const ca = contactMap.get(a.contactId)?.createdAt;
+          const cb = contactMap.get(b.contactId)?.createdAt;
+          return (
+            getConversationLatestTimestampMs(b, cb) -
+            getConversationLatestTimestampMs(a, ca)
+          );
+        });
       }
 
       const configOverlay: Partial<CompanyWorkspace> = preserveAuthoritativeConfig
         ? extractCompanyConfig(prev)
         : {};
 
-      const sortedMergedConversations = Array.from(convMap.values()).sort((a, b) => {
-        const ca = contactMap.get(a.contactId)?.createdAt;
-        const cb = contactMap.get(b.contactId)?.createdAt;
-        return (
-          getConversationLatestTimestampMs(b, cb) -
-          getConversationLatestTimestampMs(a, ca)
-        );
-      });
-
       const nextWorkspace = upgradeToLSGuaratoWorkspace({
         ...remoteCompany,
         ...configOverlay,
+        id: prev.id,
         users: preserveAuthoritativeConfig
           ? prev.users
           : [...remoteUsers, ...localUsers],
-        contacts: Array.from(contactMap.values()),
-        conversations: sortedMergedConversations,
+        contacts: finalContacts,
+        conversations: finalConversations,
         appointments: Array.isArray(remoteCompany.appointments)
           ? remoteCompany.appointments
           : prev.appointments || [],
@@ -1975,8 +2015,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       })
         .then((r) => (r.ok ? r.json() : null))
         .then((res) => {
-          if (cancelled || !res) {
-            if (isInitial) attachFirestoreFallback();
+          if (cancelled || !res || activeCompanyRef.current.id !== cid) {
+            if (isInitial && !cancelled) attachFirestoreFallback();
             return;
           }
 
@@ -2006,7 +2046,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               applyRemoteWorkspace(res.workspace, remoteTs, 'postgres', isInitial);
             }
             if (res.config && typeof res.config === 'object') {
-              applyRemoteConfig(res.config, cfgTs, isInitial);
+              applyRemoteConfig(res.config, cfgTs, isInitial, cid);
             }
 
             hasLoadedFirestoreConfigRef.current = true;
@@ -2036,7 +2076,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             typeof res.config === 'object' &&
             cfgTs > lastAppliedConfigTsRef.current
           ) {
-            applyRemoteConfig(res.config, cfgTs, isInitial);
+            applyRemoteConfig(res.config, cfgTs, isInitial, cid);
           }
 
           // AUTO-RESTORE AFTER DEPLOY: If a fresh deploy wiped the server disk (remoteTs === 0) or this browser has newer customized settings, push this browser's saved settings back to the server immediately!
@@ -2239,6 +2279,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem(
         CONFIG_BACKUP_STORAGE_KEY,
         JSON.stringify({
+          companyId: activeCompany.id,
           config: extractCompanyConfig(activeCompany),
           updatedAt: cfgTs,
         })
@@ -2278,21 +2319,27 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [activeCompany, activeUserId, notifications]);
 
-  // Sync real Baileys connection status and incoming messages from backend
+  // Sync real Baileys connection status and incoming messages from backend (strictly isolated per activeCompany.id)
   useEffect(() => {
     let active = true;
+    const targetCid = activeCompany.id || 'laema';
+    setActiveWhatsAppCompanyId(targetCid);
+
     const syncBaileys = async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
+      if (!active || activeCompanyRef.current.id !== targetCid) return;
+      setActiveWhatsAppCompanyId(targetCid);
       try {
         const snapshot = await getWhatsAppStatus();
-        if (!active) return;
+        if (!active || activeCompanyRef.current.id !== targetCid) return;
 
         const isConnectedNow = snapshot.status === 'connected';
         setActiveCompany((prev) => {
+          if (prev.id !== targetCid) return prev;
           const nextStatus = isConnectedNow ? 'conectado' : 'desconectado';
-          const nextNumber = snapshot.phoneNumber || prev.whatsapp.number;
-          const nextDevice = snapshot.deviceLabel || prev.whatsapp.device;
-          const nextSync = snapshot.lastSync || prev.whatsapp.lastSync;
+          const nextNumber = isConnectedNow ? (snapshot.phoneNumber || prev.whatsapp.number) : '';
+          const nextDevice = isConnectedNow ? (snapshot.deviceLabel || prev.whatsapp.device) : '';
+          const nextSync = isConnectedNow ? (snapshot.lastSync || prev.whatsapp.lastSync) : '';
           if (
             prev.whatsapp.status === nextStatus &&
             prev.whatsapp.number === nextNumber &&
@@ -2327,10 +2374,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ) {
           lastAutoSyncedContactsCountRef.current = serverContactsCount;
           const fetched = await getWhatsAppContacts('', 600);
-          if (active && fetched.contacts.length > 0) {
+          if (active && activeCompanyRef.current.id === targetCid && fetched.contacts.length > 0) {
             hasPendingLocalWorkspaceEditRef.current = true;
             isApplyingRemoteRef.current = false;
             setActiveCompany((comp) => {
+              if (comp.id !== targetCid) return comp;
               const merged = mergeWhatsAppContactsIntoList(
                 comp.contacts,
                 fetched.contacts,
@@ -2348,7 +2396,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const incoming = await getIncomingWhatsAppMessages(
           lastIncomingTsRef.current
         );
-        if (!active || incoming.length === 0) return;
+        if (!active || activeCompanyRef.current.id !== targetCid || incoming.length === 0) return;
 
         for (const msg of incoming) {
           const effectiveQueueTs = msg.queuedAt || msg.timestamp;
@@ -2407,6 +2455,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           hasPendingLocalWorkspaceEditRef.current = true;
           isApplyingRemoteRef.current = false;
           setActiveCompany((comp) => {
+            if (comp.id !== targetCid) return comp;
             const existingIdx = comp.contacts.findIndex((c) => {
               if (c.whatsappJid && c.whatsappJid === replyJid) return true;
               const cDigits = c.phone.replace(/\D/g, '');
@@ -2909,7 +2958,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       active = false;
       window.clearInterval(intervalId);
     };
-  }, []);
+  }, [activeCompany.id]);
 
   // Poll Meta (Instagram Direct & Facebook Messenger) status and incoming messages
   useEffect(() => {

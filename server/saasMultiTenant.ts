@@ -80,31 +80,30 @@ export function getCompanyStoragePaths(
   dataBaseDir: string
 ): CompanyStoragePaths {
   const companyId = sanitizeCompanyId(rawCompanyId);
-  const isLaema = companyId === DEFAULT_COMPANY_ID;
-  const isLegacyUnprefixed = companyId === LS_GUARATO_COMPANY_ID && !isLaema;
+  // ONLY 'ls_guarato' (LS Guarato LTDA) uses the legacy unprefixed authDir/files/keys so its existing WhatsApp session & DB data stay 100% intact.
+  // 'laema' (primary SaaS admin) and ALL other companies ALWAYS use strictly isolated tenant directories and keys!
+  const isLegacyUnprefixed = companyId === LS_GUARATO_COMPANY_ID;
   return {
     companyId,
-    authDir: isLaema ? authBaseDir : (isLegacyUnprefixed ? authBaseDir : path.join(authBaseDir, 'tenants', companyId)),
-    contactsFile: isLaema
-      ? path.join(dataBaseDir, `contacts_${DEFAULT_COMPANY_ID}.json`)
-      : (isLegacyUnprefixed
+    authDir: isLegacyUnprefixed
+      ? authBaseDir
+      : path.join(authBaseDir, 'tenants', companyId),
+    contactsFile: isLegacyUnprefixed
       ? path.join(dataBaseDir, 'contacts.json')
-      : path.join(dataBaseDir, `contacts_${companyId}.json`)),
-    followupsFile: isLaema
-      ? path.join(dataBaseDir, `scheduled_followups_${DEFAULT_COMPANY_ID}.json`)
-      : (isLegacyUnprefixed
+      : path.join(dataBaseDir, `contacts_${companyId}.json`),
+    followupsFile: isLegacyUnprefixed
       ? path.join(dataBaseDir, 'scheduled_followups.json')
-      : path.join(dataBaseDir, `scheduled_followups_${companyId}.json`)),
-    workspaceFile: isLaema
-      ? path.join(dataBaseDir, `workspace_${DEFAULT_COMPANY_ID}.json`)
-      : (isLegacyUnprefixed
+      : path.join(dataBaseDir, `scheduled_followups_${companyId}.json`),
+    workspaceFile: isLegacyUnprefixed
       ? path.join(dataBaseDir, 'workspace.json')
-      : path.join(dataBaseDir, `workspace_${companyId}.json`)),
-    pgAuthKey: isLaema ? `wa_baileys_auth:${DEFAULT_COMPANY_ID}` : (isLegacyUnprefixed ? 'wa_baileys_auth' : `wa_baileys_auth:${companyId}`),
-    pgContactsKey: isLaema ? `wa_contacts:${DEFAULT_COMPANY_ID}` : (isLegacyUnprefixed ? 'wa_contacts' : `wa_contacts:${companyId}`),
-    pgFollowupsKey: isLaema ? `wa_followups:${DEFAULT_COMPANY_ID}` : (isLegacyUnprefixed ? 'wa_followups' : `wa_followups:${companyId}`),
-    pgWorkspaceKey: isLaema ? `company_workspace:${DEFAULT_COMPANY_ID}` : (isLegacyUnprefixed ? 'company_workspace' : `company_workspace:${companyId}`),
-    pgConfigKey: isLaema ? `company_config:${DEFAULT_COMPANY_ID}` : (isLegacyUnprefixed ? 'company_config' : `company_config:${companyId}`),
+      : path.join(dataBaseDir, `workspace_${companyId}.json`),
+    pgAuthKey: isLegacyUnprefixed ? 'wa_baileys_auth' : `wa_baileys_auth:${companyId}`,
+    pgContactsKey: isLegacyUnprefixed ? 'wa_contacts' : `wa_contacts:${companyId}`,
+    pgFollowupsKey: isLegacyUnprefixed ? 'wa_followups' : `wa_followups:${companyId}`,
+    pgWorkspaceKey: isLegacyUnprefixed
+      ? 'company_workspace'
+      : `company_workspace:${companyId}`,
+    pgConfigKey: isLegacyUnprefixed ? 'company_config' : `company_config:${companyId}`,
   };
 }
 

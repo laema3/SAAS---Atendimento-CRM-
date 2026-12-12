@@ -28,6 +28,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
+import { ContactAvatar } from '../components/ContactAvatar';
 import { NICHE_META } from '../data/seedData';
 import {
   ChannelType,
@@ -1760,18 +1761,16 @@ export const CaixaEntradaScreen: React.FC = () => {
                       : 'bg-transparent hover:bg-slate-50'
                   }`}
                 >
-                  <div
-                    className="w-10 h-10 rounded-full font-bold text-xs flex items-center justify-center text-white shrink-0 shadow-2xs overflow-hidden"
-                    style={{ backgroundColor: contact.avatarUrl ? 'transparent' : getContactAvatarBg(contact.name) }}
-                  >
-                    {contact.avatarUrl ? (
-                      <img src={contact.avatarUrl} alt={contact.name} className="w-full h-full object-cover rounded-full" />
-                    ) : contact.name && !contact.name.startsWith('+') && !/^\d+$/.test(contact.name.replace(/\D/g, '')) ? (
-                      getInitials(contact.name)
-                    ) : (
-                      <User className="w-4 h-4 text-white" />
-                    )}
-                  </div>
+                  <ContactAvatar
+                    companyId={activeCompany.id || 'laema'}
+                    name={contact.name}
+                    phone={contact.phone}
+                    jid={contact.whatsappJid}
+                    avatarUrl={contact.avatarUrl}
+                    whatsappConnected={activeCompany.whatsapp.status === 'conectado'}
+                    sizeClass="w-10 h-10"
+                    textSizeClass="text-xs"
+                  />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-1">
                       <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
@@ -1835,6 +1834,16 @@ export const CaixaEntradaScreen: React.FC = () => {
                   >
                     <ArrowLeft className="w-4 h-4" />
                   </button>
+                  <ContactAvatar
+                    companyId={activeCompany.id || 'laema'}
+                    name={activeContact.name}
+                    phone={activeContact.phone}
+                    jid={activeContact.whatsappJid}
+                    avatarUrl={activeContact.avatarUrl}
+                    whatsappConnected={activeCompany.whatsapp.status === 'conectado'}
+                    sizeClass="w-10 h-10"
+                    textSizeClass="text-xs"
+                  />
                   <div className="min-w-0">
                     <h2 className="text-sm sm:text-base font-bold text-slate-900 truncate">
                       {activeContact.name} · {maskPhoneForRole(
@@ -2694,6 +2703,32 @@ export const CaixaEntradaScreen: React.FC = () => {
                 <X className="w-4 h-4" />
               </button>
             )}
+          </div>
+
+          {/* Contact Avatar & Identity */}
+          <div className="flex items-center gap-3 pb-2 border-b border-slate-100">
+            <ContactAvatar
+              companyId={activeCompany.id || 'laema'}
+              name={activeContact.name}
+              phone={activeContact.phone}
+              jid={activeContact.whatsappJid}
+              avatarUrl={activeContact.avatarUrl}
+              whatsappConnected={activeCompany.whatsapp.status === 'conectado'}
+              sizeClass="w-12 h-12"
+              textSizeClass="text-sm"
+            />
+            <div className="min-w-0">
+              <div className="text-sm font-bold text-slate-900 truncate">
+                {activeContact.name}
+              </div>
+              <div className="text-xs text-slate-500 tabular-nums truncate">
+                {maskPhoneForRole(
+                  activeContact.phone,
+                  activeUser.role,
+                  activeCompany.settings.lgpdMaskPhone
+                )}
+              </div>
+            </div>
           </div>
 
           {/* Contact Fields matching screenshot */}

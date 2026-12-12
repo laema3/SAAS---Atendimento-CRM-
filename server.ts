@@ -22,6 +22,7 @@ import {
   hasPostgresConfig,
   initPostgresStore,
   isPostgresReady,
+  pgDeleteRecord,
   pgGetRecord,
   pgSetRecord,
 } from './server/postgresStore.ts';
@@ -36,6 +37,7 @@ import {
   registerSaasRoutes,
   sanitizeCompanyId,
   saveCompanyWorkspaceRecord,
+  saveSaasRegistry,
 } from './server/saasMultiTenant.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -2134,9 +2136,8 @@ async function getOrDownloadMessageMedia(
   if (!cleanId && !exactId) return null;
 
   const candidateIds = Array.from(new Set([exactId, cleanId, rawMsgId].filter(Boolean)));
-  const candidateCompanyIds = Array.from(
-    new Set([paths.companyId, DEFAULT_COMPANY_ID, 'ls_guarato', 'laema'].filter(Boolean))
-  );
+  // Strict multi-tenant isolation: ONLY look up media belonging to THIS company
+  const candidateCompanyIds = [paths.companyId];
 
   // 1. Check in-memory mediaDataUrlStore
   for (const cid of candidateIds) {
@@ -2674,6 +2675,112 @@ function gracefulCloseForDeploy(): void {
   closeActiveSocket();
 }
 
+const avatarCache = new Map<
+  string,
+  { buffer?: Buffer; contentType?: string; notFound?: boolean; fetchedAt: number }
+>();
+const AVATAR_FOUND_TTL_MS = 6 * 60 * 60 * 1000;
+const AVATAR_MISS_TTL_MS = 15 * 60 * 1000;
+const MAX_AVATAR_CACHE_ENTRIES = 500;
+
+async function getContactAvatarBuffer(
+  rawPhone: string,
+  rawJid?: string
+): Promise<{ buffer: Buffer; contentType: string } | null> {
+  if (!sock || state.status !== 'connected') return null;
+
+  const cleanJid = typeof rawJid === 'string' ? rawJid.trim() : '';
+  const digits = extractDigits(rawPhone || cleanJid);
+  const cacheKey = digits || cleanJid;
+  if (!cacheKey) return null;
+
+  const now = Date.now();
+  const cached = avatarCache.get(cacheKey);
+  if (cached) {
+    const ttl = cached.notFound ? AVATAR_MISS_TTL_MS : AVATAR_FOUND_TTL_MS;
+    if (now - cached.fetchedAt < ttl) {
+      if (cached.notFound || !cached.buffer) return null;
+      return {
+        buffer: cached.buffer,
+        contentType: cached.contentType || 'image/jpeg',
+      };
+    }
+  }
+
+  // Build ordered candidate JIDs (explicit JID, resolved LID -> PN, and Brazilian 12/13-digit variants)
+  const candidateJids = new Set<string>();
+  if (cleanJid && isValidTargetJid(cleanJid)) {
+    candidateJids.add(cleanJid);
+    if (cleanJid.endsWith('@lid')) {
+      const lidDigits = extractDigits(cleanJid);
+      const mappedPn = lidToPnMap.get(lidDigits);
+      if (mappedPn) {
+        candidateJids.add(`${mappedPn}@s.whatsapp.net`);
+      }
+    }
+  }
+  if (digits) {
+    const stored = contactsStore.get(digits);
+    if (stored?.jid && isValidTargetJid(stored.jid)) {
+      candidateJids.add(stored.jid);
+    }
+    for (const phoneCand of buildBrazilianPhoneCandidates(digits)) {
+      candidateJids.add(`${phoneCand}@s.whatsapp.net`);
+    }
+  }
+
+  let ppUrl: string | undefined;
+  for (const jidCandidate of candidateJids) {
+    try {
+      const url = await Promise.race<string | undefined>([
+        sock.profilePictureUrl(jidCandidate, 'preview').catch(() => undefined),
+        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 3500)),
+      ]);
+      if (url && /^https:\/\//i.test(url)) {
+        ppUrl = url;
+        break;
+      }
+    } catch {
+      // Try next candidate JID
+    }
+  }
+
+  if (!ppUrl) {
+    if (avatarCache.size >= MAX_AVATAR_CACHE_ENTRIES) {
+      const oldestKey = avatarCache.keys().next().value;
+      if (oldestKey) avatarCache.delete(oldestKey);
+    }
+    avatarCache.set(cacheKey, { notFound: true, fetchedAt: now });
+    return null;
+  }
+
+  try {
+    const resp = await fetch(ppUrl, {
+      signal: AbortSignal.timeout(5000),
+      headers: { 'User-Agent': 'WhatsApp/2.24' },
+    });
+    if (!resp.ok) {
+      avatarCache.set(cacheKey, { notFound: true, fetchedAt: now });
+      return null;
+    }
+    const contentType = resp.headers.get('content-type') || 'image/jpeg';
+    const arrBuf = await resp.arrayBuffer();
+    const buffer = Buffer.from(arrBuf);
+    if (buffer.length === 0) {
+      avatarCache.set(cacheKey, { notFound: true, fetchedAt: now });
+      return null;
+    }
+    if (avatarCache.size >= MAX_AVATAR_CACHE_ENTRIES) {
+      const oldestKey = avatarCache.keys().next().value;
+      if (oldestKey) avatarCache.delete(oldestKey);
+    }
+    avatarCache.set(cacheKey, { buffer, contentType, fetchedAt: now });
+    return { buffer, contentType };
+  } catch {
+    return null;
+  }
+}
+
   return {
     companyId: paths.companyId,
     paths,
@@ -2710,6 +2817,7 @@ function gracefulCloseForDeploy(): void {
     saveMessageMedia,
     getOrDownloadMessageMedia,
     getMediaDiagnostics,
+    getContactAvatarBuffer,
     refreshAntiBanDayCounters,
     checkAntiBanGate,
     recordAntiBanSend,
@@ -2778,8 +2886,118 @@ function requireSameOriginClient(
   next();
 }
 
+async function runLaemaTenantIsolationMigration(): Promise<void> {
+  const MIGRATION_KEY = 'laema_tenant_isolation_v3';
+  const markerFile = path.join(DATA_DIR, `${MIGRATION_KEY}.json`);
+  try {
+    if (isPostgresReady()) {
+      const pgMarker = await pgGetRecord<{ done?: boolean }>(MIGRATION_KEY);
+      if (pgMarker?.payload?.done) return;
+    } else if (fs.existsSync(markerFile)) {
+      return;
+    }
+
+    const laemaPaths = getCompanyStoragePaths(DEFAULT_COMPANY_ID, BASE_AUTH_DIR, DATA_DIR);
+
+    // 1. Clear ONLY LAEMA's leaked WhatsApp auth/contacts/followups (LS Guarato's unprefixed session & data stay 100% untouched!)
+    if (isPostgresReady()) {
+      await Promise.all([
+        pgDeleteRecord(laemaPaths.pgAuthKey),
+        pgDeleteRecord(laemaPaths.pgContactsKey),
+        pgDeleteRecord(laemaPaths.pgFollowupsKey),
+      ]);
+    }
+    try {
+      if (laemaPaths.authDir !== BASE_AUTH_DIR && fs.existsSync(laemaPaths.authDir)) {
+        fs.rmSync(laemaPaths.authDir, { recursive: true, force: true });
+      }
+      if (fs.existsSync(laemaPaths.contactsFile)) {
+        fs.rmSync(laemaPaths.contactsFile, { force: true });
+      }
+      if (fs.existsSync(laemaPaths.followupsFile)) {
+        fs.rmSync(laemaPaths.followupsFile, { force: true });
+      }
+    } catch {}
+
+    // 2. Preserve LAEMA's brand config (logoUrl, users, sectors, settings, chatbot) while clearing leaked LS Guarato conversations/contacts
+    const existingLaema = await loadCompanyWorkspaceRecord(
+      DEFAULT_COMPANY_ID,
+      BASE_AUTH_DIR,
+      DATA_DIR
+    );
+    const nowTs = Date.now();
+    if (existingLaema.workspace || existingLaema.config) {
+      const baseWs = (existingLaema.workspace || existingLaema.config || {}) as Record<string, unknown>;
+      const prevEpoch = Number(baseWs.contactsResetEpoch) || 3;
+      const cleanedWorkspace: Record<string, unknown> = {
+        ...baseWs,
+        id: DEFAULT_COMPANY_ID,
+        name: 'LAEMA - Soluções Digitais',
+        contacts: [],
+        conversations: [],
+        followups: [],
+        deals: [],
+        invoices: [],
+        dailyAttendances: [],
+        contactsResetEpoch: Math.max(prevEpoch + 1, 10),
+        whatsapp: {
+          status: 'desconectado',
+          number: '',
+          lastSync: '',
+          messagesToday: 0,
+          device: '',
+        },
+      };
+      await saveCompanyWorkspaceRecord(DEFAULT_COMPANY_ID, BASE_AUTH_DIR, DATA_DIR, {
+        workspace: cleanedWorkspace,
+        config: existingLaema.config
+          ? {
+              ...existingLaema.config,
+              name: 'LAEMA - Soluções Digitais',
+            }
+          : undefined,
+        updatedAt: nowTs,
+      });
+    }
+
+    // 3. Reset LAEMA's WhatsApp status in saas_companies_registry (keep LS Guarato intact!)
+    const registry = await loadSaasRegistry(DATA_DIR);
+    let registryChanged = false;
+    const updatedRegistry = registry.map((c) => {
+      if (c.id === DEFAULT_COMPANY_ID) {
+        if (c.whatsappStatus !== 'desconectado' || c.whatsappNumber) {
+          registryChanged = true;
+        }
+        return {
+          ...c,
+          name: 'LAEMA - Soluções Digitais',
+          whatsappStatus: 'desconectado' as const,
+          whatsappNumber: '',
+        };
+      }
+      return c;
+    });
+    if (registryChanged) {
+      await saveSaasRegistry(DATA_DIR, updatedRegistry);
+    }
+
+    // 4. Mark migration done so future LAEMA WhatsApp sessions & chats are never wiped
+    if (isPostgresReady()) {
+      await pgSetRecord(MIGRATION_KEY, { done: true, migratedAt: nowTs }, nowTs);
+    }
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.writeFileSync(markerFile, JSON.stringify({ done: true, migratedAt: nowTs }), 'utf8');
+    } catch {}
+    console.log('[SaaS Isolation] LAEMA tenant cleanly isolated from LS Guarato.');
+  } catch (err) {
+    console.error('[SaaS Isolation] Migration warning:', err);
+  }
+}
+
 async function bootstrap(): Promise<void> {
   await initPostgresStore();
+  await runLaemaTenantIsolationMigration();
   // Initialize default primary company tenant
   await getOrInitWaTenant(DEFAULT_COMPANY_ID);
 
@@ -3067,6 +3285,25 @@ async function bootstrap(): Promise<void> {
     const contacts = tenant.getSortedContactsList(qRaw, limitRaw);
     const total = tenant.getSortedContactsList('', 5000).length;
     res.json({ contacts, total });
+  });
+
+  app.get('/api/whatsapp/avatar', async (req: Request, res: Response) => {
+    const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+    const phone = typeof req.query.phone === 'string' ? req.query.phone.slice(0, 40) : '';
+    const jid = typeof req.query.jid === 'string' ? req.query.jid.slice(0, 80) : '';
+    if (!phone && !jid) {
+      res.status(204).end();
+      return;
+    }
+    const avatar = await tenant.getContactAvatarBuffer(phone, jid);
+    if (!avatar) {
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.status(204).end();
+      return;
+    }
+    res.setHeader('Content-Type', avatar.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(avatar.buffer);
   });
 
   app.post(

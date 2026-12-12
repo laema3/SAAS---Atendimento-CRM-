@@ -1,9 +1,10 @@
 import React, { useMemo, useState } from 'react';
-import { MessageSquare, Plus, RefreshCw, Search, Trash2, User, X } from 'lucide-react';
+import { MessageSquare, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
+import { ContactAvatar } from '../components/ContactAvatar';
 import { useCrm } from '../context/CrmContext';
 import { NICHE_META } from '../data/seedData';
 import { Contact } from '../types/crm';
-import { getInitials, maskPhoneForRole } from '../utils/crmHelpers';
+import { maskPhoneForRole } from '../utils/crmHelpers';
 
 export const ContatosScreen: React.FC = () => {
   const {
@@ -287,17 +288,16 @@ export const ContatosScreen: React.FC = () => {
                     >
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-3">
-                          <div className="w-9 h-9 rounded-full bg-slate-100 border border-slate-200 flex items-center justify-center overflow-hidden shrink-0">
-                            {ct.avatarUrl ? (
-                              <img src={ct.avatarUrl} alt={ct.name} className="w-full h-full object-cover" />
-                            ) : ct.name && !ct.name.startsWith('+') && !/^\d+$/.test(ct.name.replace(/\D/g, '')) ? (
-                              <span className="font-display font-bold text-slate-600 text-xs">
-                                {getInitials(ct.name)}
-                              </span>
-                            ) : (
-                              <User className="w-4 h-4 text-slate-500" />
-                            )}
-                          </div>
+                          <ContactAvatar
+                            companyId={activeCompany.id || 'laema'}
+                            name={ct.name}
+                            phone={ct.phone}
+                            jid={ct.whatsappJid}
+                            avatarUrl={ct.avatarUrl}
+                            whatsappConnected={activeCompany.whatsapp.status === 'conectado'}
+                            sizeClass="w-9 h-9"
+                            textSizeClass="text-xs"
+                          />
                           <div>
                             <div className="flex items-center gap-2">
                               <span className="font-semibold text-slate-900">{ct.name}</span>
