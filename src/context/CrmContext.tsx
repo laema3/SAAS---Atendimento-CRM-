@@ -2376,43 +2376,42 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     lastAutoSyncedContactsCountRef.current = -1;
   }, [activeCompany.id]);
 
-  // Persist to localStorage automatically (dedicated lightweight config backup first so it NEVER hits 5MB limit)
+  // Persist to localStorage automatically (debounced so large workspaces NEVER block clicks/rendering)
   useEffect(() => {
-    const cfgTs = lastAppliedConfigTsRef.current || lastLocalMutationAtRef.current || Date.now();
-    const wsTs = lastAppliedServerTsRef.current || cfgTs;
+    const timer = window.setTimeout(() => {
+      const cfgTs = lastAppliedConfigTsRef.current || lastLocalMutationAtRef.current || Date.now();
+      const wsTs = lastAppliedServerTsRef.current || cfgTs;
 
-    try {
-      localStorage.setItem(
-        CONFIG_BACKUP_STORAGE_KEY,
-        JSON.stringify({
-          companyId: activeCompany.id,
-          config: extractCompanyConfig(activeCompany),
-          updatedAt: cfgTs,
-        })
-      );
-    } catch {
-      // Ignore config backup error
-    }
-
-    try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-          company: activeCompany,
-          activeUserId,
-          notifications,
-          configUpdatedAt: cfgTs,
-          workspaceUpdatedAt: wsTs,
-        })
-      );
-    } catch {
-      // Fallback: if full workspace exceeds 5MB browser localStorage quota, store sanitized workspace with /api/whatsapp/media-raw URLs
       try {
-        const sanitizedForLocal = sanitizeWorkspaceForCloud(activeCompany, 150_000);
+        localStorage.setItem(
+          CONFIG_BACKUP_STORAGE_KEY,
+          JSON.stringify({
+            companyId: activeCompany.id,
+            config: extractCompanyConfig(activeCompany),
+            updatedAt: cfgTs,
+          })
+        );
+      } catch {
+        // Ignore config backup error
+      }
+
+      // Keep localStorage lightweight & fast (full workspace is persisted in PostgreSQL)
+      const compactCompany: CompanyWorkspace =
+        activeCompany.conversations.length > 120
+          ? {
+              ...activeCompany,
+              conversations: activeCompany.conversations.slice(0, 120).map((cv) => ({
+                ...cv,
+                messages: cv.messages.slice(-40),
+              })),
+            }
+          : activeCompany;
+
+      try {
         localStorage.setItem(
           STORAGE_KEY,
           JSON.stringify({
-            company: { ...sanitizedForLocal, logoUrl: activeCompany.logoUrl },
+            company: compactCompany,
             activeUserId,
             notifications,
             configUpdatedAt: cfgTs,
@@ -2420,20 +2419,386 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           })
         );
       } catch {
-        // Ignore if still exceeded
+        // Fallback: if workspace exceeds 5MB browser localStorage quota, store sanitized workspace with /api/whatsapp/media-raw URLs
+        try {
+          const sanitizedForLocal = sanitizeWorkspaceForCloud(compactCompany, 120_000);
+          localStorage.setItem(
+            STORAGE_KEY,
+            JSON.stringify({
+              company: { ...sanitizedForLocal, logoUrl: activeCompany.logoUrl },
+              activeUserId,
+              notifications,
+              configUpdatedAt: cfgTs,
+              workspaceUpdatedAt: wsTs,
+            })
+          );
+        } catch {
+          // Ignore if still exceeded
+        }
+      }
+    }, 900);
+
+    return () => window.clearTimeout(timer);
+  }, [activeCompany, activeUserId, notifications]);
+
+  // O(N) Map-indexed batch merger for BOTH live incoming batches and historical sync dumps
+  const batchMergeWhatsAppMessages = (
+    comp: CompanyWorkspace,
+    incomingMsgs: IncomingBaileysMessage[],
+    options?: { silentHistory?: boolean; liveCutoffTs?: number }
+  ): {
+    nextContacts: Contact[];
+    nextConversations: Conversation[];
+    importedMessages: number;
+    importedConversations: number;
+    liveMessagesDelta: number;
+    liveIncomingEvents: Array<{
+      msg: IncomingBaileysMessage;
+      convId: string;
+      replyJid: string;
+      timeStr: string;
+      normalizedIncomingKey: string;
+      deterministicKey: string;
+      wasClaimedByHuman: boolean;
+    }>;
+  } => {
+    const silentHistory = Boolean(options?.silentHistory);
+    const liveCutoffTs = options?.liveCutoffTs ?? 0;
+
+    const nextContacts = [...comp.contacts];
+    const nextConversations = comp.conversations.map((c) => ({
+      ...c,
+      messages: [...c.messages],
+    }));
+
+    // Build O(1) lookup indices once
+    const contactIdxById = new Map<string, number>();
+    const contactIdxByJid = new Map<string, number>();
+    const contactIdxByPhoneKey = new Map<string, number>();
+    const contactIdxByRawDigits = new Map<string, number>();
+
+    for (let i = 0; i < nextContacts.length; i += 1) {
+      const c = nextContacts[i];
+      contactIdxById.set(c.id, i);
+      if (c.whatsappJid && !contactIdxByJid.has(c.whatsappJid)) {
+        contactIdxByJid.set(c.whatsappJid, i);
+      }
+      const pk = phoneMatchKey(c.phone);
+      if (pk && !contactIdxByPhoneKey.has(pk)) {
+        contactIdxByPhoneKey.set(pk, i);
+      }
+      const rawD = c.phone.replace(/\D/g, '');
+      if (rawD && !contactIdxByRawDigits.has(rawD)) {
+        contactIdxByRawDigits.set(rawD, i);
       }
     }
-  }, [activeCompany, activeUserId, notifications]);
+
+    const convIdxById = new Map<string, number>();
+    const convIdxByContactId = new Map<string, number>();
+    const convIdxByPhoneKey = new Map<string, number>();
+    const msgIdxMapByConvIdx = new Map<number, Map<string, number>>();
+
+    for (let i = 0; i < nextConversations.length; i += 1) {
+      const cv = nextConversations[i];
+      convIdxById.set(cv.id, i);
+      if (cv.contactId && !convIdxByContactId.has(cv.contactId)) {
+        convIdxByContactId.set(cv.contactId, i);
+      }
+      const ctIdx = contactIdxById.get(cv.contactId);
+      const ctPhone = ctIdx !== undefined ? nextContacts[ctIdx]?.phone : '';
+      const pk = phoneMatchKey(ctPhone || cv.contactId || '');
+      if (pk && !convIdxByPhoneKey.has(pk)) {
+        convIdxByPhoneKey.set(pk, i);
+      }
+    }
+
+    const getMsgIdxMap = (cIdx: number): Map<string, number> => {
+      let map = msgIdxMapByConvIdx.get(cIdx);
+      if (!map) {
+        map = new Map<string, number>();
+        const msgs = nextConversations[cIdx].messages;
+        for (let j = 0; j < msgs.length; j += 1) {
+          map.set(msgs[j].id, j);
+        }
+        msgIdxMapByConvIdx.set(cIdx, map);
+      }
+      return map;
+    };
+
+    let importedMessages = 0;
+    let liveMessagesDelta = 0;
+    const touchedConvIdxs = new Set<number>();
+    const liveIncomingEvents: Array<{
+      msg: IncomingBaileysMessage;
+      convId: string;
+      replyJid: string;
+      timeStr: string;
+      normalizedIncomingKey: string;
+      deterministicKey: string;
+      wasClaimedByHuman: boolean;
+    }> = [];
+
+    const sortedMsgs = [...incomingMsgs].sort(
+      (a, b) => (a.timestamp || 0) - (b.timestamp || 0)
+    );
+
+    for (const msg of sortedMsgs) {
+      if (!msg || !msg.id) continue;
+      const normalizedIncomingKey = phoneMatchKey(msg.phone || '');
+      const rawDigits = (msg.phone || '').replace(/\D/g, '');
+      const deterministicKey = normalizedIncomingKey || rawDigits || msg.id;
+      const lidDigits = msg.lidJid
+        ? msg.lidJid.split('@')[0].replace(/\D/g, '')
+        : '';
+      const replyJid = msg.replyJid || msg.remoteJid;
+      const timeStr = formatCurrentTime(msg.timestamp);
+      const isFromMeMsg = Boolean(msg.fromMe);
+
+      let existingIdx: number | undefined;
+      if (replyJid && contactIdxByJid.has(replyJid)) {
+        existingIdx = contactIdxByJid.get(replyJid);
+      } else if (lidDigits && contactIdxByRawDigits.has(lidDigits)) {
+        existingIdx = contactIdxByRawDigits.get(lidDigits);
+      } else if (normalizedIncomingKey && contactIdxByPhoneKey.has(normalizedIncomingKey)) {
+        existingIdx = contactIdxByPhoneKey.get(normalizedIncomingKey);
+      }
+
+      let resolvedContact: Contact;
+      if (existingIdx !== undefined) {
+        const cur = nextContacts[existingIdx];
+        const curDigits = cur.phone.replace(/\D/g, '');
+        const needsPhoneRepair =
+          (Boolean(lidDigits) && curDigits === lidDigits) ||
+          (!curDigits.startsWith('55') && curDigits.length >= 14);
+        const needsNameUpgrade =
+          isLikelyRawPhoneOrLid(cur.name) &&
+          Boolean(msg.pushName) &&
+          !isLikelyRawPhoneOrLid(msg.pushName);
+
+        if (needsPhoneRepair || needsNameUpgrade || (replyJid && cur.whatsappJid !== replyJid)) {
+          resolvedContact = {
+            ...cur,
+            phone: needsPhoneRepair ? msg.phone : cur.phone,
+            name: needsNameUpgrade ? msg.pushName : cur.name,
+            whatsappJid: replyJid || cur.whatsappJid,
+            source: cur.source || 'whatsapp',
+          };
+          nextContacts[existingIdx] = resolvedContact;
+          if (replyJid) contactIdxByJid.set(replyJid, existingIdx);
+          const repairedPk = phoneMatchKey(resolvedContact.phone);
+          if (repairedPk) contactIdxByPhoneKey.set(repairedPk, existingIdx);
+        } else {
+          resolvedContact = cur;
+        }
+      } else {
+        resolvedContact = {
+          id: `ct-wa-${deterministicKey}`,
+          name: msg.pushName || msg.phone,
+          phone: msg.phone,
+          address: 'Contato via WhatsApp',
+          nicheValue: 'Atendimento WhatsApp',
+          propertyType: 'WhatsApp',
+          tags: [silentHistory ? 'WhatsApp' : 'Novo lead'],
+          assigneeId: '',
+          notes: silentHistory
+            ? 'Contato sincronizado a partir do histórico do WhatsApp.'
+            : 'Contato criado automaticamente a partir de mensagem recebida no WhatsApp.',
+          whatsappJid: replyJid,
+          source: 'whatsapp',
+          createdAt: new Date(msg.timestamp || Date.now()).toLocaleDateString('pt-BR'),
+        };
+        const newIdx = nextContacts.length;
+        nextContacts.push(resolvedContact);
+        contactIdxById.set(resolvedContact.id, newIdx);
+        if (replyJid) contactIdxByJid.set(replyJid, newIdx);
+        if (normalizedIncomingKey) contactIdxByPhoneKey.set(normalizedIncomingKey, newIdx);
+        if (rawDigits) contactIdxByRawDigits.set(rawDigits, newIdx);
+      }
+
+      let convIdx: number | undefined;
+      if (convIdxByContactId.has(resolvedContact.id)) {
+        convIdx = convIdxByContactId.get(resolvedContact.id);
+      } else if (convIdxById.has(`conv-wa-${deterministicKey}`)) {
+        convIdx = convIdxById.get(`conv-wa-${deterministicKey}`);
+      } else if (normalizedIncomingKey && convIdxByPhoneKey.has(normalizedIncomingKey)) {
+        convIdx = convIdxByPhoneKey.get(normalizedIncomingKey);
+      }
+
+      const expectedMsgId = `wa-in-${msg.id}`;
+      const isLiveRealtimeMsg =
+        !silentHistory &&
+        !isFromMeMsg &&
+        liveCutoffTs > 0 &&
+        msg.timestamp >= liveCutoffTs;
+
+      const chatMsg = {
+        id: expectedMsgId,
+        sender: isFromMeMsg ? ('agent' as const) : ('client' as const),
+        type: (msg.type || 'text') as any,
+        text: msg.text,
+        timestamp: timeStr,
+        timestampMs: msg.timestamp,
+        mediaUrl: msg.mediaUrl,
+        duration: msg.duration,
+        fileName: msg.fileName,
+        read: silentHistory || isFromMeMsg || !isLiveRealtimeMsg,
+      };
+
+      if (convIdx !== undefined) {
+        const conv = nextConversations[convIdx];
+        const msgMap = getMsgIdxMap(convIdx);
+        const existingMsgIdx = msgMap.get(expectedMsgId);
+        if (existingMsgIdx !== undefined) {
+          const existingMsg = conv.messages[existingMsgIdx];
+          if (!existingMsg.mediaUrl && chatMsg.mediaUrl) {
+            conv.messages[existingMsgIdx] = {
+              ...existingMsg,
+              mediaUrl: chatMsg.mediaUrl,
+              fileName: existingMsg.fileName || chatMsg.fileName,
+            };
+            touchedConvIdxs.add(convIdx);
+          }
+          continue;
+        }
+        if (isFromMeMsg) {
+          const trimmedTxt = (msg.text || '').trim();
+          const duplicateOutbound = conv.messages.some((m) => {
+            if (m.sender === 'client') return false;
+            if ((m.text || '').trim() !== trimmedTxt) return false;
+            const existingTs =
+              typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
+                ? m.timestampMs
+                : parseMessageTimestampMs(m.timestamp, m.id, resolvedContact.createdAt);
+            return Math.abs(existingTs - msg.timestamp) <= 120_000;
+          });
+          if (duplicateOutbound) continue;
+        }
+
+        const wasClaimedByHuman = Boolean(conv.claimedByAssignee);
+        msgMap.set(expectedMsgId, conv.messages.length);
+        conv.messages.push(chatMsg);
+        if (isLiveRealtimeMsg) {
+          conv.status = 'aberta';
+          conv.unreadCount = (conv.unreadCount || 0) + 1;
+          conv.unanswered = true;
+          liveMessagesDelta += 1;
+          liveIncomingEvents.push({
+            msg,
+            convId: conv.id,
+            replyJid,
+            timeStr,
+            normalizedIncomingKey,
+            deterministicKey,
+            wasClaimedByHuman,
+          });
+        }
+        importedMessages += 1;
+        touchedConvIdxs.add(convIdx);
+      } else {
+        const newConv: Conversation = {
+          id: `conv-wa-${deterministicKey}`,
+          contactId: resolvedContact.id,
+          sectorId: comp.sectors[0]?.id || '',
+          assigneeId: '',
+          status: 'aberta',
+          unanswered: !isFromMeMsg,
+          unreadCount: isLiveRealtimeMsg ? 1 : 0,
+          lastMessage: msg.text,
+          lastMessageTime: timeStr,
+          startedAt: timeStr,
+          durationMinutes: 0,
+          firstResponseMinutes: 0,
+          transfersCount: 0,
+          messages: [chatMsg],
+        };
+        const newConvIdx = nextConversations.length;
+        nextConversations.push(newConv);
+        convIdxById.set(newConv.id, newConvIdx);
+        convIdxByContactId.set(resolvedContact.id, newConvIdx);
+        if (normalizedIncomingKey) convIdxByPhoneKey.set(normalizedIncomingKey, newConvIdx);
+        const newMsgMap = new Map<string, number>();
+        newMsgMap.set(expectedMsgId, 0);
+        msgIdxMapByConvIdx.set(newConvIdx, newMsgMap);
+
+        if (isLiveRealtimeMsg) {
+          liveMessagesDelta += 1;
+          liveIncomingEvents.push({
+            msg,
+            convId: newConv.id,
+            replyJid,
+            timeStr,
+            normalizedIncomingKey,
+            deterministicKey,
+            wasClaimedByHuman: false,
+          });
+        }
+        importedMessages += 1;
+        touchedConvIdxs.add(newConvIdx);
+      }
+    }
+
+    if (touchedConvIdxs.size > 0) {
+      for (const cIdx of touchedConvIdxs) {
+        const conv = nextConversations[cIdx];
+        const ctIdx = contactIdxById.get(conv.contactId);
+        const createdAt = ctIdx !== undefined ? nextContacts[ctIdx]?.createdAt : undefined;
+        conv.messages.sort((a, b) => {
+          const ta =
+            typeof a.timestampMs === 'number' && a.timestampMs > 946_684_800_000
+              ? a.timestampMs
+              : parseMessageTimestampMs(a.timestamp, a.id, createdAt);
+          const tb =
+            typeof b.timestampMs === 'number' && b.timestampMs > 946_684_800_000
+              ? b.timestampMs
+              : parseMessageTimestampMs(b.timestamp, b.id, createdAt);
+          return ta - tb;
+        });
+        const newestMsg = conv.messages[conv.messages.length - 1];
+        const oldestMsg = conv.messages[0];
+        if (newestMsg) {
+          conv.lastMessage = newestMsg.text || conv.lastMessage;
+          conv.lastMessageTime = newestMsg.timestamp || conv.lastMessageTime;
+        }
+        if (oldestMsg && oldestMsg.timestamp) {
+          conv.startedAt = oldestMsg.timestamp;
+        }
+      }
+
+      // Precompute sort timestamps ONCE in O(C) so `.sort()` does zero nested `.find()` calls!
+      const sortTsMap = new Map<string, number>();
+      for (const conv of nextConversations) {
+        const ctIdx = contactIdxById.get(conv.contactId);
+        const createdAt = ctIdx !== undefined ? nextContacts[ctIdx]?.createdAt : undefined;
+        sortTsMap.set(conv.id, getConversationLatestTimestampMs(conv, createdAt));
+      }
+      nextConversations.sort(
+        (a, b) => (sortTsMap.get(b.id) || 0) - (sortTsMap.get(a.id) || 0)
+      );
+    }
+
+    return {
+      nextContacts,
+      nextConversations,
+      importedMessages,
+      importedConversations: touchedConvIdxs.size,
+      liveMessagesDelta,
+      liveIncomingEvents,
+    };
+  };
 
   // Sync real Baileys connection status and incoming messages from backend (strictly isolated per activeCompany.id)
   useEffect(() => {
+    if (!isAuthenticated) return;
     let active = true;
+    let syncInFlight = false;
     const targetCid = activeCompany.id || 'laema';
     setActiveWhatsAppCompanyId(targetCid);
 
     const syncBaileys = async () => {
+      if (syncInFlight) return;
       if (typeof document !== 'undefined' && document.hidden) return;
       if (!active || activeCompanyRef.current.id !== targetCid) return;
+      syncInFlight = true;
       setActiveWhatsAppCompanyId(targetCid);
       try {
         const snapshot = await getWhatsAppStatus();
@@ -2502,407 +2867,204 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const incoming = await getIncomingWhatsAppMessages(
           lastIncomingTsRef.current
         );
-        if (!active || activeCompanyRef.current.id !== targetCid || incoming.length === 0) return;
+        if (!active || activeCompanyRef.current.id !== targetCid) return;
 
-        for (const msg of incoming) {
-          const effectiveQueueTs = msg.queuedAt || msg.timestamp;
-          if (effectiveQueueTs > lastIncomingTsRef.current) {
-            lastIncomingTsRef.current = effectiveQueueTs;
-          }
-          const seenDedupeKey = `${msg.id}:${msg.mediaUrl ? 'media' : 'nomedia'}`;
-          if (seenIncomingIdsRef.current.has(seenDedupeKey)) continue;
-          seenIncomingIdsRef.current.add(seenDedupeKey);
-
-          const normalizedIncomingKey = phoneMatchKey(msg.phone);
-          const rawDigits = msg.phone.replace(/\D/g, '');
-          const deterministicKey = normalizedIncomingKey || rawDigits || msg.id;
-          const lidDigits = msg.lidJid
-            ? msg.lidJid.split('@')[0].replace(/\D/g, '')
-            : '';
-          const replyJid = msg.replyJid || msg.remoteJid;
-          const timeStr = formatCurrentTime(msg.timestamp);
-          const currentComp = activeCompanyRef.current;
-
-          const existingNotifContact = currentComp.contacts.find((c) => {
-            if (c.whatsappJid && c.whatsappJid === replyJid) return true;
-            const cDigits = c.phone.replace(/\D/g, '');
-            if (lidDigits && cDigits === lidDigits) return true;
-            return (
-              Boolean(normalizedIncomingKey) &&
-              phoneMatchKey(c.phone) === normalizedIncomingKey
-            );
-          });
-          const existingNotifConv = currentComp.conversations.find((c) => {
-            if (existingNotifContact && c.contactId === existingNotifContact.id) return true;
-            const ct = currentComp.contacts.find((x) => x.id === c.contactId);
-            if (ct && normalizedIncomingKey && phoneMatchKey(ct.phone) === normalizedIncomingKey) {
-              return true;
+        if (incoming.length > 0) {
+          const unseenBatch: IncomingBaileysMessage[] = [];
+          for (const msg of incoming) {
+            const effectiveQueueTs = msg.queuedAt || msg.timestamp;
+            if (effectiveQueueTs > lastIncomingTsRef.current) {
+              lastIncomingTsRef.current = effectiveQueueTs;
             }
-            return (
-              Boolean(normalizedIncomingKey) &&
-              phoneMatchKey(c.contactId || '') === normalizedIncomingKey
-            );
-          });
-
-          const isFromMeMsg = Boolean(msg.fromMe);
-          const expectedMsgId = `wa-in-${msg.id}`;
-          const existingMsgInConv = existingNotifConv?.messages.find(
-            (m) => m.id === expectedMsgId
-          );
-          if (existingMsgInConv && (existingMsgInConv.mediaUrl || !msg.mediaUrl)) {
-            continue;
+            const seenDedupeKey = `${msg.id}:${msg.mediaUrl ? 'media' : 'nomedia'}`;
+            if (seenIncomingIdsRef.current.has(seenDedupeKey)) continue;
+            seenIncomingIdsRef.current.add(seenDedupeKey);
+            unseenBatch.push(msg);
           }
-          if (isFromMeMsg && existingNotifConv && !existingMsgInConv) {
-            const trimmedTxt = (msg.text || '').trim();
-            const duplicateOutbound = existingNotifConv.messages.some((m) => {
-              if (m.sender === 'client') return false;
-              if ((m.text || '').trim() !== trimmedTxt) return false;
-              const existingTs = parseMessageTimestampMs(
-                m.timestamp,
-                m.id,
-                existingNotifContact?.createdAt
-              );
-              return Math.abs(existingTs - msg.timestamp) <= 120_000;
-            });
-            if (duplicateOutbound) {
-              continue;
-            }
-          }
-          const isMediaRecoveryOnly = Boolean(existingMsgInConv && !existingMsgInConv.mediaUrl && msg.mediaUrl);
 
-          const isLiveRealtimeMsg =
-            !isMediaRecoveryOnly &&
-            !isFromMeMsg &&
-            msg.timestamp >= pageBootTsRef.current - 60_000;
-          const resolvedConvIdForNotif =
-            existingNotifConv?.id || `conv-wa-${deterministicKey}`;
-
-          hasPendingLocalWorkspaceEditRef.current = true;
-          isApplyingRemoteRef.current = false;
-          setActiveCompany((comp) => {
-            if (comp.id !== targetCid) return comp;
-            const existingIdx = comp.contacts.findIndex((c) => {
-              if (c.whatsappJid && c.whatsappJid === replyJid) return true;
-              const cDigits = c.phone.replace(/\D/g, '');
-              if (lidDigits && cDigits === lidDigits) return true;
-              return (
-                Boolean(normalizedIncomingKey) &&
-                phoneMatchKey(c.phone) === normalizedIncomingKey
-              );
+          if (unseenBatch.length > 0) {
+            const liveCutoffTs = pageBootTsRef.current - 60_000;
+            const currentComp = activeCompanyRef.current;
+            const preview = batchMergeWhatsAppMessages(currentComp, unseenBatch, {
+              liveCutoffTs,
             });
 
-            const nextContacts = [...comp.contacts];
-            let contact: Contact;
-
-            if (existingIdx >= 0) {
-              const cur = nextContacts[existingIdx];
-              const curDigits = cur.phone.replace(/\D/g, '');
-              const needsPhoneRepair =
-                (Boolean(lidDigits) && curDigits === lidDigits) ||
-                (!curDigits.startsWith('55') && curDigits.length >= 14);
-              const needsNameUpgrade =
-                isLikelyRawPhoneOrLid(cur.name) &&
-                Boolean(msg.pushName) &&
-                !isLikelyRawPhoneOrLid(msg.pushName);
-
-              contact = {
-                ...cur,
-                phone: needsPhoneRepair ? msg.phone : cur.phone,
-                name: needsNameUpgrade ? msg.pushName : cur.name,
-                whatsappJid: replyJid,
-                source: cur.source || 'whatsapp',
-              };
-              nextContacts[existingIdx] = contact;
-            } else {
-              contact = {
-                id: `ct-wa-${deterministicKey}`,
-                name: msg.pushName || msg.phone,
-                phone: msg.phone,
-                address: 'Contato via WhatsApp',
-                nicheValue: 'Atendimento WhatsApp',
-                propertyType: 'WhatsApp',
-                tags: ['Novo lead'],
-                assigneeId: '',
-                notes: 'Contato criado automaticamente a partir de mensagem recebida no WhatsApp.',
-                whatsappJid: replyJid,
-                source: 'whatsapp',
-                createdAt: new Date().toLocaleDateString('pt-BR'),
-              };
-              nextContacts.unshift(contact);
-            }
-
-            const resolvedContact: Contact = contact;
-            const existingConv = comp.conversations.find((c) => {
-              if (c.contactId === resolvedContact.id) return true;
-              if (c.id === `conv-wa-${deterministicKey}`) return true;
-              const ct = nextContacts.find((x) => x.id === c.contactId);
-              if (ct && normalizedIncomingKey && phoneMatchKey(ct.phone) === normalizedIncomingKey) {
-                return true;
-              }
-              return (
-                Boolean(normalizedIncomingKey) &&
-                phoneMatchKey(c.contactId || '') === normalizedIncomingKey
-              );
-            });
-
-            const chatMsg = {
-              id: `wa-in-${msg.id}`,
-              sender: isFromMeMsg ? ('agent' as const) : ('client' as const),
-              type: (msg.type || 'text') as any,
-              text: msg.text,
-              timestamp: timeStr,
-              timestampMs: msg.timestamp,
-              mediaUrl: msg.mediaUrl,
-              duration: msg.duration,
-              fileName: msg.fileName,
-              read: isFromMeMsg || !isLiveRealtimeMsg,
-            };
-
-            let nextConversations = comp.conversations;
-            if (existingConv) {
-              const alreadyHasMsg = existingConv.messages.some((m) => m.id === chatMsg.id);
-              const nextMessages = alreadyHasMsg
-                ? existingConv.messages.map((m) =>
-                    m.id === chatMsg.id
-                      ? {
-                          ...m,
-                          mediaUrl: m.mediaUrl || chatMsg.mediaUrl,
-                          fileName: m.fileName || chatMsg.fileName,
-                        }
-                      : m
-                  )
-                : [...existingConv.messages, chatMsg].sort((a, b) => {
-                    const ta = parseMessageTimestampMs(a.timestamp, a.id, resolvedContact.createdAt);
-                    const tb = parseMessageTimestampMs(b.timestamp, b.id, resolvedContact.createdAt);
-                    return ta - tb;
-                  });
-              const newestMsgInConv = nextMessages[nextMessages.length - 1] || chatMsg;
-              const incomingIsNewest = newestMsgInConv.id === chatMsg.id;
-              const shouldReopenOrAlert = !alreadyHasMsg && isLiveRealtimeMsg;
-              const updatedConv = {
-                ...existingConv,
-                status: shouldReopenOrAlert ? ('aberta' as const) : existingConv.status,
-                unanswered: alreadyHasMsg
-                  ? existingConv.unanswered
-                  : incomingIsNewest
-                  ? !isFromMeMsg
-                  : existingConv.unanswered,
-                unreadCount: shouldReopenOrAlert
-                  ? existingConv.unreadCount + 1
-                  : existingConv.unreadCount,
-                lastMessage: newestMsgInConv.text || existingConv.lastMessage,
-                lastMessageTime: newestMsgInConv.timestamp || existingConv.lastMessageTime,
-                messages: nextMessages,
-              };
-              nextConversations = [
-                updatedConv,
-                ...comp.conversations.filter((c) => c.id !== existingConv.id),
-              ].sort((a, b) => {
-                const ca = nextContacts.find((c) => c.id === a.contactId)?.createdAt;
-                const cb = nextContacts.find((c) => c.id === b.contactId)?.createdAt;
-                return (
-                  getConversationLatestTimestampMs(b, cb) -
-                  getConversationLatestTimestampMs(a, ca)
-                );
-              });
-            } else {
-              const newConv: Conversation = {
-                id: `conv-wa-${deterministicKey}`,
-                contactId: resolvedContact.id,
-                sectorId: comp.sectors[0]?.id || '',
-                assigneeId: '',
-                status: 'aberta',
-                unanswered: !isFromMeMsg,
-                unreadCount: isLiveRealtimeMsg ? 1 : 0,
-                lastMessage: msg.text,
-                lastMessageTime: timeStr,
-                startedAt: timeStr,
-                durationMinutes: 0,
-                firstResponseMinutes: 0,
-                transfersCount: 0,
-                messages: [chatMsg],
-              };
-              nextConversations = [newConv, ...comp.conversations].sort((a, b) => {
-                const ca = nextContacts.find((c) => c.id === a.contactId)?.createdAt;
-                const cb = nextContacts.find((c) => c.id === b.contactId)?.createdAt;
-                return (
-                  getConversationLatestTimestampMs(b, cb) -
-                  getConversationLatestTimestampMs(a, ca)
-                );
-              });
-            }
-
-            return {
-              ...comp,
-              contacts: nextContacts,
-              conversations: nextConversations,
-              whatsapp: {
-                ...comp.whatsapp,
-                messagesToday:
-                  isMediaRecoveryOnly || !isLiveRealtimeMsg
-                    ? comp.whatsapp.messagesToday
-                    : comp.whatsapp.messagesToday + 1,
-              },
-            };
-          });
-
-          if (!isLiveRealtimeMsg) {
-            continue;
-          }
-
-          setNotifications((prev) => [
-            {
-              id: `notif-wa-${msg.id}`,
-              type: 'mensagem' as const,
-              title: `WhatsApp de ${msg.pushName || msg.phone}`,
-              description: msg.text.slice(0, 90),
-              time: timeStr,
-              read: false,
-              targetSection: 'caixa' as const,
-              targetId: resolvedConvIdForNotif,
-            },
-            ...prev,
-          ].slice(0, 20));
-
-          // Automatic replies: Out-of-hours, Welcome/Initial Menu, and Chatbot Option replies
-          // Always logged directly into the agent's chat thread so attendants track everything in real time
-          const hoursEval = evaluateBusinessHours(currentComp.businessHours);
-          const menuLines = currentComp.chatbot.options
-            .map((o) => `*${o.number}* – ${o.label}`)
-            .join('\n');
-          const trimmedIncoming = (msg.text || '').trim();
-          const isClaimedByHuman = Boolean(existingNotifConv?.claimedByAssignee);
-
-          let autoReplyText: string | null = null;
-          let autoReplySenderName = 'Atendimento automático';
-          let autoReplyDedupeKey = '';
-          let autoRouteSectorId: string | undefined;
-
-          if (
-            !hoursEval.isOpen &&
-            currentComp.businessHours.outOfHoursEnabled
-          ) {
-            const oohCooldownKey = `ooh:${normalizedIncomingKey}`;
-            const lastSentAt =
-              autoReplyCooldownRef.current.get(oohCooldownKey) || 0;
-            if (Date.now() - lastSentAt > 60 * 60 * 1000) {
-              autoReplyCooldownRef.current.set(oohCooldownKey, Date.now());
-              const absenceText = interpolateTemplate(
-                currentComp.businessHours.outOfHoursMessage,
-                {
-                  empresa: currentComp.name,
-                  horario_retorno: hoursEval.nextOpeningLabel,
-                }
-              );
-              autoReplyText =
-                currentComp.businessHours.includeMenuOutOfHours && menuLines
-                  ? `${absenceText}\n\n${menuLines}`
-                  : absenceText;
-              autoReplySenderName = 'Atendimento automático (Fora de horário)';
-              autoReplyDedupeKey = `auto-ooh-${msg.id}`;
-            }
-          } else if (!isClaimedByHuman) {
-            // Check if client replied with a chatbot menu option number
-            const matchedOption = currentComp.chatbot.options.find(
-              (o) => String(o.number) === trimmedIncoming
-            );
-            if (matchedOption) {
-              autoReplyText = matchedOption.replyText;
-              autoReplySenderName = 'Atendimento automático';
-              autoReplyDedupeKey = `auto-opt-${msg.id}`;
-              if (
-                matchedOption.action === 'enviar_setor' &&
-                matchedOption.targetSectorId
-              ) {
-                autoRouteSectorId = matchedOption.targetSectorId;
-              }
-            } else {
-              const hasOnlineAgent = currentComp.users.some(
-                (u) => u.status === 'online'
-              );
-              const shouldSendWelcome =
-                currentComp.chatbot.trigger === 'sempre' ||
-                (currentComp.chatbot.trigger === 'sem_atendente' &&
-                  !hasOnlineAgent);
-
-              if (shouldSendWelcome && currentComp.chatbot.welcomeMessage?.trim()) {
-                const welcomeCooldownKey = `welcome:${normalizedIncomingKey}`;
-                const lastWelcomeAt =
-                  autoReplyCooldownRef.current.get(welcomeCooldownKey) || 0;
-                if (Date.now() - lastWelcomeAt > 60 * 60 * 1000) {
-                  autoReplyCooldownRef.current.set(
-                    welcomeCooldownKey,
-                    Date.now()
-                  );
-                  const welcomeText = interpolateTemplate(
-                    currentComp.chatbot.welcomeMessage,
-                    {
-                      empresa: currentComp.name,
-                      horario_retorno: hoursEval.nextOpeningLabel,
-                    }
-                  );
-                  autoReplyText = menuLines
-                    ? `${welcomeText}\n\n${menuLines}`
-                    : welcomeText;
-                  autoReplySenderName = 'Atendimento automático (Boas-vindas)';
-                  autoReplyDedupeKey = `auto-welcome-${msg.id}`;
-                }
-              }
-            }
-          }
-
-          if (autoReplyText) {
-            const finalTextToSend = autoReplyText;
-            const autoChatMsg = {
-              id: `wa-auto-${msg.id}`,
-              sender: 'agent' as const,
-              senderName: autoReplySenderName,
-              type: 'text' as const,
-              text: finalTextToSend,
-              timestamp: timeStr,
-              read: true,
-            };
-
-            hasPendingLocalWorkspaceEditRef.current = true;
-            isApplyingRemoteRef.current = false;
-            setActiveCompany((comp) => ({
-              ...comp,
-              conversations: comp.conversations.map((c) => {
-                const isTarget =
-                  c.id === resolvedConvIdForNotif ||
-                  c.id === `conv-wa-${deterministicKey}` ||
-                  (Boolean(normalizedIncomingKey) &&
-                    phoneMatchKey(
-                      comp.contacts.find((ct) => ct.id === c.contactId)?.phone ||
-                        c.contactId ||
-                        ''
-                    ) === normalizedIncomingKey);
-                if (!isTarget) return c;
-                const alreadyLogged = c.messages.some(
-                  (m) => m.id === autoChatMsg.id
-                );
+            if (preview.importedMessages > 0 || preview.importedConversations > 0) {
+              hasPendingLocalWorkspaceEditRef.current = true;
+              isApplyingRemoteRef.current = false;
+              setActiveCompany((comp) => {
+                if (comp.id !== targetCid) return comp;
+                const merged = batchMergeWhatsAppMessages(comp, unseenBatch, {
+                  liveCutoffTs,
+                });
                 return {
-                  ...c,
-                  sectorId: autoRouteSectorId || c.sectorId,
-                  lastMessage: finalTextToSend,
-                  lastMessageTime: timeStr,
-                  messages: alreadyLogged
-                    ? c.messages
-                    : [...c.messages, autoChatMsg],
+                  ...comp,
+                  contacts: merged.nextContacts,
+                  conversations: merged.nextConversations,
+                  whatsapp: {
+                    ...comp.whatsapp,
+                    messagesToday:
+                      comp.whatsapp.messagesToday + merged.liveMessagesDelta,
+                  },
                 };
-              }),
-              whatsapp: {
-                ...comp.whatsapp,
-                messagesToday: comp.whatsapp.messagesToday + 1,
-              },
-            }));
+              });
+            }
 
-            void sendWhatsAppMessage(
-              msg.phone,
-              finalTextToSend,
-              replyJid,
-              autoReplyDedupeKey
-            );
+            // Notifications & chatbot auto-replies run ONLY for live real-time incoming messages (max 5 per tick)
+            const liveEvents = preview.liveIncomingEvents.slice(-5);
+            if (liveEvents.length > 0) {
+              setNotifications((prev) =>
+                [
+                  ...liveEvents.map((ev) => ({
+                    id: `notif-wa-${ev.msg.id}`,
+                    type: 'mensagem' as const,
+                    title: `WhatsApp de ${ev.msg.pushName || ev.msg.phone}`,
+                    description: ev.msg.text.slice(0, 90),
+                    time: ev.timeStr,
+                    read: false,
+                    targetSection: 'caixa' as const,
+                    targetId: ev.convId,
+                  })),
+                  ...prev,
+                ].slice(0, 20)
+              );
+
+              const hoursEval = evaluateBusinessHours(currentComp.businessHours);
+              const menuLines = currentComp.chatbot.options
+                .map((o) => `*${o.number}* – ${o.label}`)
+                .join('\n');
+
+              for (const ev of liveEvents) {
+                const { msg, convId, replyJid, timeStr, normalizedIncomingKey, deterministicKey, wasClaimedByHuman } = ev;
+                const trimmedIncoming = (msg.text || '').trim();
+
+                let autoReplyText: string | null = null;
+                let autoReplySenderName = 'Atendimento automático';
+                let autoReplyDedupeKey = '';
+                let autoRouteSectorId: string | undefined;
+
+                if (
+                  !hoursEval.isOpen &&
+                  currentComp.businessHours.outOfHoursEnabled
+                ) {
+                  const oohCooldownKey = `ooh:${normalizedIncomingKey}`;
+                  const lastSentAt =
+                    autoReplyCooldownRef.current.get(oohCooldownKey) || 0;
+                  if (Date.now() - lastSentAt > 60 * 60 * 1000) {
+                    autoReplyCooldownRef.current.set(oohCooldownKey, Date.now());
+                    const absenceText = interpolateTemplate(
+                      currentComp.businessHours.outOfHoursMessage,
+                      {
+                        empresa: currentComp.name,
+                        horario_retorno: hoursEval.nextOpeningLabel,
+                      }
+                    );
+                    autoReplyText =
+                      currentComp.businessHours.includeMenuOutOfHours && menuLines
+                        ? `${absenceText}\n\n${menuLines}`
+                        : absenceText;
+                    autoReplySenderName = 'Atendimento automático (Fora de horário)';
+                    autoReplyDedupeKey = `auto-ooh-${msg.id}`;
+                  }
+                } else if (!wasClaimedByHuman) {
+                  const matchedOption = currentComp.chatbot.options.find(
+                    (o) => String(o.number) === trimmedIncoming
+                  );
+                  if (matchedOption) {
+                    autoReplyText = matchedOption.replyText;
+                    autoReplySenderName = 'Atendimento automático';
+                    autoReplyDedupeKey = `auto-opt-${msg.id}`;
+                    if (
+                      matchedOption.action === 'enviar_setor' &&
+                      matchedOption.targetSectorId
+                    ) {
+                      autoRouteSectorId = matchedOption.targetSectorId;
+                    }
+                  } else {
+                    const hasOnlineAgent = currentComp.users.some(
+                      (u) => u.status === 'online'
+                    );
+                    const shouldSendWelcome =
+                      currentComp.chatbot.trigger === 'sempre' ||
+                      (currentComp.chatbot.trigger === 'sem_atendente' &&
+                        !hasOnlineAgent);
+
+                    if (shouldSendWelcome && currentComp.chatbot.welcomeMessage?.trim()) {
+                      const welcomeCooldownKey = `welcome:${normalizedIncomingKey}`;
+                      const lastWelcomeAt =
+                        autoReplyCooldownRef.current.get(welcomeCooldownKey) || 0;
+                      if (Date.now() - lastWelcomeAt > 60 * 60 * 1000) {
+                        autoReplyCooldownRef.current.set(
+                          welcomeCooldownKey,
+                          Date.now()
+                        );
+                        const welcomeText = interpolateTemplate(
+                          currentComp.chatbot.welcomeMessage,
+                          {
+                            empresa: currentComp.name,
+                            horario_retorno: hoursEval.nextOpeningLabel,
+                          }
+                        );
+                        autoReplyText = menuLines
+                          ? `${welcomeText}\n\n${menuLines}`
+                          : welcomeText;
+                        autoReplySenderName = 'Atendimento automático (Boas-vindas)';
+                        autoReplyDedupeKey = `auto-welcome-${msg.id}`;
+                      }
+                    }
+                  }
+                }
+
+                if (autoReplyText) {
+                  const finalTextToSend = autoReplyText;
+                  const autoChatMsg = {
+                    id: `wa-auto-${msg.id}`,
+                    sender: 'agent' as const,
+                    senderName: autoReplySenderName,
+                    type: 'text' as const,
+                    text: finalTextToSend,
+                    timestamp: timeStr,
+                    timestampMs: Date.now(),
+                    read: true,
+                  };
+
+                  hasPendingLocalWorkspaceEditRef.current = true;
+                  isApplyingRemoteRef.current = false;
+                  setActiveCompany((comp) => ({
+                    ...comp,
+                    conversations: comp.conversations.map((c) => {
+                      const isTarget =
+                        c.id === convId ||
+                        c.id === `conv-wa-${deterministicKey}`;
+                      if (!isTarget) return c;
+                      const alreadyLogged = c.messages.some(
+                        (m) => m.id === autoChatMsg.id
+                      );
+                      return {
+                        ...c,
+                        sectorId: autoRouteSectorId || c.sectorId,
+                        lastMessage: finalTextToSend,
+                        lastMessageTime: timeStr,
+                        messages: alreadyLogged
+                          ? c.messages
+                          : [...c.messages, autoChatMsg],
+                      };
+                    }),
+                    whatsapp: {
+                      ...comp.whatsapp,
+                      messagesToday: comp.whatsapp.messagesToday + 1,
+                    },
+                  }));
+
+                  void sendWhatsAppMessage(
+                    msg.phone,
+                    finalTextToSend,
+                    replyJid,
+                    autoReplyDedupeKey
+                  );
+                }
+              }
+            }
           }
         }
 
@@ -3081,6 +3243,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } catch {
         // Ignore transient polling failures
+      } finally {
+        syncInFlight = false;
       }
     };
 
@@ -3092,7 +3256,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       active = false;
       window.clearInterval(intervalId);
     };
-  }, [activeCompany.id]);
+  }, [activeCompany.id, isAuthenticated]);
 
   // Poll Meta (Instagram Direct & Facebook Messenger) status and incoming messages
   useEffect(() => {
@@ -3696,207 +3860,6 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const mergeHistoricalWhatsAppMessages = (
-    comp: CompanyWorkspace,
-    incomingMsgs: IncomingBaileysMessage[]
-  ): {
-    nextContacts: Contact[];
-    nextConversations: Conversation[];
-    importedMessages: number;
-    importedConversations: number;
-  } => {
-    const nextContacts = [...comp.contacts];
-    const nextConversations = comp.conversations.map((c) => ({
-      ...c,
-      messages: [...c.messages],
-    }));
-    let importedMessages = 0;
-    const touchedConvIds = new Set<string>();
-
-    const sortedMsgs = [...incomingMsgs].sort(
-      (a, b) => (a.timestamp || 0) - (b.timestamp || 0)
-    );
-
-    for (const msg of sortedMsgs) {
-      if (!msg || !msg.id) continue;
-      const normalizedIncomingKey = phoneMatchKey(msg.phone || '');
-      const rawDigits = (msg.phone || '').replace(/\D/g, '');
-      const deterministicKey = normalizedIncomingKey || rawDigits || msg.id;
-      const lidDigits = msg.lidJid
-        ? msg.lidJid.split('@')[0].replace(/\D/g, '')
-        : '';
-      const replyJid = msg.replyJid || msg.remoteJid;
-      const timeStr = formatCurrentTime(msg.timestamp);
-      const isFromMeMsg = Boolean(msg.fromMe);
-
-      const existingIdx = nextContacts.findIndex((c) => {
-        if (c.whatsappJid && replyJid && c.whatsappJid === replyJid) return true;
-        const cDigits = c.phone.replace(/\D/g, '');
-        if (lidDigits && cDigits === lidDigits) return true;
-        return (
-          Boolean(normalizedIncomingKey) &&
-          phoneMatchKey(c.phone) === normalizedIncomingKey
-        );
-      });
-
-      let resolvedContact: Contact;
-      if (existingIdx >= 0) {
-        const cur = nextContacts[existingIdx];
-        const curDigits = cur.phone.replace(/\D/g, '');
-        const needsPhoneRepair =
-          (Boolean(lidDigits) && curDigits === lidDigits) ||
-          (!curDigits.startsWith('55') && curDigits.length >= 14);
-        const needsNameUpgrade =
-          isLikelyRawPhoneOrLid(cur.name) &&
-          Boolean(msg.pushName) &&
-          !isLikelyRawPhoneOrLid(msg.pushName);
-
-        resolvedContact = {
-          ...cur,
-          phone: needsPhoneRepair ? msg.phone : cur.phone,
-          name: needsNameUpgrade ? msg.pushName : cur.name,
-          whatsappJid: replyJid || cur.whatsappJid,
-          source: cur.source || 'whatsapp',
-        };
-        nextContacts[existingIdx] = resolvedContact;
-      } else {
-        resolvedContact = {
-          id: `ct-wa-${deterministicKey}`,
-          name: msg.pushName || msg.phone,
-          phone: msg.phone,
-          address: 'Contato via WhatsApp',
-          nicheValue: 'Atendimento WhatsApp',
-          propertyType: 'WhatsApp',
-          tags: ['WhatsApp'],
-          assigneeId: '',
-          notes: 'Contato sincronizado a partir do histórico do WhatsApp.',
-          whatsappJid: replyJid,
-          source: 'whatsapp',
-          createdAt: new Date(msg.timestamp || Date.now()).toLocaleDateString('pt-BR'),
-        };
-        nextContacts.unshift(resolvedContact);
-      }
-
-      const convIdx = nextConversations.findIndex((c) => {
-        if (c.contactId === resolvedContact.id) return true;
-        if (c.id === `conv-wa-${deterministicKey}`) return true;
-        const ct = nextContacts.find((x) => x.id === c.contactId);
-        if (ct && normalizedIncomingKey && phoneMatchKey(ct.phone) === normalizedIncomingKey) {
-          return true;
-        }
-        return (
-          Boolean(normalizedIncomingKey) &&
-          phoneMatchKey(c.contactId || '') === normalizedIncomingKey
-        );
-      });
-
-      const expectedMsgId = `wa-in-${msg.id}`;
-      const chatMsg = {
-        id: expectedMsgId,
-        sender: isFromMeMsg ? ('agent' as const) : ('client' as const),
-        type: (msg.type || 'text') as any,
-        text: msg.text,
-        timestamp: timeStr,
-        timestampMs: msg.timestamp,
-        mediaUrl: msg.mediaUrl,
-        duration: msg.duration,
-        fileName: msg.fileName,
-        read: true,
-      };
-
-      if (convIdx >= 0) {
-        const conv = nextConversations[convIdx];
-        const existingMsgIdx = conv.messages.findIndex((m) => m.id === expectedMsgId);
-        if (existingMsgIdx >= 0) {
-          const existingMsg = conv.messages[existingMsgIdx];
-          if (!existingMsg.mediaUrl && chatMsg.mediaUrl) {
-            conv.messages[existingMsgIdx] = {
-              ...existingMsg,
-              mediaUrl: chatMsg.mediaUrl,
-              fileName: existingMsg.fileName || chatMsg.fileName,
-            };
-            touchedConvIds.add(conv.id);
-          }
-          continue;
-        }
-        if (isFromMeMsg) {
-          const trimmedTxt = (msg.text || '').trim();
-          const duplicateOutbound = conv.messages.some((m) => {
-            if (m.sender === 'client') return false;
-            if ((m.text || '').trim() !== trimmedTxt) return false;
-            const existingTs = parseMessageTimestampMs(
-              m.timestamp,
-              m.id,
-              resolvedContact.createdAt
-            );
-            return Math.abs(existingTs - msg.timestamp) <= 120_000;
-          });
-          if (duplicateOutbound) continue;
-        }
-        conv.messages.push(chatMsg);
-        importedMessages += 1;
-        touchedConvIds.add(conv.id);
-      } else {
-        const newConv: Conversation = {
-          id: `conv-wa-${deterministicKey}`,
-          contactId: resolvedContact.id,
-          sectorId: comp.sectors[0]?.id || '',
-          assigneeId: '',
-          status: 'aberta',
-          unanswered: !isFromMeMsg,
-          unreadCount: 0,
-          lastMessage: msg.text,
-          lastMessageTime: timeStr,
-          startedAt: timeStr,
-          durationMinutes: 0,
-          firstResponseMinutes: 0,
-          transfersCount: 0,
-          messages: [chatMsg],
-        };
-        nextConversations.push(newConv);
-        importedMessages += 1;
-        touchedConvIds.add(newConv.id);
-      }
-    }
-
-    if (touchedConvIds.size > 0) {
-      for (const conv of nextConversations) {
-        if (!touchedConvIds.has(conv.id)) continue;
-        const contact = nextContacts.find((c) => c.id === conv.contactId);
-        conv.messages.sort((a, b) => {
-          const ta = parseMessageTimestampMs(a.timestamp, a.id, contact?.createdAt);
-          const tb = parseMessageTimestampMs(b.timestamp, b.id, contact?.createdAt);
-          return ta - tb;
-        });
-        const newestMsg = conv.messages[conv.messages.length - 1];
-        const oldestMsg = conv.messages[0];
-        if (newestMsg) {
-          conv.lastMessage = newestMsg.text || conv.lastMessage;
-          conv.lastMessageTime = newestMsg.timestamp || conv.lastMessageTime;
-        }
-        if (oldestMsg && oldestMsg.timestamp) {
-          conv.startedAt = oldestMsg.timestamp;
-        }
-      }
-
-      nextConversations.sort((a, b) => {
-        const ca = nextContacts.find((c) => c.id === a.contactId)?.createdAt;
-        const cb = nextContacts.find((c) => c.id === b.contactId)?.createdAt;
-        return (
-          getConversationLatestTimestampMs(b, cb) -
-          getConversationLatestTimestampMs(a, ca)
-        );
-      });
-    }
-
-    return {
-      nextContacts,
-      nextConversations,
-      importedMessages,
-      importedConversations: touchedConvIds.size,
-    };
-  };
-
   const syncOldConversations = async (): Promise<{
     ok: boolean;
     total?: number;
@@ -3911,19 +3874,22 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       // Build oldest known WhatsApp message anchor per conversation so Baileys can
       // invoke `fetchMessageHistory` on demand for older messages on the phone.
-      const sortedConvs = [...currentComp.conversations].sort((a, b) => {
-        const ca = currentComp.contacts.find((c) => c.id === a.contactId)?.createdAt;
-        const cb = currentComp.contacts.find((c) => c.id === b.contactId)?.createdAt;
-        return (
-          getConversationLatestTimestampMs(b, cb) -
-          getConversationLatestTimestampMs(a, ca)
+      const contactById = new Map(currentComp.contacts.map((c) => [c.id, c]));
+      const convSortTs = new Map<string, number>();
+      for (const conv of currentComp.conversations) {
+        convSortTs.set(
+          conv.id,
+          getConversationLatestTimestampMs(conv, contactById.get(conv.contactId)?.createdAt)
         );
-      });
+      }
+      const sortedConvs = [...currentComp.conversations].sort(
+        (a, b) => (convSortTs.get(b.id) || 0) - (convSortTs.get(a.id) || 0)
+      );
 
       const chatAnchors: WhatsAppChatHistoryAnchor[] = [];
       for (const conv of sortedConvs) {
         if (chatAnchors.length >= 30) break;
-        const contact = currentComp.contacts.find((c) => c.id === conv.contactId);
+        const contact = contactById.get(conv.contactId);
         let oldestAnchor: WhatsAppChatHistoryAnchor | null = null;
         for (const m of conv.messages) {
           if (!m.id || !m.id.startsWith('wa-in-')) continue;
@@ -3969,9 +3935,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           seenIncomingIdsRef.current.add(`${m.id}:${m.mediaUrl ? 'media' : 'nomedia'}`);
         }
 
-        const preview = mergeHistoricalWhatsAppMessages(
+        const preview = batchMergeWhatsAppMessages(
           activeCompanyRef.current,
-          returnedMessages
+          returnedMessages,
+          { silentHistory: true }
         );
         importedMessages = preview.importedMessages;
         importedConversations = preview.importedConversations;
@@ -3981,7 +3948,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           isApplyingRemoteRef.current = false;
           setActiveCompany((comp) => {
             if (comp.id !== targetCid) return comp;
-            const merged = mergeHistoricalWhatsAppMessages(comp, returnedMessages);
+            const merged = batchMergeWhatsAppMessages(comp, returnedMessages, {
+              silentHistory: true,
+            });
             return {
               ...comp,
               contacts: merged.nextContacts,

@@ -1643,7 +1643,8 @@ function buildMediaSummaryFromDescriptor(
 
 async function saveRawMediaDescriptor(
   rawMsgId: string,
-  msg: any
+  msg: any,
+  memoryOnly = false
 ): Promise<PersistedRawMediaDescriptor | null> {
   const cleanId = rawMsgId.replace(/^wa-in-/, '').trim();
   if (!cleanId) return null;
@@ -1679,10 +1680,14 @@ async function saveRawMediaDescriptor(
   };
 
   rawMediaMetaStore.set(cleanId, descriptor);
-  while (rawMediaMetaStore.size > 600) {
+  while (rawMediaMetaStore.size > 1000) {
     const oldest = rawMediaMetaStore.keys().next().value;
     if (oldest) rawMediaMetaStore.delete(oldest);
     else break;
+  }
+
+  if (memoryOnly) {
+    return descriptor;
   }
 
   try {
@@ -1933,10 +1938,10 @@ async function processAndQueueMessage(
     if (oldestKey) rawMessagesStore.delete(oldestKey);
   }
 
-  // Always persist raw media descriptor even before attempting download (and for fromMe messages too)
+  // Always store raw media descriptor (in-memory during bulk history sync to avoid disk/PG storms, persisted for live messages)
   const mediaInfo = extractMediaDescriptorFromMessage(msg);
   if (mediaInfo) {
-    void saveRawMediaDescriptor(msgId, msg).catch(() => {});
+    void saveRawMediaDescriptor(msgId, msg, isHistorySync).catch(() => {});
   }
 
   const isFromMe = Boolean(msg.key?.fromMe);
@@ -2656,11 +2661,18 @@ async function startBaileysSession(forceFresh = false): Promise<void> {
         }
       }
       if (Array.isArray(messages) && messages.length > 0) {
-        for (const m of messages) {
+        // Keep the newest 1500 messages per history chunk and yield to the event loop
+        // every 20 messages so HTTP requests (login, workspace, status) stay 100% responsive.
+        const chunkToProcess =
+          messages.length > 1500 ? messages.slice(-1500) : messages;
+        for (let i = 0; i < chunkToProcess.length; i += 1) {
           try {
-            await processAndQueueMessage(m, socket, true);
+            await processAndQueueMessage(chunkToProcess[i], socket, true);
           } catch (err) {
             console.error(`[Baileys][${paths.companyId}] Error processing history message:`, err);
+          }
+          if (i > 0 && i % 20 === 0) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
           }
         }
       }
@@ -3218,7 +3230,7 @@ async function syncOldChatHistory(
     requestedChatsCount,
     newlyFetchedCount: Math.max(0, incomingQueue.length - beforeQueueLen),
     historyEventsCount: Math.max(0, historyMessagesReceivedCount - beforeHistoryCount),
-    messages: incomingQueue.slice(-3000),
+    messages: incomingQueue.slice(-800),
   };
 }
 
@@ -4269,9 +4281,10 @@ async function bootstrap(): Promise<void> {
       typeof sinceRaw === 'string' && /^\d+$/.test(sinceRaw)
         ? Number(sinceRaw)
         : 0;
-    const messages = tenant.incomingQueue.filter(
-      (m) => (m.queuedAt || m.timestamp) > since
-    );
+    const messages = tenant.incomingQueue
+      .filter((m) => (m.queuedAt || m.timestamp) > since)
+      .sort((a, b) => (a.queuedAt || a.timestamp) - (b.queuedAt || b.timestamp))
+      .slice(0, 200);
     res.json({ messages });
   });
 

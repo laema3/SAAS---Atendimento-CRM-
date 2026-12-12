@@ -35,6 +35,7 @@ import { NICHE_META } from '../data/seedData';
 import {
   ChannelType,
   ChatMessage,
+  Contact,
   DEFAULT_CLOSING_REASONS,
 } from '../types/crm';
 import {
@@ -688,15 +689,31 @@ export const CaixaEntradaScreen: React.FC = () => {
     label: activeCompany.niche || NICHE_META.outro.label,
   };
 
+  const contactsIndex = useMemo(() => {
+    const byId = new Map<string, Contact>();
+    const byTail = new Map<string, Contact>();
+    for (const c of activeCompany.contacts) {
+      byId.set(c.id, c);
+      const tail = c.phone.replace(/\D/g, '').slice(-8);
+      if (tail.length === 8 && !byTail.has(tail)) {
+        byTail.set(tail, c);
+      }
+    }
+    return { byId, byTail };
+  }, [activeCompany.contacts]);
+
+  const [visibleConvLimit, setVisibleConvLimit] = useState(80);
+  useEffect(() => {
+    setVisibleConvLimit(80);
+  }, [activeCompany.id, filterTab, channelFilter, searchTerm]);
+
   const resolveContact = (contactId: string) => {
-    const existing = activeCompany.contacts.find((c) => c.id === contactId);
+    const existing = contactsIndex.byId.get(contactId);
     if (existing) return existing;
     let digits = (contactId || '').replace(/\D/g, '');
     if (digits.length >= 8) {
       const tail = digits.slice(-8);
-      const byPhone = activeCompany.contacts.find(
-        (c) => c.phone.replace(/\D/g, '').slice(-8) === tail
-      );
+      const byPhone = contactsIndex.byTail.get(tail);
       if (byPhone) return byPhone;
     }
     if (
@@ -736,7 +753,7 @@ export const CaixaEntradaScreen: React.FC = () => {
   }, [activeCompany.conversations]);
 
   const filteredConversations = useMemo(() => {
-    return permittedConversations.filter((conv) => {
+    const matched = permittedConversations.filter((conv) => {
       const contact = resolveContact(conv.contactId);
 
       const convChannel: ChannelType = conv.channel || contact.channel || 'whatsapp';
@@ -792,16 +809,19 @@ export const CaixaEntradaScreen: React.FC = () => {
         if (!match) return false;
       }
       return true;
-    }).sort((a, b) => {
-      const contactA = resolveContact(a.contactId);
-      const contactB = resolveContact(b.contactId);
-      const tsA = getConversationLatestTimestampMs(a, contactA.createdAt);
-      const tsB = getConversationLatestTimestampMs(b, contactB.createdAt);
-      return tsB - tsA;
     });
+
+    const tsByConvId = new Map<string, number>();
+    for (const conv of matched) {
+      const ct = resolveContact(conv.contactId);
+      tsByConvId.set(conv.id, getConversationLatestTimestampMs(conv, ct.createdAt));
+    }
+    return matched.sort(
+      (a, b) => (tsByConvId.get(b.id) || 0) - (tsByConvId.get(a.id) || 0)
+    );
   }, [
     permittedConversations,
-    activeCompany.contacts,
+    contactsIndex,
     channelFilter,
     filterTab,
     activeUser.id,
@@ -1821,7 +1841,8 @@ export const CaixaEntradaScreen: React.FC = () => {
               </p>
             </div>
           ) : (
-            filteredConversations.map((conv) => {
+            <>
+              {filteredConversations.slice(0, visibleConvLimit).map((conv) => {
               const contact = resolveContact(conv.contactId);
               const isSelected = activeConversation?.id === conv.id;
               const primaryTag = contact.tags[0];
@@ -1830,21 +1851,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                 activeUser.role,
                 activeCompany.settings.lgpdMaskPhone
               );
-              let newestConvMsg = conv.messages[conv.messages.length - 1];
-              let newestConvMsgTs = newestConvMsg
-                ? parseMessageTimestampMs(
-                    newestConvMsg.timestamp,
-                    newestConvMsg.id,
-                    contact.createdAt
-                  )
-                : 0;
-              for (const m of conv.messages) {
-                const ts = parseMessageTimestampMs(m.timestamp, m.id, contact.createdAt);
-                if (ts >= newestConvMsgTs) {
-                  newestConvMsgTs = ts;
-                  newestConvMsg = m;
-                }
-              }
+              const newestConvMsg = conv.messages[conv.messages.length - 1];
               const displayLastTime = ensureMessageTimestampWithDate(
                 newestConvMsg?.timestamp || conv.lastMessageTime,
                 newestConvMsg?.id,
@@ -1900,7 +1907,19 @@ export const CaixaEntradaScreen: React.FC = () => {
                   </div>
                 </button>
               );
-            })
+            })}
+              {filteredConversations.length > visibleConvLimit && (
+                <div className="px-3 py-2">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleConvLimit((prev) => prev + 80)}
+                    className="w-full py-2 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-xl border border-emerald-200 transition-colors cursor-pointer"
+                  >
+                    Carregar mais conversas ({filteredConversations.length - visibleConvLimit} restantes)
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       </section>
