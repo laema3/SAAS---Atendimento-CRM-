@@ -2611,9 +2611,9 @@ async function startBaileysSession(forceFresh = false): Promise<void> {
         creds: authState.creds,
         keys: makeCacheableSignalKeyStore(authState.keys, logger),
       },
-      // Baileys v7 requires Desktop browser ('Mac OS' + 'Desktop') AND shouldSyncHistoryMessage: () => true
-      // so WhatsApp Multi-Device sends HistorySyncType.FULL (months of historical chats) instead of only recent 24h!
-      browser: Browsers.macOS('Desktop'),
+      // Keep Browsers.ubuntu('Laema CRM') — WhatsApp servers reject WebSubPlatform.DARWIN ('Mac OS'/'Desktop') with 428.
+      // syncFullHistory: true sets requireFullSync: true and shouldSyncHistoryMessage: () => true accepts FULL history batches.
+      browser: Browsers.ubuntu('Laema CRM'),
       syncFullHistory: true,
       shouldSyncHistoryMessage: () => true,
       markOnlineOnConnect: true,
