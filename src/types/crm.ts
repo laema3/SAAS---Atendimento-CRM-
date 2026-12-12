@@ -299,6 +299,7 @@ export interface ChatMessage {
   type: MessageType;
   text: string;
   timestamp: string;
+  timestampMs?: number;
   mediaUrl?: string;
   duration?: string;
   fileName?: string;

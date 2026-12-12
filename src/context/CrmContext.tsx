@@ -2651,6 +2651,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               type: (msg.type || 'text') as any,
               text: msg.text,
               timestamp: timeStr,
+              timestampMs: msg.timestamp,
               mediaUrl: msg.mediaUrl,
               duration: msg.duration,
               fileName: msg.fileName,
@@ -3796,6 +3797,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         type: (msg.type || 'text') as any,
         text: msg.text,
         timestamp: timeStr,
+        timestampMs: msg.timestamp,
         mediaUrl: msg.mediaUrl,
         duration: msg.duration,
         fileName: msg.fileName,
@@ -3927,7 +3929,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (!m.id || !m.id.startsWith('wa-in-')) continue;
           const rawWaId = m.id.slice('wa-in-'.length).trim();
           if (rawWaId.length < 8 || /^wa-\d{13}-/i.test(rawWaId)) continue;
-          const tsMs = parseMessageTimestampMs(m.timestamp, m.id, contact?.createdAt);
+          const tsMs =
+            typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
+              ? m.timestampMs
+              : parseMessageTimestampMs(m.timestamp, m.id, contact?.createdAt);
           if (!oldestAnchor || tsMs < oldestAnchor.oldestTimestampMs) {
             oldestAnchor = {
               remoteJid: contact?.whatsappJid || undefined,

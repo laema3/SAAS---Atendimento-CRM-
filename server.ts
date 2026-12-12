@@ -70,6 +70,7 @@ type WaConnectionState =
 interface IncomingWaMessage {
   id: string;
   remoteJid: string;
+  rawRemoteJid?: string;
   replyJid: string;
   lidJid?: string;
   phone: string;
@@ -207,8 +208,18 @@ function createWaTenantInstance(rawCompanyId: string) {
   const MAX_RECONNECT_ATTEMPTS = 5;
 
   const incomingQueue: IncomingWaMessage[] = [];
-  const MAX_INCOMING_QUEUE = 2500;
+  const MAX_INCOMING_QUEUE = 6000;
   let historyMessagesReceivedCount = 0;
+  const chatAnchorsStore = new Map<
+    string,
+    {
+      remoteJid: string;
+      rawRemoteJid: string;
+      oldestMsgId: string;
+      fromMe: boolean;
+      oldestTimestampMs: number;
+    }
+  >();
   const rawMessagesStore = new Map<string, any>();
   const mediaDataUrlStore = new Map<
     string,
@@ -327,6 +338,13 @@ function applyParsedContactsPayload(parsed: {
   contacts?: SyncedWaContact[];
   lidToPn?: [string, string][];
   recentMessages?: IncomingWaMessage[];
+  chatAnchors?: Array<{
+    remoteJid: string;
+    rawRemoteJid: string;
+    oldestMsgId: string;
+    fromMe: boolean;
+    oldestTimestampMs: number;
+  }>;
   antiBan?: Partial<WaAntiBanSnapshot>;
 }): void {
   if (typeof parsed.ownerPhone === 'string' && parsed.ownerPhone.trim()) {
@@ -436,6 +454,22 @@ function applyParsedContactsPayload(parsed: {
     }
     if (incomingQueue.length > MAX_INCOMING_QUEUE) {
       incomingQueue.splice(0, incomingQueue.length - MAX_INCOMING_QUEUE);
+    }
+  }
+  if (Array.isArray(parsed.chatAnchors)) {
+    for (const anchor of parsed.chatAnchors) {
+      if (
+        anchor &&
+        typeof anchor.oldestMsgId === 'string' &&
+        typeof anchor.rawRemoteJid === 'string' &&
+        typeof anchor.oldestTimestampMs === 'number'
+      ) {
+        const key = extractDigits(anchor.remoteJid || anchor.rawRemoteJid) || anchor.rawRemoteJid;
+        const prev = chatAnchorsStore.get(key);
+        if (!prev || anchor.oldestTimestampMs < prev.oldestTimestampMs) {
+          chatAnchorsStore.set(key, anchor);
+        }
+      }
     }
   }
   state.contactsCount = contactsStore.size;
@@ -796,7 +830,7 @@ function schedulePersistContacts(): void {
     persistContactsTimer = null;
     try {
       fs.mkdirSync(DATA_DIR, { recursive: true });
-      const recentMessages = incomingQueue.slice(-500).map((m) => ({
+      const recentMessages = incomingQueue.slice(-1500).map((m) => ({
         ...m,
         mediaUrl:
           m.mediaUrl && m.mediaUrl.startsWith('data:') && m.mediaUrl.length > 2_500_000
@@ -808,6 +842,7 @@ function schedulePersistContacts(): void {
         contacts: Array.from(contactsStore.values()),
         lidToPn: Array.from(lidToPnMap.entries()).slice(-5000),
         recentMessages,
+        chatAnchors: Array.from(chatAnchorsStore.values()).slice(-400),
         antiBan: state.antiBan,
       };
       fs.writeFileSync(CONTACTS_FILE, JSON.stringify(payload), 'utf8');
@@ -1925,13 +1960,17 @@ async function processAndQueueMessage(
 
   if (mediaInfo) {
     const summary = buildMediaSummaryFromDescriptor(mediaInfo);
-    const dlPromise = startBackgroundMediaDownload(msgId, msg, mediaInfo, socket);
-    // Give the fast direct download up to 4.5s so normal photos/PDFs arrive already cached;
-    // if CDN is slow or needs reupload, NEVER block the message — queue immediately and let media-raw await dlPromise!
-    await Promise.race([
-      dlPromise,
-      new Promise<void>((resolve) => setTimeout(resolve, isHistorySync ? 1200 : 4500)),
-    ]);
+    if (!isHistorySync) {
+      const dlPromise = startBackgroundMediaDownload(msgId, msg, mediaInfo, socket);
+      // Give live direct download up to 4.5s so normal photos/PDFs arrive already cached;
+      // if CDN is slow or needs reupload, NEVER block the message — queue immediately and let media-raw await dlPromise!
+      await Promise.race([
+        dlPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 4500)),
+      ]);
+    }
+    // For historical sync messages, raw media descriptor is already persisted above and will be
+    // downloaded lazily on demand when the user views/downloads that attachment — never stall history batches!
     queuedMediaUrl = `/api/whatsapp/media-raw/${encodeURIComponent(
       paths.companyId
     )}/${encodeURIComponent(msgId)}`;
@@ -1963,9 +2002,31 @@ async function processAndQueueMessage(
       : 0;
   const msgTimestamp = tsSec > 0 ? tsSec * 1000 : Date.now();
 
+  // Persist exact oldest WhatsApp anchor per chat (exact millisecond timestamp + exact rawRemoteJid)
+  if (
+    msg.key?.id &&
+    msg.key.id.length >= 8 &&
+    !/^(msg-|m-|wa-\d{13}-)/i.test(msg.key.id) &&
+    tsSec > 0
+  ) {
+    const anchorChatKey =
+      extractDigits(resolved.pnJid || rawRemoteJid) || rawRemoteJid;
+    const prevAnchor = chatAnchorsStore.get(anchorChatKey);
+    if (!prevAnchor || msgTimestamp < prevAnchor.oldestTimestampMs) {
+      chatAnchorsStore.set(anchorChatKey, {
+        remoteJid: resolved.pnJid || rawRemoteJid,
+        rawRemoteJid,
+        oldestMsgId: msg.key.id,
+        fromMe: isFromMe,
+        oldestTimestampMs: msgTimestamp,
+      });
+    }
+  }
+
   const item: IncomingWaMessage = {
     id: msgId,
     remoteJid: resolved.pnJid || rawRemoteJid,
+    rawRemoteJid,
     replyJid: resolved.replyJid,
     lidJid: resolved.lidJid,
     phone: resolved.phone,
@@ -2550,8 +2611,11 @@ async function startBaileysSession(forceFresh = false): Promise<void> {
         creds: authState.creds,
         keys: makeCacheableSignalKeyStore(authState.keys, logger),
       },
-      browser: Browsers.ubuntu('Laema CRM'),
+      // Baileys v7 requires Desktop browser ('Mac OS' + 'Desktop') AND shouldSyncHistoryMessage: () => true
+      // so WhatsApp Multi-Device sends HistorySyncType.FULL (months of historical chats) instead of only recent 24h!
+      browser: Browsers.macOS('Desktop'),
       syncFullHistory: true,
+      shouldSyncHistoryMessage: () => true,
       markOnlineOnConnect: true,
       generateHighQualityLinkPreview: false,
       connectTimeoutMs: 45_000,
@@ -2824,6 +2888,7 @@ async function disconnectBaileysSession(): Promise<void> {
   lidToPnMap.clear();
   scheduledFollowUps.clear();
   incomingQueue.length = 0;
+  chatAnchorsStore.clear();
   initialAppStateSynced = false;
 
   state.status = 'disconnected';
@@ -3025,6 +3090,17 @@ async function syncOldChatHistory(
     }
   };
 
+  // 0. Collect persisted exact oldest anchors per chat (exact rawRemoteJid + exact millisecond timestamp)
+  for (const persisted of chatAnchorsStore.values()) {
+    registerAnchor(
+      persisted.rawRemoteJid || persisted.remoteJid,
+      undefined,
+      persisted.oldestMsgId,
+      Boolean(persisted.fromMe),
+      persisted.oldestTimestampMs
+    );
+  }
+
   // 1. Collect oldest known message per chat from rawMessagesStore
   for (const rawMsg of rawMessagesStore.values()) {
     const jid = rawMsg?.key?.remoteJid;
@@ -3045,7 +3121,7 @@ async function syncOldChatHistory(
   // 2. Collect oldest known message per chat from incomingQueue
   for (const qm of incomingQueue) {
     registerAnchor(
-      qm.replyJid || qm.remoteJid,
+      qm.rawRemoteJid || qm.replyJid || qm.remoteJid,
       qm.phone,
       qm.id,
       Boolean(qm.fromMe),
@@ -3092,7 +3168,7 @@ async function syncOldChatHistory(
             requestedChatsCount += 1;
             await Promise.race([
               activeSock.fetchMessageHistory(
-                40,
+                50,
                 {
                   remoteJid: anchor.remoteJid,
                   fromMe: anchor.fromMe,
@@ -3113,14 +3189,14 @@ async function syncOldChatHistory(
     const waitStartedAt = Date.now();
     let lastCount = historyMessagesReceivedCount;
     let lastActivityAt = waitStartedAt;
-    while (Date.now() - waitStartedAt < 5500) {
+    while (Date.now() - waitStartedAt < 6500) {
       await new Promise((resolve) => setTimeout(resolve, 350));
       if (historyMessagesReceivedCount !== lastCount) {
         lastCount = historyMessagesReceivedCount;
         lastActivityAt = Date.now();
       } else if (
-        Date.now() - waitStartedAt >= 1800 &&
-        Date.now() - lastActivityAt >= 1400
+        Date.now() - waitStartedAt >= 2000 &&
+        Date.now() - lastActivityAt >= 1500
       ) {
         break;
       }
@@ -3142,7 +3218,7 @@ async function syncOldChatHistory(
     requestedChatsCount,
     newlyFetchedCount: Math.max(0, incomingQueue.length - beforeQueueLen),
     historyEventsCount: Math.max(0, historyMessagesReceivedCount - beforeHistoryCount),
-    messages: incomingQueue.slice(-1500),
+    messages: incomingQueue.slice(-3000),
   };
 }
 
@@ -4274,8 +4350,9 @@ async function bootstrap(): Promise<void> {
         });
         return;
       }
-      res.status(404).json({
+      res.status(200).json({
         ok: false,
+        notFound: true,
         error: 'Arquivo não encontrado no servidor nem no aparelho conectado.',
       });
     } catch (err: any) {

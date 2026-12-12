@@ -264,7 +264,26 @@ export const CaixaEntradaScreen: React.FC = () => {
   };
 
   const [recoveringMediaId, setRecoveringMediaId] = useState<string | null>(null);
-  const [failedMediaIds, setFailedMediaIds] = useState<Record<string, boolean>>({});
+  const [failedMediaIds, setFailedMediaIds] = useState<Record<string, boolean>>(() => {
+    try {
+      const saved = sessionStorage.getItem('laema_failed_media_ids');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object') return parsed as Record<string, boolean>;
+      }
+    } catch {}
+    return {};
+  });
+  const markMediaFailed = (msgId: string) => {
+    setFailedMediaIds((prev) => {
+      if (prev[msgId]) return prev;
+      const next = { ...prev, [msgId]: true };
+      try {
+        sessionStorage.setItem('laema_failed_media_ids', JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
   const attemptedAutoRecoverIdsRef = useRef<Set<string>>(new Set());
   const syncedLocalMediaIdsRef = useRef<Set<string>>(new Set());
 
@@ -2353,12 +2372,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                                     <img
                                       src={effectiveMediaUrl}
                                       alt={msg.fileName || 'Imagem'}
-                                      onError={() =>
-                                        setFailedMediaIds((prev) => ({
-                                          ...prev,
-                                          [msg.id]: true,
-                                        }))
-                                      }
+                                      onError={() => markMediaFailed(msg.id)}
                                       className="max-h-72 rounded-xl object-contain bg-slate-950/5 w-full shadow-2xs"
                                     />
                                     <div className="absolute inset-0 bg-black/25 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white text-xs font-semibold rounded-xl gap-1">
@@ -2438,14 +2452,9 @@ export const CaixaEntradaScreen: React.FC = () => {
                                   <video
                                     src={effectiveMediaUrl}
                                     controls
-                                    preload="metadata"
+                                    preload="none"
                                     playsInline
-                                    onError={() =>
-                                      setFailedMediaIds((prev) => ({
-                                        ...prev,
-                                        [msg.id]: true,
-                                      }))
-                                    }
+                                    onError={() => markMediaFailed(msg.id)}
                                     className="max-h-72 w-full bg-slate-950"
                                   />
                                 </div>
@@ -2518,13 +2527,8 @@ export const CaixaEntradaScreen: React.FC = () => {
                                 <audio
                                   src={effectiveMediaUrl}
                                   controls
-                                  preload="metadata"
-                                  onError={() =>
-                                    setFailedMediaIds((prev) => ({
-                                      ...prev,
-                                      [msg.id]: true,
-                                    }))
-                                  }
+                                  preload="none"
+                                  onError={() => markMediaFailed(msg.id)}
                                   className="h-9 w-64 max-w-full"
                                 />
                                 <div className="flex items-center justify-between text-[10px] text-slate-500">
