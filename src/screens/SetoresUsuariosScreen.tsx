@@ -66,7 +66,9 @@ export const SetoresUsuariosScreen: React.FC = () => {
   const [uName, setUName] = useState('');
   const [uEmail, setUEmail] = useState('');
   const [uRole, setURole] = useState<UserRole>('usuario');
-  const [uSectorId, setUSectorId] = useState(activeCompany.sectors[0]?.id || '');
+  const [uSectorIds, setUSectorIds] = useState<string[]>(
+    activeCompany.sectors[0]?.id ? [activeCompany.sectors[0].id] : []
+  );
   const [uPassword, setUPassword] = useState('');
   const [uAllowedSections, setUAllowedSections] = useState<SectionId[]>(
     DEFAULT_ATENDENTE_SECTIONS
@@ -207,6 +209,25 @@ export const SetoresUsuariosScreen: React.FC = () => {
     );
   };
 
+  const handleToggleUserSector = (sectorId: string) => {
+    if (!isAdminOrMaster) return;
+    setUSectorIds((prev) =>
+      prev.includes(sectorId)
+        ? prev.filter((id) => id !== sectorId)
+        : [...prev, sectorId]
+    );
+  };
+
+  const handleSelectAllUserSectors = () => {
+    if (!isAdminOrMaster) return;
+    setUSectorIds(activeCompany.sectors.map((s) => s.id));
+  };
+
+  const handleClearUserSectors = () => {
+    if (!isAdminOrMaster) return;
+    setUSectorIds([]);
+  };
+
   const handleRoleChange = (newRole: UserRole) => {
     if (!isAdminOrMaster) return;
     setURole(newRole);
@@ -216,6 +237,9 @@ export const SetoresUsuariosScreen: React.FC = () => {
           ? DEFAULT_MASTER_SECTIONS
           : DEFAULT_MASTER_SECTIONS.filter((s) => s !== 'redes_sociais')
       );
+      if (uSectorIds.length <= 1 && activeCompany.sectors.length > 0) {
+        setUSectorIds(activeCompany.sectors.map((s) => s.id));
+      }
     } else if (newRole === 'administrativo') {
       setUAllowedSections(DEFAULT_ADMIN_SECTIONS);
     } else {
@@ -234,7 +258,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
     setUEmail('');
     setUPassword('');
     setURole('usuario');
-    setUSectorId(activeCompany.sectors[0]?.id || '');
+    setUSectorIds(activeCompany.sectors[0]?.id ? [activeCompany.sectors[0].id] : []);
     setUAllowedSections(DEFAULT_ATENDENTE_SECTIONS);
     setULinkedCompanyIds([]);
     setUProtectedSections([]);
@@ -248,7 +272,19 @@ export const SetoresUsuariosScreen: React.FC = () => {
     setUEmail(user.email);
     setUPassword(user.password || '');
     setURole(user.role);
-    setUSectorId(user.sectorIds[0] || activeCompany.sectors[0]?.id || '');
+    const validSectorIds = activeCompany.sectors.map((s) => s.id);
+    const existingSectors = Array.isArray(user.sectorIds)
+      ? user.sectorIds.filter((id) => validSectorIds.includes(id))
+      : [];
+    setUSectorIds(
+      existingSectors.length > 0
+        ? existingSectors
+        : user.role === 'master'
+        ? validSectorIds
+        : activeCompany.sectors[0]?.id
+        ? [activeCompany.sectors[0].id]
+        : []
+    );
     const resolvedAllowed =
       user.allowedSections && user.allowedSections.length > 0
         ? user.allowedSections
@@ -319,6 +355,14 @@ export const SetoresUsuariosScreen: React.FC = () => {
     e.preventDefault();
     if (!uName.trim() || !uEmail.trim()) return;
 
+    if (isAdminOrMaster && activeCompany.sectors.length > 0 && uSectorIds.length === 0) {
+      showToast(
+        'Marque pelo menos um módulo / setor que este usuário irá usar.',
+        'warning'
+      );
+      return;
+    }
+
     if (isAdminOrMaster && uAllowedSections.length === 0) {
       showToast(
         'Selecione pelo menos uma opção de menu habilitada para este usuário.',
@@ -352,6 +396,11 @@ export const SetoresUsuariosScreen: React.FC = () => {
           )
         : [];
 
+    const validSectorIds = activeCompany.sectors.map((s) => s.id);
+    const sanitizedSectorIds = Array.from(
+      new Set(uSectorIds.filter((id) => validSectorIds.includes(id)))
+    );
+
     if (editingUserId) {
       updateActiveCompany((comp) => ({
         ...comp,
@@ -368,10 +417,10 @@ export const SetoresUsuariosScreen: React.FC = () => {
                   linkedCompanyIds: sanitizedLinkedCompanies,
                   passwordProtectedSections: sanitizedProtectedSections,
                   sectorIds:
-                    uRole === 'master'
-                      ? comp.sectors.map((s) => s.id)
-                      : uSectorId
-                      ? [uSectorId]
+                    sanitizedSectorIds.length > 0
+                      ? sanitizedSectorIds
+                      : comp.sectors[0]?.id
+                      ? [comp.sectors[0].id]
                       : [],
                   initials: getInitials(uName.trim()),
                   avatarBg:
@@ -408,10 +457,10 @@ export const SetoresUsuariosScreen: React.FC = () => {
             linkedCompanyIds: sanitizedLinkedCompanies,
             passwordProtectedSections: sanitizedProtectedSections,
             sectorIds:
-              uRole === 'master'
-                ? comp.sectors.map((s) => s.id)
-                : uSectorId
-                ? [uSectorId]
+              sanitizedSectorIds.length > 0
+                ? sanitizedSectorIds
+                : comp.sectors[0]?.id
+                ? [comp.sectors[0].id]
                 : [],
             status: 'online',
             initials: getInitials(uName.trim()),
@@ -425,7 +474,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
         ],
       }));
       logAudit(`Adicionou usuário: ${uName.trim()}`, activeCompany.name);
-      showToast('Usuário adicionado à equipe com permissões configuradas.', 'success');
+      showToast('Usuário adicionado à equipe com módulos e permissões configurados.', 'success');
     }
     setUserModalOpen(false);
   };
@@ -731,7 +780,33 @@ export const SetoresUsuariosScreen: React.FC = () => {
                         </div>
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-600">
-                        {userSectors.map((s) => s.name).join(' · ') || 'Nenhum'}
+                        {userSectors.length === 0 ? (
+                          <span className="text-slate-400">Nenhum</span>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {userSectors.map((s) => (
+                              <span
+                                key={s.id}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-medium"
+                              >
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: s.color || '#6D28D9' }}
+                                />
+                                {s.name}
+                              </span>
+                            ))}
+                            {userSectors.length > 1 && (
+                              <span
+                                title="Este usuário pode alternar entre estes módulos usando senha"
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-purple-50 text-[#6D28D9] border border-purple-200 text-[10px] font-semibold"
+                              >
+                                <Lock className="w-2.5 h-2.5" />
+                                Troca c/ senha
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-center">
                         <button
@@ -1022,7 +1097,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
                     Senha de acesso
@@ -1051,25 +1126,96 @@ export const SetoresUsuariosScreen: React.FC = () => {
                     <option value="master">Master (Admin total)</option>
                   </select>
                 </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Setor principal
-                  </label>
-                  <select
-                    value={uSectorId}
-                    disabled={!isAdminOrMaster}
-                    onChange={(e) => setUSectorId(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:outline-none focus:border-[#6D28D9] disabled:bg-slate-100 disabled:text-slate-500"
-                  >
-                    {activeCompany.sectors.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
               </div>
+
+              {/* Quais módulos / setores de atendimento o usuário irá usar (Checkboxes) */}
+              {isAdminOrMaster && (
+                <div className="pt-3 border-t border-slate-200/80 space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-900">
+                        Quais módulos / setores este usuário irá usar?{' '}
+                        <span className="text-red-500">*</span>
+                      </label>
+                      <p className="text-[11px] text-slate-500">
+                        Marque um ou mais módulos de atendimento (ex.: Faturamento, Call Center). Quando houver mais de um marcado, o usuário poderá alternar entre eles usando senha.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 self-start sm:self-auto shrink-0">
+                      <span className="text-[11px] font-semibold px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 tabular-nums">
+                        {uSectorIds.length} de {activeCompany.sectors.length} módulo
+                        {uSectorIds.length === 1 ? '' : 's'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={handleSelectAllUserSectors}
+                      className="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-medium transition-colors"
+                    >
+                      Marcar todos ({activeCompany.sectors.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleClearUserSectors}
+                      className="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-rose-50 hover:border-rose-200 text-slate-600 hover:text-rose-700 text-[11px] font-medium transition-colors"
+                    >
+                      Desmarcar todos
+                    </button>
+                    {uSectorIds.length > 1 && (
+                      <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-purple-50 text-[#6D28D9] border border-purple-200 text-[11px] font-semibold">
+                        <Lock className="w-3 h-3" />
+                        Troca entre módulos protegida por senha
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2.5 bg-emerald-50/40 rounded-xl border border-emerald-200/70 max-h-48 overflow-y-auto">
+                    {activeCompany.sectors.map((sector) => {
+                      const checked = uSectorIds.includes(sector.id);
+                      const isPrimary = uSectorIds[0] === sector.id;
+                      return (
+                        <label
+                          key={sector.id}
+                          className={`flex items-start gap-2.5 p-2.5 rounded-lg border transition-all cursor-pointer select-none ${
+                            checked
+                              ? 'bg-white border-emerald-500/70 shadow-2xs ring-1 ring-emerald-500/20'
+                              : 'bg-white/60 border-slate-200 hover:border-emerald-300 opacity-75 hover:opacity-100'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => handleToggleUserSector(sector.id)}
+                            className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className="w-2.5 h-2.5 rounded-full shrink-0"
+                                style={{ backgroundColor: sector.color || '#6D28D9' }}
+                              />
+                              <span className="text-xs font-semibold text-slate-900 truncate">
+                                {sector.name}
+                              </span>
+                              {isPrimary && (
+                                <span className="ml-auto text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 shrink-0">
+                                  Inicial
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[10px] text-slate-500 mt-0.5 leading-snug line-clamp-1">
+                              {sector.description || sector.hours}
+                            </p>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Menu Permissions Section (Only editable by Admin / Master) */}
               {isAdminOrMaster && (

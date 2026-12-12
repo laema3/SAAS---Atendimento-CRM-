@@ -1570,6 +1570,146 @@ export function registerSaasRoutes(
     }
   );
 
+  // Verify user password and sector-module assignment before switching active attendance module (e.g. Faturamento <-> Call Center)
+  app.post(
+    '/api/saas/verify-sector-module',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      try {
+        const body = (req.body || {}) as {
+          companyId?: unknown;
+          homeCompanyId?: unknown;
+          userId?: unknown;
+          email?: unknown;
+          password?: unknown;
+          targetSectorId?: unknown;
+        };
+
+        const companyId = sanitizeCompanyId(body.companyId);
+        const homeCompanyId = body.homeCompanyId
+          ? sanitizeCompanyId(body.homeCompanyId)
+          : companyId;
+        const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+        const email =
+          typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+        const password = typeof body.password === 'string' ? body.password : '';
+        const targetSectorId =
+          typeof body.targetSectorId === 'string' ? body.targetSectorId.trim() : '';
+
+        if ((!userId && !email) || !password || !targetSectorId) {
+          res.status(400).json({
+            ok: false,
+            error: 'Informe a senha e o módulo de atendimento de destino.',
+          });
+          return;
+        }
+
+        const rateKey = `sector:${req.ip || 'local'}:${homeCompanyId}:${userId || email}`;
+        if (!checkModulePassRateLimit(rateKey)) {
+          res.status(429).json({
+            ok: false,
+            error: 'Muitas tentativas de senha. Aguarde alguns minutos e tente novamente.',
+          });
+          return;
+        }
+
+        const registry = await loadSaasRegistry(dataBaseDir);
+        const homeSummary = registry.find((c) => c.id === homeCompanyId);
+        const targetCompSummary = registry.find((c) => c.id === companyId);
+        if (!homeSummary || !targetCompSummary) {
+          res.status(404).json({ ok: false, error: 'Empresa não encontrada.' });
+          return;
+        }
+
+        const homeWsRec = await loadCompanyWorkspaceRecord(
+          homeCompanyId,
+          authBaseDir,
+          dataBaseDir
+        );
+        const homeSeed = getSeedWorkspaceForCompanySummary(homeSummary);
+        const homeWsData = (homeWsRec.workspace || homeWsRec.config) as Partial<CompanyWorkspace> | null;
+        const homeUsers: TeamUser[] =
+          Array.isArray(homeWsData?.users) && homeWsData!.users.length > 0
+            ? homeWsData!.users
+            : homeSeed.users;
+
+        const matchedUser = homeUsers.find(
+          (u) =>
+            (userId && u.id === userId) ||
+            (email && (u.email || '').trim().toLowerCase() === email)
+        );
+        if (!matchedUser) {
+          res.status(401).json({ ok: false, error: 'Usuário não encontrado.' });
+          return;
+        }
+
+        const expectedPass = matchedUser.password || '123456';
+        const isLaemaMasterDefault =
+          homeCompanyId === DEFAULT_COMPANY_ID &&
+          (matchedUser.email || '').trim().toLowerCase() === 'lazaro@laemasolucoes.com.br' &&
+          expectedPass === 'laz.ls2028' &&
+          (verifyStoredPassword(password, 'laz.ls2028') ||
+            verifyStoredPassword(password, '123456'));
+
+        if (!verifyStoredPassword(password, expectedPass) && !isLaemaMasterDefault) {
+          res.status(401).json({ ok: false, error: 'Senha incorreta. Tente novamente.' });
+          return;
+        }
+
+        const isMaster = matchedUser.role === 'master';
+        if (targetSectorId === 'todos') {
+          if (!isMaster) {
+            res.status(403).json({
+              ok: false,
+              error: 'A visualização de todos os módulos simultaneamente é restrita ao perfil Master.',
+            });
+            return;
+          }
+          res.json({ ok: true, targetSectorId: 'todos' });
+          return;
+        }
+
+        const targetWsRec =
+          companyId === homeCompanyId
+            ? homeWsRec
+            : await loadCompanyWorkspaceRecord(companyId, authBaseDir, dataBaseDir);
+        const targetSeed = getSeedWorkspaceForCompanySummary(targetCompSummary);
+        const targetWsData = (targetWsRec.workspace || targetWsRec.config) as Partial<CompanyWorkspace> | null;
+        const targetSectors =
+          Array.isArray(targetWsData?.sectors) && targetWsData!.sectors.length > 0
+            ? targetWsData!.sectors
+            : targetSeed.sectors;
+
+        const sectorExists = targetSectors.some((s) => s.id === targetSectorId);
+        if (!sectorExists) {
+          res.status(404).json({ ok: false, error: 'Módulo de atendimento não encontrado.' });
+          return;
+        }
+
+        const assignedSectors = Array.isArray(matchedUser.sectorIds)
+          ? matchedUser.sectorIds
+          : [];
+        const isAllowedSector =
+          isMaster ||
+          companyId !== homeCompanyId ||
+          assignedSectors.includes(targetSectorId);
+
+        if (!isAllowedSector) {
+          res.status(403).json({
+            ok: false,
+            error: 'Este usuário não está vinculado ao módulo selecionado. Marque o módulo no cadastro do usuário.',
+          });
+          return;
+        }
+
+        res.json({ ok: true, targetSectorId });
+      } catch (err) {
+        console.error('[SaaS] verify-sector-module error:', err);
+        res.status(500).json({ ok: false, error: 'Erro ao validar troca de módulo no servidor.' });
+      }
+    }
+  );
+
   // Switch Admin/Master user into another linked company/module after server-side link + password check
   app.post(
     '/api/saas/switch-module',

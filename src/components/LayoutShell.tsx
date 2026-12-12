@@ -168,6 +168,9 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     unlockedProtectedSections,
     switchLinkedModuleWithPassword,
     verifyMenuModulePassword,
+    activeSectorId,
+    userSectors,
+    switchActiveSectorWithPassword,
   } = useCrm();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -187,6 +190,10 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
   const [sectionUnlockPassword, setSectionUnlockPassword] = useState('');
   const [sectionUnlockError, setSectionUnlockError] = useState<string | null>(null);
   const [sectionUnlockSubmitting, setSectionUnlockSubmitting] = useState(false);
+  const [pendingSectorSwitchId, setPendingSectorSwitchId] = useState<string | null>(null);
+  const [sectorSwitchPassword, setSectorSwitchPassword] = useState('');
+  const [sectorSwitchError, setSectorSwitchError] = useState<string | null>(null);
+  const [sectorSwitchSubmitting, setSectorSwitchSubmitting] = useState(false);
   const notifRef = useRef<HTMLDivElement>(null);
 
   const isAdminOrMaster =
@@ -210,10 +217,31 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     [activeSection]
   );
 
-  // Compute pending counters across all company conversations so all attendants see incoming messages
+  // Compute pending counters scoped to active attendance module
   const visibleConversations = useMemo(() => {
-    return activeCompany.conversations;
-  }, [activeCompany.conversations]);
+    if (!activeSectorId || activeSectorId === 'todos') {
+      return activeCompany.conversations;
+    }
+    const defaultSectorId = activeCompany.sectors[0]?.id;
+    return activeCompany.conversations.filter(
+      (c) =>
+        c.sectorId === activeSectorId ||
+        (!c.sectorId && activeSectorId === defaultSectorId)
+    );
+  }, [activeCompany.conversations, activeCompany.sectors, activeSectorId]);
+
+  const activeSectorObj = useMemo(
+    () => activeCompany.sectors.find((s) => s.id === activeSectorId) || null,
+    [activeCompany.sectors, activeSectorId]
+  );
+
+  const pendingSectorObj = useMemo(
+    () =>
+      pendingSectorSwitchId && pendingSectorSwitchId !== 'todos'
+        ? activeCompany.sectors.find((s) => s.id === pendingSectorSwitchId) || null
+        : null,
+    [activeCompany.sectors, pendingSectorSwitchId]
+  );
 
   const unreadInboxCount = useMemo(
     () => visibleConversations.filter((c) => c.status !== 'finalizada' && c.unanswered).length,
@@ -479,6 +507,63 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               </div>
             )}
           </div>
+
+          {/* Módulo / Setor de Atendimento Ativo (troca mediante senha quando há 2+ módulos vinculados) */}
+          {userSectors.length > 0 && (
+            <div className="mt-2.5 pt-2.5 border-t border-slate-200/70">
+              <div className="flex items-center justify-between gap-1 mb-1">
+                <span className="text-[10px] font-medium text-slate-400 leading-none">
+                  Módulo de atendimento
+                </span>
+                {userSectors.length > 1 && (
+                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800">
+                    <Lock className="w-2.5 h-2.5" />
+                    SENHA
+                  </span>
+                )}
+              </div>
+              {userSectors.length > 1 ? (
+                <select
+                  value={activeSectorId || userSectors[0]?.id || ''}
+                  onChange={(e) => {
+                    const targetId = e.target.value;
+                    if (!targetId || targetId === activeSectorId) return;
+                    setPendingSectorSwitchId(targetId);
+                    setSectorSwitchPassword('');
+                    setSectorSwitchError(null);
+                  }}
+                  className="w-full px-2 py-1.5 rounded-lg border border-emerald-200 bg-white text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  title="Alterar módulo de atendimento (exige confirmação de senha)"
+                >
+                  {activeUser.role === 'master' && (
+                    <option value="todos">
+                      {activeSectorId === 'todos'
+                        ? 'Todos os módulos'
+                        : '🔒 Todos os módulos'}
+                    </option>
+                  )}
+                  {userSectors.map((sec) => (
+                    <option key={sec.id} value={sec.id}>
+                      {sec.id === activeSectorId ? sec.name : `🔒 ${sec.name}`}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white/80 border border-slate-200/80 text-xs font-semibold text-slate-700">
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{
+                      backgroundColor:
+                        activeSectorObj?.color || userSectors[0]?.color || '#6D28D9',
+                    }}
+                  />
+                  <span className="truncate">
+                    {activeSectorObj?.name || userSectors[0]?.name}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -1131,6 +1216,110 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                 >
                   {sectionUnlockSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   Desbloquear módulo
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Alterar módulo / setor de atendimento mediante senha */}
+      {pendingSectorSwitchId && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6 space-y-4 border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Lock className="w-4 h-4 text-emerald-600" />
+                Alterar módulo de atendimento
+              </h3>
+              <button
+                type="button"
+                disabled={sectorSwitchSubmitting}
+                onClick={() => {
+                  setPendingSectorSwitchId(null);
+                  setSectorSwitchPassword('');
+                  setSectorSwitchError(null);
+                }}
+                className="text-slate-400 hover:text-slate-600 p-1 disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Digite a senha de{' '}
+              <span className="font-semibold text-slate-900">{activeUser.name}</span>{' '}
+              para alterar o atendimento para o módulo{' '}
+              <span className="font-semibold text-emerald-700">
+                {pendingSectorSwitchId === 'todos'
+                  ? 'Todos os módulos'
+                  : pendingSectorObj?.name || 'selecionado'}
+              </span>
+              .
+            </p>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!pendingSectorSwitchId || sectorSwitchSubmitting) return;
+                setSectorSwitchSubmitting(true);
+                setSectorSwitchError(null);
+                const result = await switchActiveSectorWithPassword(
+                  pendingSectorSwitchId,
+                  sectorSwitchPassword
+                );
+                setSectorSwitchSubmitting(false);
+                if (result.ok) {
+                  setPendingSectorSwitchId(null);
+                  setSectorSwitchPassword('');
+                  setSectorSwitchError(null);
+                } else {
+                  setSectorSwitchError(result.error || 'Senha incorreta.');
+                }
+              }}
+              className="space-y-3"
+            >
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Sua senha de acesso
+                </label>
+                <input
+                  type="password"
+                  required
+                  autoFocus
+                  disabled={sectorSwitchSubmitting}
+                  value={sectorSwitchPassword}
+                  onChange={(e) => {
+                    setSectorSwitchPassword(e.target.value);
+                    if (sectorSwitchError) setSectorSwitchError(null);
+                  }}
+                  placeholder="Digite sua senha"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/25 focus:border-emerald-600"
+                />
+                {sectorSwitchError && (
+                  <p className="mt-1.5 text-xs font-medium text-rose-600">
+                    {sectorSwitchError}
+                  </p>
+                )}
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={sectorSwitchSubmitting}
+                  onClick={() => {
+                    setPendingSectorSwitchId(null);
+                    setSectorSwitchPassword('');
+                    setSectorSwitchError(null);
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium disabled:opacity-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={sectorSwitchSubmitting}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold"
+                >
+                  {sectorSwitchSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Confirmar e Alterar
                 </button>
               </div>
             </form>

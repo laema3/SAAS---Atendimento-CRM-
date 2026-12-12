@@ -32,6 +32,7 @@ export const PainelScreen: React.FC = () => {
   const {
     activeCompany,
     activeUser,
+    activeSectorId,
     setActiveSection,
     openConversationForContact,
     updateActiveCompany,
@@ -45,11 +46,19 @@ export const PainelScreen: React.FC = () => {
   const [initialMessage, setInitialMessage] = useState('');
 
   const visibleConversations = useMemo(() => {
+    if (activeSectorId && activeSectorId !== 'todos') {
+      const defaultSectorId = activeCompany.sectors[0]?.id;
+      return activeCompany.conversations.filter(
+        (c) =>
+          c.sectorId === activeSectorId ||
+          (!c.sectorId && activeSectorId === defaultSectorId)
+      );
+    }
     if (activeUser.role === 'master') return activeCompany.conversations;
     return activeCompany.conversations.filter((c) =>
       activeUser.sectorIds.includes(c.sectorId)
     );
-  }, [activeCompany.conversations, activeUser]);
+  }, [activeCompany.conversations, activeCompany.sectors, activeUser, activeSectorId]);
 
   const openConversations = visibleConversations.filter(
     (c) => c.status !== 'finalizada'

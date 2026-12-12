@@ -12,6 +12,8 @@ import {
   Film,
   Image as ImageIcon,
   Info,
+  Loader2,
+  Lock,
   MessageSquareText,
   Mic,
   PanelRightClose,
@@ -118,6 +120,9 @@ export const CaixaEntradaScreen: React.FC = () => {
     activeUser,
     selectedConversationId,
     setSelectedConversationId,
+    activeSectorId,
+    userSectors,
+    switchActiveSectorWithPassword,
     draftInboxMessage,
     setDraftInboxMessage,
     updateActiveCompany,
@@ -751,10 +756,30 @@ export const CaixaEntradaScreen: React.FC = () => {
     };
   };
 
-  // All attendants with Inbox access see all company conversations in TODAS; specific tabs (Minhas / Fila) filter by assignee/sector
+  // Active attendance module (e.g. Faturamento / Call Center)
+  const [sectorSwitchModalOpen, setSectorSwitchModalOpen] = useState(false);
+  const [sectorSwitchTargetId, setSectorSwitchTargetId] = useState('');
+  const [sectorSwitchPass, setSectorSwitchPass] = useState('');
+  const [sectorSwitchErr, setSectorSwitchErr] = useState<string | null>(null);
+  const [sectorSwitchLoading, setSectorSwitchLoading] = useState(false);
+
+  const activeModuleObj = useMemo(
+    () => activeCompany.sectors.find((s) => s.id === activeSectorId) || null,
+    [activeCompany.sectors, activeSectorId]
+  );
+
+  // Filter inbox conversations by the currently active attendance module (sector)
   const permittedConversations = useMemo(() => {
-    return activeCompany.conversations;
-  }, [activeCompany.conversations]);
+    if (!activeSectorId || activeSectorId === 'todos') {
+      return activeCompany.conversations;
+    }
+    const defaultSectorId = activeCompany.sectors[0]?.id;
+    return activeCompany.conversations.filter(
+      (conv) =>
+        conv.sectorId === activeSectorId ||
+        (!conv.sectorId && activeSectorId === defaultSectorId)
+    );
+  }, [activeCompany.conversations, activeCompany.sectors, activeSectorId]);
 
   const filteredConversations = useMemo(() => {
     const matched = permittedConversations.filter((conv) => {
@@ -1829,6 +1854,48 @@ export const CaixaEntradaScreen: React.FC = () => {
         } md:flex flex-col w-full md:w-[310px] lg:w-[320px] shrink-0 bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden`}
       >
         <div className="p-3.5 border-b border-slate-100/80 space-y-2">
+          {/* Active Attendance Module Strip + Password-Protected Switch Button */}
+          {userSectors.length > 0 && (
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200/80">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span
+                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                  style={{
+                    backgroundColor:
+                      activeSectorId === 'todos'
+                        ? '#6D28D9'
+                        : activeModuleObj?.color || userSectors[0]?.color || '#16A34A',
+                  }}
+                />
+                <span className="text-[11px] font-bold text-slate-800 truncate">
+                  {activeSectorId === 'todos'
+                    ? 'Todos os módulos'
+                    : activeModuleObj?.name || userSectors[0]?.name}
+                </span>
+              </div>
+              {userSectors.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextDefault =
+                      userSectors.find((s) => s.id !== activeSectorId)?.id ||
+                      userSectors[0]?.id ||
+                      '';
+                    setSectorSwitchTargetId(nextDefault);
+                    setSectorSwitchPass('');
+                    setSectorSwitchErr(null);
+                    setSectorSwitchModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold whitespace-nowrap transition-colors shrink-0"
+                  title="Trocar de módulo de atendimento mediante senha"
+                >
+                  <Lock className="w-2.5 h-2.5" />
+                  Alterar módulo
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="flex items-center gap-2">
             <div className="relative flex-1">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -1843,7 +1910,11 @@ export const CaixaEntradaScreen: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                setNewCallSectorId(activeCompany.sectors[0]?.id || '');
+                setNewCallSectorId(
+                  activeSectorId && activeSectorId !== 'todos'
+                    ? activeSectorId
+                    : activeCompany.sectors[0]?.id || ''
+                );
                 setCreateCallModalOpen(true);
               }}
               className="px-2.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold whitespace-nowrap flex items-center gap-1 shadow-2xs transition-colors shrink-0"
@@ -3726,6 +3797,116 @@ export const CaixaEntradaScreen: React.FC = () => {
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Alterar módulo de atendimento mediante senha */}
+      {sectorSwitchModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-sm p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Lock className="w-4 h-4 text-emerald-600" />
+                Alterar módulo de atendimento
+              </h3>
+              <button
+                type="button"
+                disabled={sectorSwitchLoading}
+                onClick={() => setSectorSwitchModalOpen(false)}
+                className="text-slate-400 hover:text-slate-600 p-1 disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Escolha para qual módulo vinculado deseja ir e confirme com a senha de{' '}
+              <span className="font-semibold text-slate-900">{activeUser.name}</span>.
+            </p>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!sectorSwitchTargetId || sectorSwitchLoading) return;
+                setSectorSwitchLoading(true);
+                setSectorSwitchErr(null);
+                const result = await switchActiveSectorWithPassword(
+                  sectorSwitchTargetId,
+                  sectorSwitchPass
+                );
+                setSectorSwitchLoading(false);
+                if (result.ok) {
+                  setSectorSwitchModalOpen(false);
+                  setSectorSwitchPass('');
+                  setSectorSwitchErr(null);
+                } else {
+                  setSectorSwitchErr(result.error || 'Senha incorreta.');
+                }
+              }}
+              className="space-y-3"
+            >
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Módulo de destino
+                </label>
+                <select
+                  value={sectorSwitchTargetId}
+                  disabled={sectorSwitchLoading}
+                  onChange={(e) => setSectorSwitchTargetId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500/25 focus:border-emerald-600"
+                >
+                  {activeUser.role === 'master' && (
+                    <option value="todos">Todos os módulos</option>
+                  )}
+                  {userSectors.map((sec) => (
+                    <option key={sec.id} value={sec.id}>
+                      {sec.name}
+                      {sec.id === activeSectorId ? ' (Atual)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Sua senha de acesso
+                </label>
+                <input
+                  type="password"
+                  required
+                  autoFocus
+                  disabled={sectorSwitchLoading}
+                  value={sectorSwitchPass}
+                  onChange={(e) => {
+                    setSectorSwitchPass(e.target.value);
+                    if (sectorSwitchErr) setSectorSwitchErr(null);
+                  }}
+                  placeholder="Digite sua senha"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/25 focus:border-emerald-600"
+                />
+                {sectorSwitchErr && (
+                  <p className="mt-1.5 text-xs font-medium text-rose-600">
+                    {sectorSwitchErr}
+                  </p>
+                )}
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={sectorSwitchLoading}
+                  onClick={() => setSectorSwitchModalOpen(false)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium disabled:opacity-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={sectorSwitchLoading || sectorSwitchTargetId === activeSectorId}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold"
+                >
+                  {sectorSwitchLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Confirmar e Alterar
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

@@ -40,6 +40,7 @@ import {
   SaasCompanyStatus,
   SaasCompanySummary,
   SaasPlanId,
+  Sector,
   SectionId,
   TeamUser,
   UserRole,
@@ -311,6 +312,12 @@ interface CrmContextValue {
   ) => Promise<{ ok: boolean; error?: string }>;
   verifyMenuModulePassword: (
     sectionId: SectionId,
+    password: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  activeSectorId: string;
+  userSectors: Sector[];
+  switchActiveSectorWithPassword: (
+    targetSectorId: string,
     password: string
   ) => Promise<{ ok: boolean; error?: string }>;
   smartLogin: (
@@ -1071,6 +1078,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [saasCompanies, setSaasCompanies] = useState<SaasCompanySummary[]>([]);
   const [homeSession, setHomeSession] = useState<HomeModuleSession | null>(null);
   const [unlockedProtectedSections, setUnlockedProtectedSections] = useState<SectionId[]>([]);
+  const [activeSectorId, setActiveSectorId] = useState<string>('');
 
   // Keep WhatsApp API client pointed at the currently active company's isolated Baileys instance
   useEffect(() => {
@@ -2701,6 +2709,105 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         c.status !== 'bloqueado'
     );
   }, [isSuperAdmin, saasCompanies, homeSession, activeUser, activeCompany.id]);
+
+  const userSectors = useMemo<Sector[]>(() => {
+    const allSectors = activeCompany.sectors || [];
+    if (allSectors.length === 0) return [];
+    const assignedIds = Array.isArray(activeUser?.sectorIds) ? activeUser.sectorIds : [];
+    const matched = allSectors.filter((s) => assignedIds.includes(s.id));
+    if (matched.length > 0) return matched;
+    if (activeUser?.role === 'master') return allSectors;
+    return [allSectors[0]];
+  }, [activeCompany.sectors, activeUser?.sectorIds, activeUser?.role]);
+
+  // Keep activeSectorId valid whenever company, user, or assigned modules change
+  useEffect(() => {
+    if (activeSectorId === 'todos' && activeUser?.role === 'master') {
+      return;
+    }
+    if (userSectors.some((s) => s.id === activeSectorId)) {
+      return;
+    }
+    if (
+      activeUser?.role === 'master' &&
+      userSectors.length === activeCompany.sectors.length &&
+      activeCompany.sectors.length > 1
+    ) {
+      setActiveSectorId('todos');
+      return;
+    }
+    setActiveSectorId(userSectors[0]?.id || activeCompany.sectors[0]?.id || '');
+  }, [activeCompany.id, activeCompany.sectors, activeUser?.id, activeUser?.role, userSectors, activeSectorId]);
+
+  const switchActiveSectorWithPassword = async (
+    targetSectorId: string,
+    password: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const cleanTarget = (targetSectorId || '').trim();
+    const cleanPassword = String(password || '');
+    if (!cleanTarget) {
+      return { ok: false, error: 'Selecione o módulo de atendimento desejado.' };
+    }
+    if (!cleanPassword) {
+      return { ok: false, error: 'Informe sua senha para alterar o módulo.' };
+    }
+
+    const originCompanyId = homeSession?.homeCompanyId || activeCompanyRef.current.id;
+    const originUserId = homeSession?.userId || activeUser.id;
+    const originEmail = homeSession?.email || activeUser.email;
+
+    try {
+      const res = await fetch('/api/saas/verify-sector-module', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'LaemaCRM',
+        },
+        body: JSON.stringify({
+          companyId: activeCompanyRef.current.id,
+          homeCompanyId: originCompanyId,
+          userId: originUserId,
+          email: originEmail,
+          password: cleanPassword,
+          targetSectorId: cleanTarget,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        return {
+          ok: false,
+          error:
+            data?.error ||
+            'Senha incorreta ou usuário sem permissão para este módulo.',
+        };
+      }
+
+      setActiveSectorId(cleanTarget);
+      const targetSectorObj = activeCompanyRef.current.sectors.find(
+        (s) => s.id === cleanTarget
+      );
+      const targetName =
+        cleanTarget === 'todos'
+          ? 'Todos os módulos'
+          : targetSectorObj?.name || 'Módulo selecionado';
+
+      // Select the latest conversation in the new module so Inbox opens directly into it
+      const nextConv =
+        cleanTarget === 'todos'
+          ? activeCompanyRef.current.conversations[0]
+          : activeCompanyRef.current.conversations.find(
+              (c) => c.sectorId === cleanTarget
+            );
+      setSelectedConversationId(nextConv?.id ?? null);
+      showToast(`Módulo ativo alterado para: ${targetName}`, 'success');
+      return { ok: true };
+    } catch {
+      return {
+        ok: false,
+        error: 'Erro de comunicação com o servidor ao validar a senha.',
+      };
+    }
+  };
 
   const pageBootTsRef = useRef<number>(Date.now());
   const lastIncomingTsRef = useRef<number>(0);
@@ -4809,6 +4916,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         unlockedProtectedSections,
         switchLinkedModuleWithPassword,
         verifyMenuModulePassword,
+        activeSectorId,
+        userSectors,
+        switchActiveSectorWithPassword,
         smartLogin,
       }}
     >
