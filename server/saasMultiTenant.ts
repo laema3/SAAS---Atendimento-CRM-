@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { Express, Request, Response, NextFunction } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -40,6 +41,77 @@ export function sanitizeCompanyId(raw?: unknown): string {
   if (cleaned.length < 2 || cleaned.length > 64) return DEFAULT_COMPANY_ID;
   if (/^dedet/i.test(cleaned)) return LS_GUARATO_COMPANY_ID;
   return cleaned;
+}
+
+function safeTimingEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function verifyStoredPassword(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  if (expected.startsWith('scrypt$')) {
+    const parts = expected.split('$');
+    if (parts.length === 3) {
+      const salt = parts[1];
+      const storedHex = parts[2];
+      try {
+        const derived = crypto.scryptSync(provided, salt, 32).toString('hex');
+        return safeTimingEqual(derived, storedHex);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  return safeTimingEqual(provided, expected);
+}
+
+const modulePassAttempts = new Map<string, { count: number; resetAt: number }>();
+const MODULE_PASS_WINDOW_MS = 5 * 60 * 1000;
+const MODULE_PASS_MAX_ATTEMPTS = 12;
+
+function checkModulePassRateLimit(key: string): boolean {
+  const now = Date.now();
+  const entry = modulePassAttempts.get(key);
+  if (!entry || now > entry.resetAt) {
+    if (modulePassAttempts.size > 1000) {
+      for (const [k, v] of modulePassAttempts.entries()) {
+        if (now > v.resetAt) modulePassAttempts.delete(k);
+      }
+    }
+    modulePassAttempts.set(key, { count: 1, resetAt: now + MODULE_PASS_WINDOW_MS });
+    return true;
+  }
+  if (entry.count >= MODULE_PASS_MAX_ATTEMPTS) {
+    return false;
+  }
+  entry.count += 1;
+  return true;
+}
+
+function sanitizeLinkedCompanyIds(
+  rawIds: unknown,
+  selfCompanyId: string,
+  validIds: Set<string>,
+  allowLaema = false
+): string[] {
+  if (!Array.isArray(rawIds)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawIds) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const cid = sanitizeCompanyId(raw);
+    if (cid === selfCompanyId) continue;
+    if (!allowLaema && cid === DEFAULT_COMPANY_ID) continue;
+    if (!validIds.has(cid)) continue;
+    if (seen.has(cid)) continue;
+    seen.add(cid);
+    out.push(cid);
+  }
+  return out;
 }
 
 export function extractCompanyIdFromReq(req: Request): string {
@@ -519,6 +591,7 @@ export function buildNewTenantWorkspace(params: {
   masterName: string;
   masterEmail: string;
   masterPassword: string;
+  masterLinkedCompanyIds?: string[];
 }): CompanyWorkspace {
   const effectiveHasScheduling =
     typeof params.hasScheduling === 'boolean'
@@ -573,6 +646,11 @@ export function buildNewTenantWorkspace(params: {
     initials,
     avatarBg: '#6D28D9',
     allowedSections: clientMasterSections,
+    linkedCompanyIds:
+      Array.isArray(params.masterLinkedCompanyIds) &&
+      params.masterLinkedCompanyIds.length > 0
+        ? params.masterLinkedCompanyIds
+        : [],
   };
 
   const disabledSections: SectionId[] = effectiveHasScheduling
@@ -848,6 +926,9 @@ export function registerSaasRoutes(
           usersCount: users.length > 0 ? users.length : item.usersCount || 1,
           masterName: master?.name || item.masterName,
           masterEmail: master?.email || item.masterEmail,
+          masterLinkedCompanyIds: Array.isArray(master?.linkedCompanyIds)
+            ? master.linkedCompanyIds
+            : [],
           whatsappStatus: waInfo.connected ? 'conectado' : 'desconectado',
           whatsappNumber: waInfo.phoneNumber || item.whatsappNumber || '',
         });
@@ -880,6 +961,7 @@ export function registerSaasRoutes(
           masterName?: string;
           masterEmail?: string;
           masterPassword?: string;
+          masterLinkedCompanyIds?: string[];
         };
 
         const name = (body?.name || '').trim();
@@ -1023,6 +1105,17 @@ export function registerSaasRoutes(
             if (masterIdx < 0) {
               masterIdx = nextUsers.findIndex((u) => u.role === 'master');
             }
+            const validRegistryIds = new Set(registry.map((c) => c.id));
+            const sanitizedMasterLinks =
+              body.masterLinkedCompanyIds !== undefined
+                ? sanitizeLinkedCompanyIds(
+                    body.masterLinkedCompanyIds,
+                    companyId,
+                    validRegistryIds,
+                    companyId === DEFAULT_COMPANY_ID
+                  )
+                : undefined;
+
             if (masterIdx >= 0) {
               nextUsers[masterIdx] = {
                 ...nextUsers[masterIdx],
@@ -1033,6 +1126,9 @@ export function registerSaasRoutes(
                   masterPassword.length >= 4
                     ? masterPassword
                     : nextUsers[masterIdx].password,
+                ...(sanitizedMasterLinks !== undefined
+                  ? { linkedCompanyIds: sanitizedMasterLinks }
+                  : {}),
               };
             } else {
               nextUsers.unshift({
@@ -1046,6 +1142,7 @@ export function registerSaasRoutes(
                 initials: (masterName || 'MA').slice(0, 2).toUpperCase(),
                 avatarBg: '#6D28D9',
                 allowedSections: DEFAULT_MASTER_SECTIONS,
+                linkedCompanyIds: sanitizedMasterLinks || [],
               });
             }
 
@@ -1114,6 +1211,13 @@ export function registerSaasRoutes(
 
         // Create brand-new tenant company workspace
         const passwordToUse = masterPassword.length >= 4 ? masterPassword : '123456';
+        const validRegistryIdsForCreate = new Set(registry.map((c) => c.id));
+        const sanitizedNewMasterLinks = sanitizeLinkedCompanyIds(
+          body?.masterLinkedCompanyIds,
+          companyId,
+          validRegistryIdsForCreate,
+          false
+        );
         const newWorkspace = buildNewTenantWorkspace({
           id: companyId,
           name,
@@ -1128,6 +1232,7 @@ export function registerSaasRoutes(
           masterName,
           masterEmail,
           masterPassword: passwordToUse,
+          masterLinkedCompanyIds: sanitizedNewMasterLinks,
         });
 
         await saveCompanyWorkspaceRecord(companyId, authBaseDir, dataBaseDir, {
@@ -1149,6 +1254,7 @@ export function registerSaasRoutes(
           usersCount: 1,
           masterName,
           masterEmail,
+          masterLinkedCompanyIds: sanitizedNewMasterLinks,
           whatsappStatus: 'desconectado',
           whatsappNumber: '',
           expiresAt: body?.expiresAt || '2027-12-31',
@@ -1373,6 +1479,265 @@ export function registerSaasRoutes(
       });
     }
   });
+
+  // Verify Admin/Master password before unlocking a password-protected menu module
+  app.post(
+    '/api/saas/verify-module-password',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      try {
+        const body = (req.body || {}) as {
+          companyId?: unknown;
+          userId?: unknown;
+          email?: unknown;
+          password?: unknown;
+        };
+        const companyId = sanitizeCompanyId(body.companyId);
+        const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+        const email =
+          typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+        const password = typeof body.password === 'string' ? body.password : '';
+
+        if ((!userId && !email) || !password) {
+          res.status(400).json({ ok: false, error: 'Informe sua senha para continuar.' });
+          return;
+        }
+
+        const rateKey = `${req.ip || 'local'}:${companyId}:${userId || email}`;
+        if (!checkModulePassRateLimit(rateKey)) {
+          res.status(429).json({
+            ok: false,
+            error: 'Muitas tentativas de senha. Aguarde alguns minutos e tente novamente.',
+          });
+          return;
+        }
+
+        const registry = await loadSaasRegistry(dataBaseDir);
+        const compSummary = registry.find((c) => c.id === companyId);
+        if (!compSummary) {
+          res.status(404).json({ ok: false, error: 'Empresa de origem não encontrada.' });
+          return;
+        }
+
+        const wsRec = await loadCompanyWorkspaceRecord(
+          companyId,
+          authBaseDir,
+          dataBaseDir
+        );
+        const seedWs = getSeedWorkspaceForCompanySummary(compSummary);
+        const wsData = (wsRec.workspace || wsRec.config) as Partial<CompanyWorkspace> | null;
+        const users: TeamUser[] =
+          Array.isArray(wsData?.users) && wsData!.users.length > 0
+            ? wsData!.users
+            : seedWs.users;
+
+        const matchedUser = users.find(
+          (u) =>
+            (userId && u.id === userId) ||
+            (email && (u.email || '').trim().toLowerCase() === email)
+        );
+        if (!matchedUser) {
+          res.status(401).json({ ok: false, error: 'Usuário não encontrado.' });
+          return;
+        }
+
+        if (matchedUser.role !== 'master' && matchedUser.role !== 'administrativo') {
+          res.status(403).json({
+            ok: false,
+            error: 'Apenas usuários Administrativo e Master podem desbloquear módulos adicionais.',
+          });
+          return;
+        }
+
+        const expectedPass = matchedUser.password || '123456';
+        const isLaemaMasterDefault =
+          companyId === DEFAULT_COMPANY_ID &&
+          (matchedUser.email || '').trim().toLowerCase() === 'lazaro@laemasolucoes.com.br' &&
+          expectedPass === 'laz.ls2028' &&
+          (verifyStoredPassword(password, 'laz.ls2028') ||
+            verifyStoredPassword(password, '123456'));
+
+        if (!verifyStoredPassword(password, expectedPass) && !isLaemaMasterDefault) {
+          res.status(401).json({ ok: false, error: 'Senha incorreta. Tente novamente.' });
+          return;
+        }
+
+        res.json({ ok: true });
+      } catch (err) {
+        console.error('[SaaS] verify-module-password error:', err);
+        res.status(500).json({ ok: false, error: 'Erro ao validar senha no servidor.' });
+      }
+    }
+  );
+
+  // Switch Admin/Master user into another linked company/module after server-side link + password check
+  app.post(
+    '/api/saas/switch-module',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      try {
+        const body = (req.body || {}) as {
+          homeCompanyId?: unknown;
+          userId?: unknown;
+          email?: unknown;
+          password?: unknown;
+          targetCompanyId?: unknown;
+        };
+
+        const homeCompanyId = sanitizeCompanyId(body.homeCompanyId);
+        const targetCompanyId = sanitizeCompanyId(body.targetCompanyId);
+        const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+        const email =
+          typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+        const password = typeof body.password === 'string' ? body.password : '';
+
+        if ((!userId && !email) || !password || !targetCompanyId) {
+          res.status(400).json({
+            ok: false,
+            error: 'Informe a senha e o módulo de destino.',
+          });
+          return;
+        }
+
+        const rateKey = `${req.ip || 'local'}:${homeCompanyId}:${userId || email}`;
+        if (!checkModulePassRateLimit(rateKey)) {
+          res.status(429).json({
+            ok: false,
+            error: 'Muitas tentativas de senha. Aguarde alguns minutos e tente novamente.',
+          });
+          return;
+        }
+
+        const registry = await loadSaasRegistry(dataBaseDir);
+        const homeSummary = registry.find((c) => c.id === homeCompanyId);
+        const targetSummary = registry.find((c) => c.id === targetCompanyId);
+        if (!homeSummary || !targetSummary) {
+          res.status(404).json({ ok: false, error: 'Módulo / empresa não encontrado.' });
+          return;
+        }
+
+        const homeWsRec = await loadCompanyWorkspaceRecord(
+          homeCompanyId,
+          authBaseDir,
+          dataBaseDir
+        );
+        const homeSeed = getSeedWorkspaceForCompanySummary(homeSummary);
+        const homeWsData = (homeWsRec.workspace || homeWsRec.config) as Partial<CompanyWorkspace> | null;
+        const homeUsers: TeamUser[] =
+          Array.isArray(homeWsData?.users) && homeWsData!.users.length > 0
+            ? homeWsData!.users
+            : homeSeed.users;
+
+        const homeUser = homeUsers.find(
+          (u) =>
+            (userId && u.id === userId) ||
+            (email && (u.email || '').trim().toLowerCase() === email)
+        );
+        if (!homeUser) {
+          res.status(401).json({ ok: false, error: 'Usuário não encontrado na empresa de origem.' });
+          return;
+        }
+
+        if (homeUser.role !== 'master' && homeUser.role !== 'administrativo') {
+          res.status(403).json({
+            ok: false,
+            error: 'Somente usuários Administrativo e Master podem acessar outros módulos.',
+          });
+          return;
+        }
+
+        const expectedPass = homeUser.password || '123456';
+        const isSuperAdmin =
+          homeCompanyId === DEFAULT_COMPANY_ID && homeUser.role === 'master';
+        const isLaemaMasterDefault =
+          isSuperAdmin &&
+          (homeUser.email || '').trim().toLowerCase() === 'lazaro@laemasolucoes.com.br' &&
+          expectedPass === 'laz.ls2028' &&
+          (verifyStoredPassword(password, 'laz.ls2028') ||
+            verifyStoredPassword(password, '123456'));
+
+        if (!verifyStoredPassword(password, expectedPass) && !isLaemaMasterDefault) {
+          res.status(401).json({ ok: false, error: 'Senha incorreta. Acesso ao módulo negado.' });
+          return;
+        }
+
+        if (
+          targetCompanyId === DEFAULT_COMPANY_ID &&
+          !isSuperAdmin &&
+          homeCompanyId !== DEFAULT_COMPANY_ID
+        ) {
+          res.status(403).json({
+            ok: false,
+            error: 'Acesso ao painel principal da plataforma é restrito ao Super Admin.',
+          });
+          return;
+        }
+
+        const allowedLinkedIds = Array.isArray(homeUser.linkedCompanyIds)
+          ? homeUser.linkedCompanyIds.filter(
+              (cid) => cid && (isSuperAdmin || cid !== DEFAULT_COMPANY_ID)
+            )
+          : [];
+        const isAllowedTarget =
+          isSuperAdmin ||
+          targetCompanyId === homeCompanyId ||
+          allowedLinkedIds.includes(targetCompanyId);
+
+        if (!isAllowedTarget) {
+          res.status(403).json({
+            ok: false,
+            error:
+              'Este usuário não está vinculado ao módulo selecionado. Realize a vinculação no cadastro do usuário.',
+          });
+          return;
+        }
+
+        if (targetSummary.status === 'bloqueado' && !isSuperAdmin) {
+          res.status(403).json({
+            ok: false,
+            error: `O módulo "${targetSummary.name}" está temporariamente bloqueado.`,
+          });
+          return;
+        }
+
+        const targetWsRec = await loadCompanyWorkspaceRecord(
+          targetCompanyId,
+          authBaseDir,
+          dataBaseDir
+        );
+        const targetSeed = getSeedWorkspaceForCompanySummary(targetSummary);
+        const effectiveWorkspace = (targetWsRec.workspace || targetSeed) as Record<string, unknown>;
+        const effectiveConfig = (targetWsRec.config || targetSeed) as Record<string, unknown>;
+
+        res.json({
+          ok: true,
+          companyId: targetCompanyId,
+          companySummary: targetSummary,
+          workspace: effectiveWorkspace,
+          config: effectiveConfig,
+          updatedAt: targetWsRec.updatedAt,
+          configUpdatedAt: targetWsRec.configUpdatedAt,
+          authorizedUser: {
+            id: homeUser.id,
+            name: homeUser.name,
+            email: homeUser.email,
+            role: homeUser.role,
+            initials: homeUser.initials,
+            avatarBg: homeUser.avatarBg,
+            allowedSections: homeUser.allowedSections,
+            linkedCompanyIds: allowedLinkedIds,
+            passwordProtectedSections: homeUser.passwordProtectedSections || [],
+          },
+        });
+      } catch (err) {
+        console.error('[SaaS] switch-module error:', err);
+        res.status(500).json({
+          ok: false,
+          error: 'Erro ao validar acesso ao módulo no servidor.',
+        });
+      }
+    }
+  );
 
   app.get('/api/saas/segments', async (_req: Request, res: Response) => {
     try {

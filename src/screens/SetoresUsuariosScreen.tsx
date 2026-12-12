@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import {
   AlertTriangle,
+  Building2,
   CheckSquare,
   Clock,
   Cloud,
   KeyRound,
+  Lock,
   Pencil,
   Plus,
   Shield,
@@ -39,6 +41,8 @@ export const SetoresUsuariosScreen: React.FC = () => {
     logAudit,
     syncActiveCompanyToCloud,
     cloudSyncStatus,
+    saasCompanies,
+    isSuperAdmin,
   } = useCrm();
 
   const isAdminOrMaster =
@@ -67,6 +71,19 @@ export const SetoresUsuariosScreen: React.FC = () => {
   const [uAllowedSections, setUAllowedSections] = useState<SectionId[]>(
     DEFAULT_ATENDENTE_SECTIONS
   );
+  const [uLinkedCompanyIds, setULinkedCompanyIds] = useState<string[]>([]);
+  const [uProtectedSections, setUProtectedSections] = useState<SectionId[]>([]);
+
+  const assignableMenuSections = ALL_MENU_SECTIONS.filter(
+    (s) => s.id !== 'redes_sociais' || activeCompany.id === 'laema'
+  );
+  const linkableCompanies = saasCompanies.filter(
+    (c) =>
+      c.id !== activeCompany.id &&
+      (isSuperAdmin || c.id !== 'laema') &&
+      c.status !== 'bloqueado'
+  );
+  const canAssignModuleLinks = uRole === 'master' || uRole === 'administrativo';
 
   // Dedicated Change Password Modal State
   const [passwordModalUser, setPasswordModalUser] = useState<TeamUser | null>(null);
@@ -145,34 +162,65 @@ export const SetoresUsuariosScreen: React.FC = () => {
   // --- User Handlers ---
   const handleToggleSection = (secId: SectionId) => {
     if (!isAdminOrMaster) return;
-    setUAllowedSections((prev) =>
+    setUAllowedSections((prev) => {
+      const removing = prev.includes(secId);
+      if (removing) {
+        setUProtectedSections((curr) => curr.filter((id) => id !== secId));
+        return prev.filter((id) => id !== secId);
+      }
+      return [...prev, secId];
+    });
+  };
+
+  const handleToggleProtectedSection = (secId: SectionId) => {
+    if (!isAdminOrMaster || !canAssignModuleLinks) return;
+    setUProtectedSections((prev) =>
       prev.includes(secId) ? prev.filter((id) => id !== secId) : [...prev, secId]
+    );
+  };
+
+  const handleToggleLinkedCompany = (companyId: string) => {
+    if (!isAdminOrMaster || !canAssignModuleLinks) return;
+    setULinkedCompanyIds((prev) =>
+      prev.includes(companyId)
+        ? prev.filter((id) => id !== companyId)
+        : [...prev, companyId]
     );
   };
 
   const handleSelectAllSections = () => {
     if (!isAdminOrMaster) return;
-    setUAllowedSections(ALL_MENU_SECTIONS.map((s) => s.id));
+    setUAllowedSections(assignableMenuSections.map((s) => s.id));
   };
 
   const handleDeselectAllSections = () => {
     if (!isAdminOrMaster) return;
     setUAllowedSections([]);
+    setUProtectedSections([]);
   };
 
   const handleSetPresetAtendente = () => {
     if (!isAdminOrMaster) return;
     setUAllowedSections(DEFAULT_ATENDENTE_SECTIONS);
+    setUProtectedSections((prev) =>
+      prev.filter((id) => DEFAULT_ATENDENTE_SECTIONS.includes(id))
+    );
   };
 
   const handleRoleChange = (newRole: UserRole) => {
     if (!isAdminOrMaster) return;
     setURole(newRole);
     if (newRole === 'master') {
-      setUAllowedSections(DEFAULT_MASTER_SECTIONS);
+      setUAllowedSections(
+        activeCompany.id === 'laema'
+          ? DEFAULT_MASTER_SECTIONS
+          : DEFAULT_MASTER_SECTIONS.filter((s) => s !== 'redes_sociais')
+      );
     } else if (newRole === 'administrativo') {
       setUAllowedSections(DEFAULT_ADMIN_SECTIONS);
     } else {
+      setULinkedCompanyIds([]);
+      setUProtectedSections([]);
       if (uAllowedSections.length >= DEFAULT_ADMIN_SECTIONS.length) {
         setUAllowedSections(DEFAULT_ATENDENTE_SECTIONS);
       }
@@ -188,6 +236,8 @@ export const SetoresUsuariosScreen: React.FC = () => {
     setURole('usuario');
     setUSectorId(activeCompany.sectors[0]?.id || '');
     setUAllowedSections(DEFAULT_ATENDENTE_SECTIONS);
+    setULinkedCompanyIds([]);
+    setUProtectedSections([]);
     setUserModalOpen(true);
   };
 
@@ -199,12 +249,32 @@ export const SetoresUsuariosScreen: React.FC = () => {
     setUPassword(user.password || '');
     setURole(user.role);
     setUSectorId(user.sectorIds[0] || activeCompany.sectors[0]?.id || '');
-    setUAllowedSections(
+    const resolvedAllowed =
       user.allowedSections && user.allowedSections.length > 0
         ? user.allowedSections
         : user.role === 'master'
         ? DEFAULT_MASTER_SECTIONS
-        : DEFAULT_ATENDENTE_SECTIONS
+        : user.role === 'administrativo'
+        ? DEFAULT_ADMIN_SECTIONS
+        : DEFAULT_ATENDENTE_SECTIONS;
+    setUAllowedSections(
+      activeCompany.id === 'laema'
+        ? resolvedAllowed
+        : resolvedAllowed.filter((s) => s !== 'redes_sociais')
+    );
+    setULinkedCompanyIds(
+      user.role === 'master' || user.role === 'administrativo'
+        ? Array.isArray(user.linkedCompanyIds)
+          ? user.linkedCompanyIds
+          : []
+        : []
+    );
+    setUProtectedSections(
+      user.role === 'master' || user.role === 'administrativo'
+        ? Array.isArray(user.passwordProtectedSections)
+          ? user.passwordProtectedSections
+          : []
+        : []
     );
     setUserModalOpen(true);
   };
@@ -257,6 +327,31 @@ export const SetoresUsuariosScreen: React.FC = () => {
       return;
     }
 
+    const sanitizedAllowed =
+      activeCompany.id === 'laema'
+        ? uAllowedSections
+        : uAllowedSections.filter((s) => s !== 'redes_sociais');
+
+    const sanitizedLinkedCompanies =
+      uRole === 'master' || uRole === 'administrativo'
+        ? Array.from(
+            new Set(
+              uLinkedCompanyIds.filter(
+                (id) => id && id !== activeCompany.id && (isSuperAdmin || id !== 'laema')
+              )
+            )
+          )
+        : [];
+
+    const sanitizedProtectedSections =
+      uRole === 'master' || uRole === 'administrativo'
+        ? Array.from(
+            new Set(
+              uProtectedSections.filter((secId) => sanitizedAllowed.includes(secId))
+            )
+          )
+        : [];
+
     if (editingUserId) {
       updateActiveCompany((comp) => ({
         ...comp,
@@ -269,7 +364,9 @@ export const SetoresUsuariosScreen: React.FC = () => {
                   email: uEmail.trim(),
                   password: uPassword.trim() || u.password || '123456',
                   role: uRole,
-                  allowedSections: uAllowedSections,
+                  allowedSections: sanitizedAllowed,
+                  linkedCompanyIds: sanitizedLinkedCompanies,
+                  passwordProtectedSections: sanitizedProtectedSections,
                   sectorIds:
                     uRole === 'master'
                       ? comp.sectors.map((s) => s.id)
@@ -277,7 +374,12 @@ export const SetoresUsuariosScreen: React.FC = () => {
                       ? [uSectorId]
                       : [],
                   initials: getInitials(uName.trim()),
-                  avatarBg: uRole === 'master' ? '#6D28D9' : '#0284C7',
+                  avatarBg:
+                    uRole === 'master'
+                      ? '#6D28D9'
+                      : uRole === 'administrativo'
+                      ? '#0F766E'
+                      : '#0284C7',
                 }
               : {
                   ...u,
@@ -302,7 +404,9 @@ export const SetoresUsuariosScreen: React.FC = () => {
             email: uEmail.trim(),
             password: uPassword.trim() || '123456',
             role: uRole,
-            allowedSections: uAllowedSections,
+            allowedSections: sanitizedAllowed,
+            linkedCompanyIds: sanitizedLinkedCompanies,
+            passwordProtectedSections: sanitizedProtectedSections,
             sectorIds:
               uRole === 'master'
                 ? comp.sectors.map((s) => s.id)
@@ -311,7 +415,12 @@ export const SetoresUsuariosScreen: React.FC = () => {
                 : [],
             status: 'online',
             initials: getInitials(uName.trim()),
-            avatarBg: uRole === 'master' ? '#6D28D9' : '#0284C7',
+            avatarBg:
+              uRole === 'master'
+                ? '#6D28D9'
+                : uRole === 'administrativo'
+                ? '#0F766E'
+                : '#0284C7',
           },
         ],
       }));
@@ -571,23 +680,55 @@ export const SetoresUsuariosScreen: React.FC = () => {
                         </span>
                       </td>
                       <td className="py-3 px-4 text-xs">
-                        <span
-                          title={allowed
-                            .map((id) =>
-                              getMenuSectionLabel(id, activeCompany.customMenuLabels)
-                            )
-                            .join(', ')}
-                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium cursor-help ${
-                            isFull
-                              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                              : 'bg-slate-100 text-slate-700 border border-slate-200'
-                          }`}
-                        >
-                          <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                          {isFull
-                            ? `Acesso total (${allowed.length}/${total})`
-                            : `${allowed.length} de ${total} menus`}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            title={allowed
+                              .map((id) =>
+                                getMenuSectionLabel(id, activeCompany.customMenuLabels)
+                              )
+                              .join(', ')}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium cursor-help ${
+                              isFull
+                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                : 'bg-slate-100 text-slate-700 border border-slate-200'
+                            }`}
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                            {isFull
+                              ? `Acesso total (${allowed.length}/${total})`
+                              : `${allowed.length} de ${total} menus`}
+                          </span>
+                          {(u.role === 'master' || u.role === 'administrativo') &&
+                            (u.linkedCompanyIds?.length || 0) > 0 && (
+                              <span
+                                title={`Módulos vinculados mediante senha: ${u.linkedCompanyIds
+                                  ?.map(
+                                    (cid) =>
+                                      saasCompanies.find((c) => c.id === cid)?.name || cid
+                                  )
+                                  .join(', ')}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-purple-50 text-[#6D28D9] border border-purple-200"
+                              >
+                                <Lock className="w-3 h-3 shrink-0" />
+                                +{u.linkedCompanyIds?.length} módulo
+                                {(u.linkedCompanyIds?.length || 0) > 1 ? 's' : ''}
+                              </span>
+                            )}
+                          {(u.role === 'master' || u.role === 'administrativo') &&
+                            (u.passwordProtectedSections?.length || 0) > 0 && (
+                              <span
+                                title={`Menus com confirmação de senha: ${u.passwordProtectedSections
+                                  ?.map((sid) =>
+                                    getMenuSectionLabel(sid, activeCompany.customMenuLabels)
+                                  )
+                                  .join(', ')}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200"
+                              >
+                                <KeyRound className="w-3 h-3 shrink-0" />
+                                {u.passwordProtectedSections?.length} com senha
+                              </span>
+                            )}
+                        </div>
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-600">
                         {userSectors.map((s) => s.name).join(' · ') || 'Nenhum'}
@@ -943,7 +1084,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
                     </p>
                   </div>
                   <span className="text-xs font-semibold px-2.5 py-1 rounded-md bg-purple-50 text-[#6D28D9] border border-purple-200 self-start sm:self-auto tabular-nums">
-                    {uAllowedSections.length} de {ALL_MENU_SECTIONS.length} liberados
+                    {uAllowedSections.length} de {assignableMenuSections.length} liberados
                   </span>
                 </div>
 
@@ -955,7 +1096,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
                     onClick={handleSelectAllSections}
                     className="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-medium transition-colors"
                   >
-                    Marcar todos (12)
+                    Marcar todos ({assignableMenuSections.length})
                   </button>
                   <button
                     type="button"
@@ -973,10 +1114,11 @@ export const SetoresUsuariosScreen: React.FC = () => {
                   </button>
                 </div>
 
-                {/* 12 Checkbox cards */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2 bg-slate-50/80 rounded-xl border border-slate-200/80 max-h-72 overflow-y-auto">
-                  {ALL_MENU_SECTIONS.map((sec) => {
+                {/* Checkbox cards with optional per-module password lock for Admin/Master */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2 bg-slate-50/80 rounded-xl border border-slate-200/80 max-h-64 overflow-y-auto">
+                  {assignableMenuSections.map((sec) => {
                     const isChecked = uAllowedSections.includes(sec.id);
+                    const isLocked = uProtectedSections.includes(sec.id);
                     return (
                       <label
                         key={sec.id}
@@ -1001,9 +1143,33 @@ export const SetoresUsuariosScreen: React.FC = () => {
                             <span className="text-xs font-semibold text-slate-900 truncate">
                               {getMenuSectionLabel(sec.id, activeCompany.customMenuLabels)}
                             </span>
-                            <span className="text-[9px] uppercase font-bold tracking-wider px-1.5 py-0.2 rounded bg-slate-100 text-slate-500 ml-auto shrink-0">
-                              {sec.category}
-                            </span>
+                            {canAssignModuleLinks && isChecked ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  handleToggleProtectedSection(sec.id);
+                                }}
+                                title={
+                                  isLocked
+                                    ? 'Exige senha ao abrir este módulo (clique para liberar direto)'
+                                    : 'Clique para exigir senha ao abrir este módulo'
+                                }
+                                className={`ml-auto shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+                                  isLocked
+                                    ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                                    : 'bg-slate-100 text-slate-500 border-slate-200 hover:bg-purple-50 hover:text-[#6D28D9] hover:border-purple-200'
+                                }`}
+                              >
+                                <Lock className="w-2.5 h-2.5" />
+                                {isLocked ? 'Com senha' : 'Livre'}
+                              </button>
+                            ) : (
+                              <span className="text-[9px] uppercase font-bold tracking-wider px-1.5 py-0.2 rounded bg-slate-100 text-slate-500 ml-auto shrink-0">
+                                {sec.category}
+                              </span>
+                            )}
                           </div>
                           <p className="text-[10px] text-slate-500 mt-0.5 leading-snug line-clamp-1">
                             {sec.description}
@@ -1013,12 +1179,87 @@ export const SetoresUsuariosScreen: React.FC = () => {
                     );
                   })}
                 </div>
+
+                {/* Multi-module / Multi-company linking (Admin & Master only) */}
+                <div className="pt-3 border-t border-slate-200/80 space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-2">
+                      <Building2 className="w-4 h-4 text-[#6D28D9] shrink-0" />
+                      <div>
+                        <label className="block text-xs font-bold text-slate-900">
+                          Vinculação a outros módulos / empresas (mediante senha)
+                        </label>
+                        <p className="text-[11px] text-slate-500">
+                          Exclusivo para perfis <strong>Administrativo</strong> e <strong>Master</strong>. Ao trocar de módulo, o sistema exige confirmação de senha.
+                        </p>
+                      </div>
+                    </div>
+                    {canAssignModuleLinks && (
+                      <span className="text-[11px] font-semibold px-2.5 py-1 rounded-md bg-purple-50 text-[#6D28D9] border border-purple-200 self-start sm:self-auto shrink-0">
+                        {uLinkedCompanyIds.length} vinculado{uLinkedCompanyIds.length === 1 ? '' : 's'}
+                      </span>
+                    )}
+                  </div>
+
+                  {!canAssignModuleLinks ? (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-[11px] text-slate-600 flex items-center gap-2">
+                      <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span>
+                        Altere a hierarquia para <strong>Administrativo</strong> ou <strong>Master</strong> para vincular este usuário a outros módulos/empresas ou proteger menus com senha.
+                      </span>
+                    </div>
+                  ) : linkableCompanies.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-3 py-2.5 text-[11px] text-slate-500">
+                      Nenhum outro módulo/empresa ativo disponível para vinculação no momento.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2 bg-purple-50/40 rounded-xl border border-purple-200/60 max-h-40 overflow-y-auto">
+                      {linkableCompanies.map((comp) => {
+                        const checked = uLinkedCompanyIds.includes(comp.id);
+                        return (
+                          <label
+                            key={comp.id}
+                            className={`flex items-center gap-2.5 p-2.5 rounded-lg border transition-all cursor-pointer select-none ${
+                              checked
+                                ? 'bg-white border-[#6D28D9]/60 shadow-2xs ring-1 ring-[#6D28D9]/20'
+                                : 'bg-white/70 border-slate-200 hover:border-purple-300'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => handleToggleLinkedCompany(comp.id)}
+                              className="rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-semibold text-slate-900 truncate">
+                                {comp.name}
+                              </div>
+                              <div className="text-[10px] text-slate-500 truncate">
+                                {comp.cnpj || comp.niche || 'Módulo SaaS'}
+                              </div>
+                            </div>
+                            <Lock
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                checked ? 'text-[#6D28D9]' : 'text-slate-300'
+                              }`}
+                            />
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
               )}
 
               <div className="flex items-center justify-between pt-2 border-t border-slate-100">
                 <span className="text-[11px] text-slate-500">
-                  {uRole === 'master' ? 'Perfil Master configurado' : 'Perfil Atendente normal configurado'}
+                  {uRole === 'master'
+                    ? 'Perfil Master configurado'
+                    : uRole === 'administrativo'
+                    ? 'Perfil Administrativo configurado'
+                    : 'Perfil Atendente normal configurado'}
                 </span>
                 <div className="flex gap-2">
                   <button

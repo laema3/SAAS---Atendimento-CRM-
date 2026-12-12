@@ -42,9 +42,11 @@ import {
   SaasPlanId,
   SectionId,
   TeamUser,
+  UserRole,
   ALL_MENU_SECTIONS,
   DEFAULT_CLOSING_REASONS,
   DEFAULT_MASTER_SECTIONS,
+  DEFAULT_ADMIN_SECTIONS,
   DEFAULT_ATENDENTE_SECTIONS,
   isSectionAllowedForUser,
 } from '../types/crm';
@@ -195,6 +197,19 @@ interface ToastMessage {
   tone: 'success' | 'info' | 'warning';
 }
 
+interface HomeModuleSession {
+  homeCompanyId: string;
+  userId: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  initials: string;
+  avatarBg: string;
+  allowedSections?: SectionId[];
+  linkedCompanyIds: string[];
+  passwordProtectedSections: SectionId[];
+}
+
 interface CrmContextValue {
   activeCompany: CompanyWorkspace;
   activeUser: TeamUser;
@@ -279,6 +294,7 @@ interface CrmContextValue {
     masterName: string;
     masterEmail: string;
     masterPassword?: string;
+    masterLinkedCompanyIds?: string[];
   }) => Promise<{ ok: boolean; error?: string; company?: SaasCompanySummary }>;
   toggleSaasCompanyStatus: (
     companyId: string,
@@ -286,6 +302,17 @@ interface CrmContextValue {
   ) => Promise<{ ok: boolean; error?: string }>;
   deleteSaasCompany: (companyId: string) => Promise<{ ok: boolean; error?: string }>;
   switchActiveCompanyById: (companyId: string) => Promise<boolean>;
+  homeCompanyId: string | null;
+  accessibleLinkedCompanies: SaasCompanySummary[];
+  unlockedProtectedSections: SectionId[];
+  switchLinkedModuleWithPassword: (
+    targetCompanyId: string,
+    password: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  verifyMenuModulePassword: (
+    sectionId: SectionId,
+    password: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   smartLogin: (
     emailOrName: string,
     pass: string
@@ -1042,6 +1069,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [isSuperAdmin, setIsSuperAdmin] = useState<boolean>(false);
   const [saasCompanies, setSaasCompanies] = useState<SaasCompanySummary[]>([]);
+  const [homeSession, setHomeSession] = useState<HomeModuleSession | null>(null);
+  const [unlockedProtectedSections, setUnlockedProtectedSections] = useState<SectionId[]>([]);
 
   // Keep WhatsApp API client pointed at the currently active company's isolated Baileys instance
   useEffect(() => {
@@ -1132,6 +1161,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (masterUser) {
         setActiveUserIdState(masterUser.id);
       }
+      setUnlockedProtectedSections([]);
       setSelectedConversationId(nextComp.conversations[0]?.id ?? null);
       setNotifications([]);
       showToast(`Ambiente ativo: ${nextComp.name}`, 'info');
@@ -1139,6 +1169,179 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {
       showToast('Não foi possível carregar o ambiente da empresa selecionada.', 'warning');
       return false;
+    }
+  };
+
+  const switchLinkedModuleWithPassword = async (
+    targetCompanyId: string,
+    password: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const cleanTargetId = (targetCompanyId || '').trim();
+    const cleanPassword = String(password || '');
+    if (!cleanTargetId) {
+      return { ok: false, error: 'Selecione um módulo de destino.' };
+    }
+    if (!cleanPassword) {
+      return { ok: false, error: 'Informe sua senha para confirmar o acesso ao módulo.' };
+    }
+
+    const originCompanyId = homeSession?.homeCompanyId || activeCompanyRef.current.id;
+    const originUserId = homeSession?.userId || activeUser.id;
+    const originEmail = homeSession?.email || activeUser.email;
+
+    try {
+      const res = await fetch('/api/saas/switch-module', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'LaemaCRM',
+        },
+        body: JSON.stringify({
+          homeCompanyId: originCompanyId,
+          userId: originUserId,
+          email: originEmail,
+          password: cleanPassword,
+          targetCompanyId: cleanTargetId,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok || !data?.companyId) {
+        return {
+          ok: false,
+          error:
+            data?.error ||
+            'Não foi possível acessar o módulo selecionado. Verifique sua senha e vinculação.',
+        };
+      }
+
+      const resolvedId = String(data.companyId);
+      setActiveWhatsAppCompanyId(resolvedId);
+
+      const rawWs = (data.workspace || data.config) as Partial<CompanyWorkspace> | null;
+      const targetWorkspace: CompanyWorkspace =
+        rawWs && typeof rawWs === 'object'
+          ? upgradeToLSGuaratoWorkspace({ ...rawWs, id: resolvedId })
+          : upgradeToLSGuaratoWorkspace({
+              ...INITIAL_COMPANY,
+              id: resolvedId,
+              name: data.companySummary?.name || 'Módulo Vinculado',
+              cnpj: data.companySummary?.cnpj || '',
+              niche: data.companySummary?.niche || 'outro',
+              contacts: [],
+              conversations: [],
+            });
+
+      const nowTs = Number(data.updatedAt) || Date.now();
+      lastRemoteUpdatedAtRef.current = nowTs;
+      lastAppliedServerTsRef.current = nowTs;
+      lastAppliedConfigTsRef.current = Number(data.configUpdatedAt) || nowTs;
+      lastSavedConfigJsonRef.current = JSON.stringify(
+        extractCompanyConfig(targetWorkspace)
+      );
+      lastSavedOperationalJsonRef.current =
+        extractOperationalFingerprint(targetWorkspace);
+      hasPendingLocalConfigEditRef.current = false;
+      hasPendingLocalWorkspaceEditRef.current = false;
+      isApplyingRemoteRef.current = true;
+      lastIncomingTsRef.current = 0;
+      seenIncomingIdsRef.current.clear();
+      lastAutoSyncedContactsCountRef.current = -1;
+
+      if (data.authorizedUser) {
+        setHomeSession({
+          homeCompanyId: originCompanyId,
+          userId: String(data.authorizedUser.id || originUserId),
+          email: String(data.authorizedUser.email || originEmail),
+          name: String(data.authorizedUser.name || activeUser.name),
+          role: (data.authorizedUser.role as UserRole) || activeUser.role,
+          initials: activeUser.initials,
+          avatarBg: activeUser.avatarBg,
+          allowedSections: homeSession?.allowedSections || activeUser.allowedSections,
+          linkedCompanyIds: Array.isArray(data.authorizedUser.linkedCompanyIds)
+            ? data.authorizedUser.linkedCompanyIds
+            : homeSession?.linkedCompanyIds || activeUser.linkedCompanyIds || [],
+          passwordProtectedSections: Array.isArray(
+            data.authorizedUser.passwordProtectedSections
+          )
+            ? data.authorizedUser.passwordProtectedSections
+            : homeSession?.passwordProtectedSections ||
+              activeUser.passwordProtectedSections ||
+              [],
+        });
+      }
+
+      setActiveCompany(targetWorkspace);
+      activeCompanyRef.current = targetWorkspace;
+      if (resolvedId === originCompanyId) {
+        const homeUser = targetWorkspace.users.find(
+          (u) =>
+            u.id === originUserId ||
+            u.email.toLowerCase() === originEmail.toLowerCase()
+        );
+        if (homeUser) {
+          setActiveUserIdState(homeUser.id);
+        }
+      }
+      setUnlockedProtectedSections([]);
+      setSelectedConversationId(targetWorkspace.conversations[0]?.id ?? null);
+      setNotifications([]);
+      if (activeSection === 'redes_sociais' && resolvedId !== 'laema') {
+        setActiveSectionState('painel');
+      }
+      void refreshSaasCompanies();
+      showToast(`Acesso autorizado ao módulo: ${targetWorkspace.name}`, 'success');
+      return { ok: true };
+    } catch {
+      return {
+        ok: false,
+        error: 'Erro de comunicação com o servidor ao validar acesso ao módulo.',
+      };
+    }
+  };
+
+  const verifyMenuModulePassword = async (
+    sectionId: SectionId,
+    password: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const cleanPassword = String(password || '');
+    if (!cleanPassword) {
+      return { ok: false, error: 'Informe sua senha para desbloquear este módulo.' };
+    }
+    const originCompanyId = homeSession?.homeCompanyId || activeCompanyRef.current.id;
+    const originUserId = homeSession?.userId || activeUser.id;
+    const originEmail = homeSession?.email || activeUser.email;
+
+    try {
+      const res = await fetch('/api/saas/verify-module-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'LaemaCRM',
+        },
+        body: JSON.stringify({
+          companyId: originCompanyId,
+          userId: originUserId,
+          email: originEmail,
+          password: cleanPassword,
+          sectionId,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        return {
+          ok: false,
+          error: data?.error || 'Senha incorreta ou perfil sem permissão para este módulo.',
+        };
+      }
+      setUnlockedProtectedSections((prev) =>
+        prev.includes(sectionId) ? prev : [...prev, sectionId]
+      );
+      return { ok: true };
+    } catch {
+      return {
+        ok: false,
+        error: 'Não foi possível validar a senha com o servidor.',
+      };
     }
   };
 
@@ -1218,6 +1421,23 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ) || data.user;
 
         setActiveUserIdState(loggedUser.id);
+        setHomeSession({
+          homeCompanyId: targetId,
+          userId: loggedUser.id,
+          email: loggedUser.email,
+          name: loggedUser.name,
+          role: loggedUser.role,
+          initials: loggedUser.initials,
+          avatarBg: loggedUser.avatarBg,
+          allowedSections: loggedUser.allowedSections,
+          linkedCompanyIds: Array.isArray(loggedUser.linkedCompanyIds)
+            ? loggedUser.linkedCompanyIds
+            : [],
+          passwordProtectedSections: Array.isArray(loggedUser.passwordProtectedSections)
+            ? loggedUser.passwordProtectedSections
+            : [],
+        });
+        setUnlockedProtectedSections([]);
         setIsSuperAdmin(Boolean(data.isSuperAdmin));
         setIsAuthenticated(true);
         setSelectedConversationId(targetWorkspace.conversations[0]?.id ?? null);
@@ -1253,11 +1473,29 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           };
         }
         setActiveUserIdState(found.id);
+        setHomeSession({
+          homeCompanyId: activeCompany.id,
+          userId: found.id,
+          email: found.email,
+          name: found.name,
+          role: found.role,
+          initials: found.initials,
+          avatarBg: found.avatarBg,
+          allowedSections: found.allowedSections,
+          linkedCompanyIds: Array.isArray(found.linkedCompanyIds)
+            ? found.linkedCompanyIds
+            : [],
+          passwordProtectedSections: Array.isArray(found.passwordProtectedSections)
+            ? found.passwordProtectedSections
+            : [],
+        });
+        setUnlockedProtectedSections([]);
         setIsSuperAdmin(
           (activeCompany.id === 'laema' && found.role === 'master') ||
             found.email.toLowerCase() === 'lazaro@laemasolucoes.com.br'
         );
         setIsAuthenticated(true);
+        void refreshSaasCompanies();
         showToast(`Bem-vindo, ${found.name}! (${activeCompany.name})`, 'success');
         return { ok: true, companyName: activeCompany.name };
       }
@@ -1280,11 +1518,29 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const userPass = found.password || '123456';
       if (pass === userPass) {
         setActiveUserIdState(found.id);
+        setHomeSession({
+          homeCompanyId: activeCompany.id,
+          userId: found.id,
+          email: found.email,
+          name: found.name,
+          role: found.role,
+          initials: found.initials,
+          avatarBg: found.avatarBg,
+          allowedSections: found.allowedSections,
+          linkedCompanyIds: Array.isArray(found.linkedCompanyIds)
+            ? found.linkedCompanyIds
+            : [],
+          passwordProtectedSections: Array.isArray(found.passwordProtectedSections)
+            ? found.passwordProtectedSections
+            : [],
+        });
+        setUnlockedProtectedSections([]);
         setIsSuperAdmin(
           (activeCompany.id === 'laema' && found.role === 'master') ||
             found.email.toLowerCase() === 'lazaro@laemasolucoes.com.br'
         );
         setIsAuthenticated(true);
+        void refreshSaasCompanies();
         showToast(`Bem-vindo, ${found.name}!`, 'success');
         return true;
       }
@@ -1295,6 +1551,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const logout = () => {
     setIsAuthenticated(false);
     setIsSuperAdmin(false);
+    setHomeSession(null);
+    setUnlockedProtectedSections([]);
     showToast('Sessão encerrada com sucesso.', 'info');
   };
 
@@ -1312,6 +1570,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     masterName: string;
     masterEmail: string;
     masterPassword?: string;
+    masterLinkedCompanyIds?: string[];
   }): Promise<{ ok: boolean; error?: string; company?: SaasCompanySummary }> => {
     try {
       const res = await fetch('/api/saas/companies', {
@@ -2350,11 +2609,98 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => clearTimeout(timer);
   }, [activeCompany]);
 
-  const activeUser = useMemo(() => {
+  const activeUser = useMemo<TeamUser>(() => {
+    if (!isSuperAdmin && homeSession && activeCompany.id !== homeSession.homeCompanyId) {
+      const crossAllowed =
+        homeSession.role === 'master'
+          ? DEFAULT_MASTER_SECTIONS.filter((s) => s !== 'redes_sociais')
+          : homeSession.allowedSections && homeSession.allowedSections.length > 0
+          ? homeSession.allowedSections.filter((s) => s !== 'redes_sociais')
+          : DEFAULT_ADMIN_SECTIONS;
+
+      return {
+        id: homeSession.userId,
+        name: homeSession.name,
+        email: homeSession.email,
+        role: homeSession.role,
+        sectorIds: activeCompany.sectors.map((s) => s.id),
+        status: 'online',
+        initials: homeSession.initials,
+        avatarBg: homeSession.avatarBg,
+        allowedSections: crossAllowed,
+        linkedCompanyIds: homeSession.linkedCompanyIds,
+        passwordProtectedSections: homeSession.passwordProtectedSections,
+      };
+    }
+
     return (
       activeCompany.users.find((u) => u.id === activeUserId) || activeCompany.users[0]
     );
-  }, [activeCompany, activeUserId]);
+  }, [activeCompany, activeUserId, isSuperAdmin, homeSession]);
+
+  // Keep homeSession linked modules and protected sections synced when editing active user in home company
+  useEffect(() => {
+    if (!homeSession || activeCompany.id !== homeSession.homeCompanyId) return;
+    const liveUser = activeCompany.users.find((u) => u.id === homeSession.userId);
+    if (!liveUser) return;
+    const nextLinked = Array.isArray(liveUser.linkedCompanyIds)
+      ? liveUser.linkedCompanyIds
+      : [];
+    const nextProtected = Array.isArray(liveUser.passwordProtectedSections)
+      ? liveUser.passwordProtectedSections
+      : [];
+    const sameLinked =
+      nextLinked.length === homeSession.linkedCompanyIds.length &&
+      nextLinked.every((id, idx) => id === homeSession.linkedCompanyIds[idx]);
+    const sameProtected =
+      nextProtected.length === homeSession.passwordProtectedSections.length &&
+      nextProtected.every((id, idx) => id === homeSession.passwordProtectedSections[idx]);
+    if (
+      sameLinked &&
+      sameProtected &&
+      liveUser.role === homeSession.role &&
+      liveUser.name === homeSession.name &&
+      liveUser.email === homeSession.email
+    ) {
+      return;
+    }
+    setHomeSession((prev) =>
+      prev
+        ? {
+            ...prev,
+            name: liveUser.name,
+            email: liveUser.email,
+            role: liveUser.role,
+            allowedSections: liveUser.allowedSections,
+            linkedCompanyIds: nextLinked,
+            passwordProtectedSections: nextProtected,
+          }
+        : prev
+    );
+  }, [activeCompany.id, activeCompany.users, homeSession]);
+
+  const accessibleLinkedCompanies = useMemo(() => {
+    if (isSuperAdmin) return saasCompanies;
+    const effectiveRole = homeSession?.role || activeUser?.role;
+    if (effectiveRole !== 'master' && effectiveRole !== 'administrativo') {
+      return [];
+    }
+    const originId = homeSession?.homeCompanyId || activeCompany.id;
+    const rawLinked =
+      homeSession && activeCompany.id !== homeSession.homeCompanyId
+        ? homeSession.linkedCompanyIds
+        : activeUser?.linkedCompanyIds || [];
+    const allowedIds = new Set<string>([
+      originId,
+      ...rawLinked.filter((id) => Boolean(id) && id !== 'laema'),
+    ]);
+    return saasCompanies.filter(
+      (c) =>
+        allowedIds.has(c.id) &&
+        (c.id !== 'laema' || originId === 'laema') &&
+        c.status !== 'bloqueado'
+    );
+  }, [isSuperAdmin, saasCompanies, homeSession, activeUser, activeCompany.id]);
 
   const pageBootTsRef = useRef<number>(Date.now());
   const lastIncomingTsRef = useRef<number>(0);
@@ -3529,6 +3875,23 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const target = activeCompany.users.find((u) => u.id === userId);
     if (!target) return;
     setActiveUserIdState(userId);
+    setUnlockedProtectedSections([]);
+    setHomeSession({
+      homeCompanyId: activeCompany.id,
+      userId: target.id,
+      email: target.email,
+      name: target.name,
+      role: target.role,
+      initials: target.initials,
+      avatarBg: target.avatarBg,
+      allowedSections: target.allowedSections,
+      linkedCompanyIds: Array.isArray(target.linkedCompanyIds)
+        ? target.linkedCompanyIds
+        : [],
+      passwordProtectedSections: Array.isArray(target.passwordProtectedSections)
+        ? target.passwordProtectedSections
+        : [],
+    });
 
     // If current section is not allowed for the new active user, redirect to their first permitted section
     if (!isSectionAllowedForUser(target, activeSection)) {
@@ -3538,7 +3901,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setActiveSectionState(firstAllowed);
     }
 
-    const roleLabel = target.role === 'master' ? 'Master' : 'Atendente normal';
+    const roleLabel =
+      target.role === 'master'
+        ? 'Master'
+        : target.role === 'administrativo'
+        ? 'Administrativo'
+        : 'Atendente normal';
     showToast(`Perfil ativo: ${target.name} (${roleLabel})`, 'info');
   };
 
@@ -4436,6 +4804,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         toggleSaasCompanyStatus,
         deleteSaasCompany,
         switchActiveCompanyById,
+        homeCompanyId: homeSession?.homeCompanyId || activeCompany.id,
+        accessibleLinkedCompanies,
+        unlockedProtectedSections,
+        switchLinkedModuleWithPassword,
+        verifyMenuModulePassword,
         smartLogin,
       }}
     >

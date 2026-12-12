@@ -130,6 +130,7 @@ export const RedesSociaisScreen: React.FC = () => {
   const [masterName, setMasterName] = useState('');
   const [masterEmail, setMasterEmail] = useState('');
   const [masterPassword, setMasterPassword] = useState('');
+  const [masterLinkedCompanyIds, setMasterLinkedCompanyIds] = useState<string[]>([]);
   const [showMasterPassword, setShowMasterPassword] = useState(false);
   const [savingCompany, setSavingCompany] = useState(false);
 
@@ -414,6 +415,7 @@ export const RedesSociaisScreen: React.FC = () => {
     setMasterName('');
     setMasterEmail('');
     setMasterPassword('123456');
+    setMasterLinkedCompanyIds([]);
     setShowMasterPassword(true);
     setCompanyModalOpen(true);
   };
@@ -438,8 +440,19 @@ export const RedesSociaisScreen: React.FC = () => {
     setMasterName(comp.masterName || '');
     setMasterEmail(comp.masterEmail || '');
     setMasterPassword('');
+    setMasterLinkedCompanyIds(
+      Array.isArray(comp.masterLinkedCompanyIds) ? comp.masterLinkedCompanyIds : []
+    );
     setShowMasterPassword(false);
     setCompanyModalOpen(true);
+  };
+
+  const handleToggleMasterLinkedCompany = (companyId: string) => {
+    setMasterLinkedCompanyIds((prev) =>
+      prev.includes(companyId)
+        ? prev.filter((id) => id !== companyId)
+        : [...prev, companyId]
+    );
   };
 
   const handlePlanChange = (nextPlan: SaasPlanId) => {
@@ -484,6 +497,9 @@ export const RedesSociaisScreen: React.FC = () => {
       masterName: masterName.trim() || `Admin ${compName.trim()}`,
       masterEmail: masterEmail.trim().toLowerCase(),
       masterPassword: masterPassword.trim() || undefined,
+      masterLinkedCompanyIds: masterLinkedCompanyIds.filter(
+        (cid) => cid && cid !== editingCompanyId && cid !== 'laema'
+      ),
     });
     setSavingCompany(false);
 
@@ -1733,10 +1749,72 @@ export const RedesSociaisScreen: React.FC = () => {
                   </div>
                 </div>
 
+                {editingCompanyId !== 'laema' && (
+                  <div className="space-y-2 pt-2 border-t border-slate-100">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <Lock className="w-3.5 h-3.5 text-[#6D28D9]" />
+                        <span className="text-xs font-semibold text-slate-800">
+                          Vincular este Master a outros módulos / empresas (acesso mediante senha)
+                        </span>
+                      </div>
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-purple-50 text-[#6D28D9] border border-purple-200">
+                        {masterLinkedCompanyIds.length} vinculado
+                        {masterLinkedCompanyIds.length === 1 ? '' : 's'}
+                      </span>
+                    </div>
+                    {saasCompanies.filter(
+                      (c) => c.id !== editingCompanyId && c.id !== 'laema'
+                    ).length === 0 ? (
+                      <p className="text-[11px] text-slate-500">
+                        Cadastre outras empresas clientes para vinculá-las ao acesso deste Master.
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2.5 bg-slate-50 rounded-xl border border-slate-200 max-h-36 overflow-y-auto">
+                        {saasCompanies
+                          .filter((c) => c.id !== editingCompanyId && c.id !== 'laema')
+                          .map((c) => {
+                            const checked = masterLinkedCompanyIds.includes(c.id);
+                            return (
+                              <label
+                                key={c.id}
+                                className={`flex items-center gap-2 p-2 rounded-lg border cursor-pointer select-none transition-colors ${
+                                  checked
+                                    ? 'bg-white border-[#6D28D9]/60 ring-1 ring-[#6D28D9]/20'
+                                    : 'bg-white/60 border-slate-200 hover:border-purple-300'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => handleToggleMasterLinkedCompany(c.id)}
+                                  className="rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-xs font-semibold text-slate-900 truncate">
+                                    {c.name}
+                                  </div>
+                                  <div className="text-[10px] text-slate-500 truncate">
+                                    {c.cnpj || NICHE_LABELS[c.niche] || c.niche}
+                                  </div>
+                                </div>
+                                <Lock
+                                  className={`w-3.5 h-3.5 shrink-0 ${
+                                    checked ? 'text-[#6D28D9]' : 'text-slate-300'
+                                  }`}
+                                />
+                              </label>
+                            );
+                          })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="p-3 rounded-xl bg-purple-50/70 border border-purple-200/70 flex items-start gap-2.5 text-xs text-slate-700">
                   <KeyRound className="w-4 h-4 text-[#6D28D9] shrink-0 mt-0.5" />
                   <div>
-                    Quando este usuário Master (ou qualquer atendente criado por ele) digitar o e-mail e a senha na tela de login, o sistema identificará automaticamente a empresa <strong>{compName || 'do cliente'}</strong> e abrirá apenas o ambiente e o WhatsApp isolado dela.
+                    Quando este usuário Master (ou qualquer atendente criado por ele) digitar o e-mail e a senha na tela de login, o sistema identificará automaticamente a empresa <strong>{compName || 'do cliente'}</strong> e abrirá apenas o ambiente e o WhatsApp isolado dela. Caso possua módulos vinculados, poderá alternar mediante confirmação de senha.
                   </div>
                 </div>
               </div>

@@ -14,6 +14,7 @@ import {
   Kanban,
   KeyRound,
   LayoutDashboard,
+  Loader2,
   Lock,
   LogOut,
   Menu,
@@ -30,6 +31,7 @@ import {
 import { useCrm } from '../context/CrmContext';
 import { NICHE_META } from '../data/seedData';
 import {
+  SaasCompanySummary,
   SectionId,
   getMenuSectionLabel,
   isSectionAllowedForUser,
@@ -161,6 +163,11 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     isSuperAdmin,
     saasCompanies,
     switchActiveCompanyById,
+    homeCompanyId,
+    accessibleLinkedCompanies,
+    unlockedProtectedSections,
+    switchLinkedModuleWithPassword,
+    verifyMenuModulePassword,
   } = useCrm();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -171,6 +178,15 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
   const [changePassModalOpen, setChangePassModalOpen] = useState(false);
   const [ownNewPass, setOwnNewPass] = useState('');
   const [ownConfirmPass, setOwnConfirmPass] = useState('');
+  const [pendingModuleSwitchCompany, setPendingModuleSwitchCompany] =
+    useState<SaasCompanySummary | null>(null);
+  const [moduleSwitchPassword, setModuleSwitchPassword] = useState('');
+  const [moduleSwitchError, setModuleSwitchError] = useState<string | null>(null);
+  const [moduleSwitchSubmitting, setModuleSwitchSubmitting] = useState(false);
+  const [pendingUnlockSection, setPendingUnlockSection] = useState<SectionId | null>(null);
+  const [sectionUnlockPassword, setSectionUnlockPassword] = useState('');
+  const [sectionUnlockError, setSectionUnlockError] = useState<string | null>(null);
+  const [sectionUnlockSubmitting, setSectionUnlockSubmitting] = useState(false);
   const notifRef = useRef<HTMLDivElement>(null);
 
   const isAdminOrMaster =
@@ -234,12 +250,23 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   }, [activeCompany, activeUser, isSuperAdmin]);
 
+  const isMenuSectionLocked = (id: SectionId): boolean => {
+    if (isSuperAdmin || !isAdminOrMaster) return false;
+    return Boolean(
+      activeUser.passwordProtectedSections?.includes(id) &&
+        !unlockedProtectedSections.includes(id)
+    );
+  };
+
   useEffect(() => {
     if (
       visibleNavItems.length > 0 &&
       !visibleNavItems.some((item) => item.id === activeSection)
     ) {
-      setActiveSection(visibleNavItems[0].id);
+      const firstUnlocked =
+        visibleNavItems.find((item) => !isMenuSectionLocked(item.id)) ||
+        visibleNavItems[0];
+      setActiveSection(firstUnlocked.id);
     }
   }, [visibleNavItems, activeSection, setActiveSection]);
 
@@ -251,6 +278,13 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const handleSelectSection = (id: SectionId) => {
+    if (isMenuSectionLocked(id)) {
+      setPendingUnlockSection(id);
+      setSectionUnlockPassword('');
+      setSectionUnlockError(null);
+      setMobileMenuOpen(false);
+      return;
+    }
     setActiveSection(id);
     setMobileMenuOpen(false);
   };
@@ -317,11 +351,18 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             <span className="text-[10px] font-medium text-slate-400 leading-none">
               Empresa Ativa
             </span>
-            {isSuperAdmin && (
+            {isSuperAdmin ? (
               <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-purple-100 text-[#6D28D9]">
                 SUPER ADMIN
               </span>
-            )}
+            ) : isAdminOrMaster && accessibleLinkedCompanies.length > 1 ? (
+              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-bold bg-purple-100 text-[#6D28D9]">
+                <Lock className="w-2.5 h-2.5" />
+                {homeCompanyId && activeCompany.id !== homeCompanyId
+                  ? 'MÓDULO VINCULADO'
+                  : `${accessibleLinkedCompanies.length} MÓDULOS`}
+              </span>
+            ) : null}
           </div>
           {isSuperAdmin && saasCompanies.length > 1 ? (
             <select
@@ -335,6 +376,27 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               {saasCompanies.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name} {c.status === 'bloqueado' ? '(Bloqueada)' : ''}
+                </option>
+              ))}
+            </select>
+          ) : isAdminOrMaster && accessibleLinkedCompanies.length > 1 ? (
+            <select
+              value={activeCompany.id}
+              onChange={(e) => {
+                const targetId = e.target.value;
+                if (!targetId || targetId === activeCompany.id) return;
+                const target = accessibleLinkedCompanies.find((c) => c.id === targetId);
+                if (!target) return;
+                setPendingModuleSwitchCompany(target);
+                setModuleSwitchPassword('');
+                setModuleSwitchError(null);
+              }}
+              className="w-full px-2 py-1.5 rounded-lg border border-purple-200 bg-white text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/20"
+              title="Alternar para outro módulo vinculado (exige senha)"
+            >
+              {accessibleLinkedCompanies.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.id === activeCompany.id ? c.name : `🔒 ${c.name}`}
                 </option>
               ))}
             </select>
@@ -427,6 +489,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             const isActive = activeSection === item.id;
             const badge = getBadgeCount(item.id);
             const Icon = item.icon;
+            const locked = isMenuSectionLocked(item.id);
 
             return (
               <button
@@ -446,6 +509,14 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                 <span className="truncate flex-1 text-left">
                   {getMenuSectionLabel(item.id, activeCompany.customMenuLabels)}
                 </span>
+                {locked && (
+                  <span
+                    title="Acesso protegido por senha"
+                    className="inline-flex items-center justify-center w-5 h-5 rounded-md bg-amber-50 text-amber-700 border border-amber-200 shrink-0"
+                  >
+                    <Lock className="w-3 h-3" />
+                  </span>
+                )}
                 {badge > 0 && (
                   <span
                     className={`tabular-nums text-xs font-bold px-2 py-0.5 rounded-full text-white shrink-0 leading-none ${
@@ -853,6 +924,213 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                   className="px-3 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold"
                 >
                   Salvar senha
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Acesso a outro módulo/empresa vinculado mediante senha (Admin e Master) */}
+      {pendingModuleSwitchCompany && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6 space-y-4 border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Lock className="w-4 h-4 text-[#6D28D9]" />
+                Acessar módulo vinculado
+              </h3>
+              <button
+                type="button"
+                disabled={moduleSwitchSubmitting}
+                onClick={() => {
+                  setPendingModuleSwitchCompany(null);
+                  setModuleSwitchPassword('');
+                  setModuleSwitchError(null);
+                }}
+                className="text-slate-400 hover:text-slate-600 p-1 disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Confirme sua senha de{' '}
+              <span className="font-semibold text-slate-900">
+                {activeUser.name} ({activeUser.role === 'master' ? 'Master' : 'Administrativo'})
+              </span>{' '}
+              para abrir o módulo{' '}
+              <span className="font-semibold text-[#6D28D9]">
+                {pendingModuleSwitchCompany.name}
+              </span>
+              .
+            </p>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!pendingModuleSwitchCompany || moduleSwitchSubmitting) return;
+                setModuleSwitchSubmitting(true);
+                setModuleSwitchError(null);
+                const result = await switchLinkedModuleWithPassword(
+                  pendingModuleSwitchCompany.id,
+                  moduleSwitchPassword
+                );
+                setModuleSwitchSubmitting(false);
+                if (result.ok) {
+                  setPendingModuleSwitchCompany(null);
+                  setModuleSwitchPassword('');
+                  setModuleSwitchError(null);
+                } else {
+                  setModuleSwitchError(result.error || 'Senha incorreta.');
+                }
+              }}
+              className="space-y-3"
+            >
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Sua senha de acesso
+                </label>
+                <input
+                  type="password"
+                  required
+                  autoFocus
+                  disabled={moduleSwitchSubmitting}
+                  value={moduleSwitchPassword}
+                  onChange={(e) => {
+                    setModuleSwitchPassword(e.target.value);
+                    if (moduleSwitchError) setModuleSwitchError(null);
+                  }}
+                  placeholder="Digite sua senha"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
+                />
+                {moduleSwitchError && (
+                  <p className="mt-1.5 text-xs font-medium text-rose-600">
+                    {moduleSwitchError}
+                  </p>
+                )}
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={moduleSwitchSubmitting}
+                  onClick={() => {
+                    setPendingModuleSwitchCompany(null);
+                    setModuleSwitchPassword('');
+                    setModuleSwitchError(null);
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium disabled:opacity-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={moduleSwitchSubmitting}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 text-white text-xs font-semibold"
+                >
+                  {moduleSwitchSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Confirmar e Acessar
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Desbloquear módulo do menu protegido por senha (Admin e Master) */}
+      {pendingUnlockSection && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6 space-y-4 border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Lock className="w-4 h-4 text-amber-600" />
+                Módulo protegido por senha
+              </h3>
+              <button
+                type="button"
+                disabled={sectionUnlockSubmitting}
+                onClick={() => {
+                  setPendingUnlockSection(null);
+                  setSectionUnlockPassword('');
+                  setSectionUnlockError(null);
+                }}
+                className="text-slate-400 hover:text-slate-600 p-1 disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              O módulo{' '}
+              <span className="font-semibold text-slate-900">
+                {getMenuSectionLabel(pendingUnlockSection, activeCompany.customMenuLabels)}
+              </span>{' '}
+              exige confirmação da senha de{' '}
+              <span className="font-semibold text-slate-900">{activeUser.name}</span> para liberação nesta sessão.
+            </p>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!pendingUnlockSection || sectionUnlockSubmitting) return;
+                setSectionUnlockSubmitting(true);
+                setSectionUnlockError(null);
+                const result = await verifyMenuModulePassword(
+                  pendingUnlockSection,
+                  sectionUnlockPassword
+                );
+                setSectionUnlockSubmitting(false);
+                if (result.ok) {
+                  const targetSec = pendingUnlockSection;
+                  setPendingUnlockSection(null);
+                  setSectionUnlockPassword('');
+                  setSectionUnlockError(null);
+                  setActiveSection(targetSec);
+                } else {
+                  setSectionUnlockError(result.error || 'Senha incorreta.');
+                }
+              }}
+              className="space-y-3"
+            >
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Sua senha de acesso
+                </label>
+                <input
+                  type="password"
+                  required
+                  autoFocus
+                  disabled={sectionUnlockSubmitting}
+                  value={sectionUnlockPassword}
+                  onChange={(e) => {
+                    setSectionUnlockPassword(e.target.value);
+                    if (sectionUnlockError) setSectionUnlockError(null);
+                  }}
+                  placeholder="Digite sua senha"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
+                />
+                {sectionUnlockError && (
+                  <p className="mt-1.5 text-xs font-medium text-rose-600">
+                    {sectionUnlockError}
+                  </p>
+                )}
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={sectionUnlockSubmitting}
+                  onClick={() => {
+                    setPendingUnlockSection(null);
+                    setSectionUnlockPassword('');
+                    setSectionUnlockError(null);
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium disabled:opacity-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={sectionUnlockSubmitting}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 text-white text-xs font-semibold"
+                >
+                  {sectionUnlockSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Desbloquear módulo
                 </button>
               </div>
             </form>

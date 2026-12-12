@@ -48,6 +48,10 @@ export interface TeamUser {
   initials: string;
   avatarBg: string;
   allowedSections?: SectionId[];
+  /** Outros módulos/empresas vinculados a usuários Administrativo ou Master no ato do cadastro (acesso mediante senha). */
+  linkedCompanyIds?: string[];
+  /** Módulos do menu lateral vinculados que exigem confirmação de senha ao abrir (Administrativo ou Master). */
+  passwordProtectedSections?: SectionId[];
 }
 
 export interface MenuSectionDef {
@@ -612,6 +616,7 @@ export interface SaasCompanySummary {
   usersCount: number;
   masterName: string;
   masterEmail: string;
+  masterLinkedCompanyIds?: string[];
   whatsappStatus?: 'conectado' | 'desconectado';
   whatsappNumber?: string;
   expiresAt?: string;
