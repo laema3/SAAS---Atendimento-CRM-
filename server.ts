@@ -79,6 +79,7 @@ interface IncomingWaMessage {
   mediaUrl?: string;
   duration?: string;
   fileName?: string;
+  fromMe?: boolean;
   timestamp: number;
   queuedAt?: number;
 }
@@ -206,7 +207,8 @@ function createWaTenantInstance(rawCompanyId: string) {
   const MAX_RECONNECT_ATTEMPTS = 5;
 
   const incomingQueue: IncomingWaMessage[] = [];
-  const MAX_INCOMING_QUEUE = 200;
+  const MAX_INCOMING_QUEUE = 2500;
+  let historyMessagesReceivedCount = 0;
   const rawMessagesStore = new Map<string, any>();
   const mediaDataUrlStore = new Map<
     string,
@@ -432,8 +434,8 @@ function applyParsedContactsPayload(parsed: {
         }
       }
     }
-    if (incomingQueue.length > 500) {
-      incomingQueue.splice(0, incomingQueue.length - 500);
+    if (incomingQueue.length > MAX_INCOMING_QUEUE) {
+      incomingQueue.splice(0, incomingQueue.length - MAX_INCOMING_QUEUE);
     }
   }
   state.contactsCount = contactsStore.size;
@@ -794,7 +796,7 @@ function schedulePersistContacts(): void {
     persistContactsTimer = null;
     try {
       fs.mkdirSync(DATA_DIR, { recursive: true });
-      const recentMessages = incomingQueue.slice(-200).map((m) => ({
+      const recentMessages = incomingQueue.slice(-500).map((m) => ({
         ...m,
         mediaUrl:
           m.mediaUrl && m.mediaUrl.startsWith('data:') && m.mediaUrl.length > 2_500_000
@@ -1902,8 +1904,10 @@ async function processAndQueueMessage(
     void saveRawMediaDescriptor(msgId, msg).catch(() => {});
   }
 
-  if (msg.key?.fromMe) {
-    // If an outbound media message came from the phone/history sync and isn't cached yet, cache it silently in background
+  const isFromMe = Boolean(msg.key?.fromMe);
+  if (isFromMe && !isHistorySync) {
+    // Live outbound messages are already added locally by the CRM send flow;
+    // cache media silently in background without re-queuing as incoming.
     if (mediaInfo && !mediaDataUrlStore.has(msgId)) {
       void startBackgroundMediaDownload(msgId, msg, mediaInfo, socket);
     }
@@ -1971,14 +1975,17 @@ async function processAndQueueMessage(
     mediaUrl: queuedMediaUrl,
     duration: details.duration,
     fileName: details.fileName,
+    fromMe: isFromMe || undefined,
     timestamp: msgTimestamp,
-    queuedAt: isHistorySync ? msgTimestamp : getNextQueuedAt(),
+    // Always assign a monotonic arrival timestamp so newly arrived PDO history sync
+    // messages are never skipped by the browser's `since` polling cursor.
+    queuedAt: getNextQueuedAt(),
   };
 
   const existingInQueue = incomingQueue.find((i) => i.id === item.id);
   if (!existingInQueue) {
     incomingQueue.push(item);
-    if (incomingQueue.length > 500) {
+    if (incomingQueue.length > MAX_INCOMING_QUEUE) {
       incomingQueue.shift();
     }
     schedulePersistContacts();
@@ -1988,7 +1995,9 @@ async function processAndQueueMessage(
     existingInQueue.queuedAt = getNextQueuedAt();
     schedulePersistContacts();
   }
-  if (!isHistorySync) {
+  if (isHistorySync) {
+    historyMessagesReceivedCount += 1;
+  } else {
     state.messagesToday += 1;
   }
   state.lastSync = formatNowBr();
@@ -2584,7 +2593,11 @@ async function startBaileysSession(forceFresh = false): Promise<void> {
       }
       if (Array.isArray(messages) && messages.length > 0) {
         for (const m of messages) {
-          await processAndQueueMessage(m, socket, true);
+          try {
+            await processAndQueueMessage(m, socket, true);
+          } catch (err) {
+            console.error(`[Baileys][${paths.companyId}] Error processing history message:`, err);
+          }
         }
       }
       state.lastSync = formatNowBr();
@@ -2935,6 +2948,204 @@ async function getContactAvatarBuffer(
   }
 }
 
+async function syncOldChatHistory(
+  rawClientAnchors?: Array<{
+    remoteJid?: string;
+    phone?: string;
+    oldestMsgId?: string;
+    fromMe?: boolean;
+    oldestTimestampMs?: number;
+  }>
+): Promise<{
+  totalContacts: number;
+  requestedChatsCount: number;
+  newlyFetchedCount: number;
+  historyEventsCount: number;
+  messages: IncomingWaMessage[];
+}> {
+  const activeSock = sock;
+  if (!activeSock || state.status !== 'connected') {
+    throw new Error('WhatsApp não está conectado no momento.');
+  }
+
+  const isRealWaMessageId = (id: string): boolean => {
+    const clean = id.trim();
+    if (clean.length < 8) return false;
+    if (/^(msg-|m-|wa-\d{13}-|auto-|sys-|notif-)/i.test(clean)) return false;
+    return true;
+  };
+
+  interface AnchorEntry {
+    remoteJid: string;
+    oldestMsgId: string;
+    fromMe: boolean;
+    oldestTimestampMs: number;
+  }
+
+  const anchorsByChat = new Map<string, AnchorEntry>();
+  const registerAnchor = (
+    rawJid: string | undefined,
+    rawPhone: string | undefined,
+    rawMsgId: string | undefined,
+    fromMe: boolean,
+    tsMs: number
+  ) => {
+    const cleanMsgId = String(rawMsgId || '')
+      .replace(/^wa-in-/, '')
+      .trim();
+    if (!isRealWaMessageId(cleanMsgId)) return;
+
+    let targetJid = typeof rawJid === 'string' ? rawJid.trim() : '';
+    if (!targetJid || !isIndividualJid(targetJid)) {
+      const digits = extractDigits(rawPhone || targetJid);
+      if (digits.length >= 10) {
+        const stored = contactsStore.get(digits);
+        if (stored?.jid && isIndividualJid(stored.jid)) {
+          targetJid = stored.jid;
+        } else {
+          const brNormalized =
+            digits.length === 10 || digits.length === 11 ? `55${digits}` : digits;
+          targetJid = `${brNormalized}@s.whatsapp.net`;
+        }
+      }
+    }
+    if (!targetJid || !isIndividualJid(targetJid)) return;
+
+    const normalizedTs =
+      Number.isFinite(tsMs) && tsMs > 946_684_800_000 ? Math.floor(tsMs) : Date.now();
+    const chatKey = extractDigits(targetJid) || targetJid;
+    const prev = anchorsByChat.get(chatKey);
+    if (!prev || normalizedTs < prev.oldestTimestampMs) {
+      anchorsByChat.set(chatKey, {
+        remoteJid: targetJid,
+        oldestMsgId: cleanMsgId,
+        fromMe,
+        oldestTimestampMs: normalizedTs,
+      });
+    }
+  };
+
+  // 1. Collect oldest known message per chat from rawMessagesStore
+  for (const rawMsg of rawMessagesStore.values()) {
+    const jid = rawMsg?.key?.remoteJid;
+    const id = rawMsg?.key?.id;
+    const rawTs = rawMsg?.messageTimestamp;
+    const tsSec =
+      typeof rawTs === 'number'
+        ? rawTs
+        : typeof rawTs === 'string'
+        ? Number(rawTs)
+        : rawTs && typeof rawTs === 'object' && typeof rawTs.low === 'number'
+        ? rawTs.low
+        : 0;
+    const tsMs = tsSec > 0 ? tsSec * 1000 : Date.now();
+    registerAnchor(jid, undefined, id, Boolean(rawMsg?.key?.fromMe), tsMs);
+  }
+
+  // 2. Collect oldest known message per chat from incomingQueue
+  for (const qm of incomingQueue) {
+    registerAnchor(
+      qm.replyJid || qm.remoteJid,
+      qm.phone,
+      qm.id,
+      Boolean(qm.fromMe),
+      qm.timestamp
+    );
+  }
+
+  // 3. Merge client-supplied oldest message anchors from CRM conversations
+  if (Array.isArray(rawClientAnchors)) {
+    for (const ca of rawClientAnchors) {
+      if (!ca || typeof ca !== 'object') continue;
+      registerAnchor(
+        ca.remoteJid,
+        ca.phone,
+        ca.oldestMsgId,
+        Boolean(ca.fromMe),
+        Number(ca.oldestTimestampMs) || Date.now()
+      );
+    }
+  }
+
+  // Sort most recently active chats first and cap to 24 chats per sync click
+  const anchors = Array.from(anchorsByChat.values())
+    .sort((a, b) => b.oldestTimestampMs - a.oldestTimestampMs)
+    .slice(0, 24);
+
+  const beforeQueueLen = incomingQueue.length;
+  const beforeHistoryCount = historyMessagesReceivedCount;
+
+  // Kick off app-state contact/chat metadata sync in parallel (bounded to 7s)
+  const appStatePromise = Promise.race([
+    triggerAppStateContactSync(activeSock, true).catch(() => {}),
+    new Promise<void>((resolve) => setTimeout(resolve, 7000)),
+  ]);
+
+  let requestedChatsCount = 0;
+  if (anchors.length > 0 && typeof activeSock.fetchMessageHistory === 'function') {
+    const BATCH_SIZE = 6;
+    for (let i = 0; i < anchors.length; i += BATCH_SIZE) {
+      const batch = anchors.slice(i, i + BATCH_SIZE);
+      await Promise.all(
+        batch.map(async (anchor) => {
+          try {
+            requestedChatsCount += 1;
+            await Promise.race([
+              activeSock.fetchMessageHistory(
+                40,
+                {
+                  remoteJid: anchor.remoteJid,
+                  fromMe: anchor.fromMe,
+                  id: anchor.oldestMsgId,
+                },
+                anchor.oldestTimestampMs
+              ),
+              new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+            ]);
+          } catch {
+            // Individual chat PDO failure should not abort remaining chats
+          }
+        })
+      );
+    }
+
+    // Wait for phone's on-demand `messaging-history.set` PDO batches to arrive and settle
+    const waitStartedAt = Date.now();
+    let lastCount = historyMessagesReceivedCount;
+    let lastActivityAt = waitStartedAt;
+    while (Date.now() - waitStartedAt < 5500) {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      if (historyMessagesReceivedCount !== lastCount) {
+        lastCount = historyMessagesReceivedCount;
+        lastActivityAt = Date.now();
+      } else if (
+        Date.now() - waitStartedAt >= 1800 &&
+        Date.now() - lastActivityAt >= 1400
+      ) {
+        break;
+      }
+    }
+  } else {
+    // No chat anchors yet — allow app-state sync and any pending initial history dump to settle
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+
+  await appStatePromise;
+
+  const totalContacts = getSortedContactsList('', 5000).length;
+  state.contactsCount = totalContacts;
+  state.lastSync = formatNowBr();
+  schedulePersistContacts();
+
+  return {
+    totalContacts,
+    requestedChatsCount,
+    newlyFetchedCount: Math.max(0, incomingQueue.length - beforeQueueLen),
+    historyEventsCount: Math.max(0, historyMessagesReceivedCount - beforeHistoryCount),
+    messages: incomingQueue.slice(-1500),
+  };
+}
+
   return {
     companyId: paths.companyId,
     paths,
@@ -2965,6 +3176,7 @@ async function getContactAvatarBuffer(
     resolveSendTargetJid,
     upsertContactRecord,
     triggerAppStateContactSync,
+    syncOldChatHistory,
     startBaileysSession,
     disconnectBaileysSession,
     gracefulCloseForDeploy,
@@ -3730,17 +3942,18 @@ async function bootstrap(): Promise<void> {
           .json({ error: 'WhatsApp não está conectado no momento.' });
       }
       try {
-        await Promise.race([
-          tenant.triggerAppStateContactSync(tenant.sock, true),
-          new Promise<void>((resolve) => setTimeout(resolve, 9000)),
-        ]);
-        await new Promise((resolve) => setTimeout(resolve, 1200));
-        const contacts = tenant.getSortedContactsList('', 600);
-        tenant.state.lastSync = tenant.formatNowBr();
+        const chatAnchors = Array.isArray(req.body?.chatAnchors)
+          ? req.body.chatAnchors
+          : [];
+        const result = await tenant.syncOldChatHistory(chatAnchors);
         res.json({
           ok: true,
-          totalContacts: contacts.length,
-          queuedMessages: tenant.incomingQueue.length,
+          totalContacts: result.totalContacts,
+          requestedChatsCount: result.requestedChatsCount,
+          newlyFetchedCount: result.newlyFetchedCount,
+          historyEventsCount: result.historyEventsCount,
+          queuedMessages: result.messages.length,
+          messages: result.messages,
           message: 'Conversas e histórico antigos sincronizados com sucesso!',
         });
       } catch (err: any) {

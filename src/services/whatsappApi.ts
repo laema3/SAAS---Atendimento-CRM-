@@ -49,6 +49,7 @@ export interface IncomingBaileysMessage {
   mediaUrl?: string;
   duration?: string;
   fileName?: string;
+  fromMe?: boolean;
   timestamp: number;
   queuedAt?: number;
 }
@@ -372,24 +373,43 @@ export async function cancelAutoFollowUp(id: string): Promise<{ ok: boolean }> {
   return { ok: res.ok };
 }
 
-export async function syncOldWhatsAppChats(): Promise<{
+export interface WhatsAppChatHistoryAnchor {
+  remoteJid?: string;
+  phone?: string;
+  oldestMsgId: string;
+  fromMe?: boolean;
+  oldestTimestampMs: number;
+}
+
+export async function syncOldWhatsAppChats(
+  chatAnchors: WhatsAppChatHistoryAnchor[] = []
+): Promise<{
   ok: boolean;
   totalContacts?: number;
+  requestedChatsCount?: number;
+  newlyFetchedCount?: number;
+  messages?: IncomingBaileysMessage[];
   message?: string;
   error?: string;
 }> {
   const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), 20_000);
+  const timeoutId = window.setTimeout(() => controller.abort(), 30_000);
   try {
     const res = await fetch(withCompanyQuery('/api/whatsapp/sync-chats'), {
       method: 'POST',
       headers: getHeaders(true),
-      body: JSON.stringify({ companyId: activeWhatsAppCompanyId }),
+      body: JSON.stringify({
+        companyId: activeWhatsAppCompanyId,
+        chatAnchors,
+      }),
       signal: controller.signal,
     });
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       totalContacts?: number;
+      requestedChatsCount?: number;
+      newlyFetchedCount?: number;
+      messages?: IncomingBaileysMessage[];
       message?: string;
       error?: string;
     };
@@ -402,6 +422,9 @@ export async function syncOldWhatsAppChats(): Promise<{
     return {
       ok: true,
       totalContacts: data.totalContacts,
+      requestedChatsCount: data.requestedChatsCount,
+      newlyFetchedCount: data.newlyFetchedCount,
+      messages: Array.isArray(data.messages) ? data.messages : [],
       message: data.message || 'Conversas sincronizadas com sucesso!',
     };
   } catch (err: any) {

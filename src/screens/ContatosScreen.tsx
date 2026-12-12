@@ -35,7 +35,17 @@ export const ContatosScreen: React.FC = () => {
       showToast(res.error || 'Erro ao sincronizar conversas.', 'warning');
       return;
     }
-    showToast('Conversas e histórico antigos sincronizados com sucesso!', 'success');
+    if ((res.importedMessages || 0) > 0) {
+      showToast(
+        `Sincronização concluída! ${res.importedMessages} mensagem(ns) antiga(s) importada(s) em ${res.importedConversations || 1} conversa(s).`,
+        'success'
+      );
+      return;
+    }
+    showToast(
+      `Agenda atualizada (${res.total || 0} contatos). Nenhuma mensagem mais antiga nova foi retornada pelo aparelho agora — para puxar o histórico inicial completo, reconecte via QR Code.`,
+      'info'
+    );
   };
 
   // New Contact Form
