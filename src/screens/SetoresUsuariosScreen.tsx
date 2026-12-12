@@ -47,6 +47,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
 
   const isAdminOrMaster =
     activeUser.role === 'master' || activeUser.role === 'administrativo';
+  const isLaemaCompany = activeCompany.id === 'laema';
 
   const visibleUsers = sortUsersAlphabetically(
     isAdminOrMaster
@@ -79,15 +80,20 @@ export const SetoresUsuariosScreen: React.FC = () => {
   const [uProtectedSections, setUProtectedSections] = useState<SectionId[]>([]);
 
   const assignableMenuSections = ALL_MENU_SECTIONS.filter(
-    (s) => s.id !== 'redes_sociais' || activeCompany.id === 'laema'
+    (s) => s.id !== 'redes_sociais' || isLaemaCompany
   );
-  const linkableCompanies = saasCompanies.filter(
-    (c) =>
-      c.id !== activeCompany.id &&
-      (isSuperAdmin || c.id !== 'laema') &&
-      c.status !== 'bloqueado'
-  );
-  const canAssignModuleLinks = uRole === 'master' || uRole === 'administrativo';
+  const linkableCompanies = isLaemaCompany
+    ? saasCompanies.filter(
+        (c) =>
+          c.id !== activeCompany.id &&
+          (isSuperAdmin || c.id !== 'laema') &&
+          c.status !== 'bloqueado'
+      )
+    : [];
+  const canAssignProtectedSections =
+    uRole === 'master' || uRole === 'administrativo';
+  const canAssignCompanyLinks =
+    isLaemaCompany && (uRole === 'master' || uRole === 'administrativo');
 
   // Dedicated Change Password Modal State
   const [passwordModalUser, setPasswordModalUser] = useState<TeamUser | null>(null);
@@ -177,14 +183,14 @@ export const SetoresUsuariosScreen: React.FC = () => {
   };
 
   const handleToggleProtectedSection = (secId: SectionId) => {
-    if (!isAdminOrMaster || !canAssignModuleLinks) return;
+    if (!isAdminOrMaster || !canAssignProtectedSections) return;
     setUProtectedSections((prev) =>
       prev.includes(secId) ? prev.filter((id) => id !== secId) : [...prev, secId]
     );
   };
 
   const handleToggleLinkedCompany = (companyId: string) => {
-    if (!isAdminOrMaster || !canAssignModuleLinks) return;
+    if (!isAdminOrMaster || !canAssignCompanyLinks) return;
     setULinkedCompanyIds((prev) =>
       prev.includes(companyId)
         ? prev.filter((id) => id !== companyId)
@@ -301,7 +307,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
         : resolvedAllowed.filter((s) => s !== 'redes_sociais')
     );
     setULinkedCompanyIds(
-      user.role === 'master' || user.role === 'administrativo'
+      isLaemaCompany && (user.role === 'master' || user.role === 'administrativo')
         ? Array.isArray(user.linkedCompanyIds)
           ? user.linkedCompanyIds
           : []
@@ -379,7 +385,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
         : uAllowedSections.filter((s) => s !== 'redes_sociais');
 
     const sanitizedLinkedCompanies =
-      uRole === 'master' || uRole === 'administrativo'
+      isLaemaCompany && (uRole === 'master' || uRole === 'administrativo')
         ? Array.from(
             new Set(
               uLinkedCompanyIds.filter(
@@ -417,7 +423,13 @@ export const SetoresUsuariosScreen: React.FC = () => {
                     password: uPassword.trim() || u.password || '123456',
                     role: uRole,
                     allowedSections: sanitizedAllowed,
-                    linkedCompanyIds: sanitizedLinkedCompanies,
+                    linkedCompanyIds: isLaemaCompany
+                      ? sanitizedLinkedCompanies
+                      : uRole === 'master' || uRole === 'administrativo'
+                      ? Array.isArray(u.linkedCompanyIds)
+                        ? u.linkedCompanyIds
+                        : []
+                      : [],
                     passwordProtectedSections: sanitizedProtectedSections,
                     sectorIds:
                       sanitizedSectorIds.length > 0
@@ -751,10 +763,11 @@ export const SetoresUsuariosScreen: React.FC = () => {
                               ? `Acesso total (${allowed.length}/${total})`
                               : `${allowed.length} de ${total} menus`}
                           </span>
-                          {(u.role === 'master' || u.role === 'administrativo') &&
+                          {isLaemaCompany &&
+                            (u.role === 'master' || u.role === 'administrativo') &&
                             (u.linkedCompanyIds?.length || 0) > 0 && (
                               <span
-                                title={`Módulos vinculados mediante senha: ${u.linkedCompanyIds
+                                title={`Empresas vinculadas mediante senha: ${u.linkedCompanyIds
                                   ?.map(
                                     (cid) =>
                                       saasCompanies.find((c) => c.id === cid)?.name || cid
@@ -763,7 +776,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
                                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-purple-50 text-[#6D28D9] border border-purple-200"
                               >
                                 <Lock className="w-3 h-3 shrink-0" />
-                                +{u.linkedCompanyIds?.length} módulo
+                                +{u.linkedCompanyIds?.length} empresa
                                 {(u.linkedCompanyIds?.length || 0) > 1 ? 's' : ''}
                               </span>
                             )}
@@ -1293,7 +1306,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
                             <span className="text-xs font-semibold text-slate-900 truncate">
                               {getMenuSectionLabel(sec.id, activeCompany.customMenuLabels)}
                             </span>
-                            {canAssignModuleLinks && isChecked ? (
+                            {canAssignProtectedSections && isChecked ? (
                               <button
                                 type="button"
                                 onClick={(e) => {
@@ -1330,76 +1343,78 @@ export const SetoresUsuariosScreen: React.FC = () => {
                   })}
                 </div>
 
-                {/* Multi-module / Multi-company linking (Admin & Master only) */}
-                <div className="pt-3 border-t border-slate-200/80 space-y-2.5">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
-                    <div className="flex items-center gap-2">
-                      <Building2 className="w-4 h-4 text-[#6D28D9] shrink-0" />
-                      <div>
-                        <label className="block text-xs font-bold text-slate-900">
-                          Vinculação a outros módulos / empresas (mediante senha)
-                        </label>
-                        <p className="text-[11px] text-slate-500">
-                          Exclusivo para perfis <strong>Administrativo</strong> e <strong>Master</strong>. Ao trocar de módulo, o sistema exige confirmação de senha.
-                        </p>
+                {/* Multi-company linking (Exclusive to LAEMA primary workspace) */}
+                {isLaemaCompany && (
+                  <div className="pt-3 border-t border-slate-200/80 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-2">
+                        <Building2 className="w-4 h-4 text-[#6D28D9] shrink-0" />
+                        <div>
+                          <label className="block text-xs font-bold text-slate-900">
+                            Vinculação a outras empresas (mediante senha)
+                          </label>
+                          <p className="text-[11px] text-slate-500">
+                            Disponível apenas na empresa LAEMA para perfis <strong>Administrativo</strong> e <strong>Master</strong>. Ao trocar de empresa, o sistema exige confirmação de senha.
+                          </p>
+                        </div>
                       </div>
+                      {canAssignCompanyLinks && (
+                        <span className="text-[11px] font-semibold px-2.5 py-1 rounded-md bg-purple-50 text-[#6D28D9] border border-purple-200 self-start sm:self-auto shrink-0">
+                          {uLinkedCompanyIds.length} vinculada{uLinkedCompanyIds.length === 1 ? '' : 's'}
+                        </span>
+                      )}
                     </div>
-                    {canAssignModuleLinks && (
-                      <span className="text-[11px] font-semibold px-2.5 py-1 rounded-md bg-purple-50 text-[#6D28D9] border border-purple-200 self-start sm:self-auto shrink-0">
-                        {uLinkedCompanyIds.length} vinculado{uLinkedCompanyIds.length === 1 ? '' : 's'}
-                      </span>
+
+                    {!canAssignCompanyLinks ? (
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-[11px] text-slate-600 flex items-center gap-2">
+                        <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        <span>
+                          Altere a hierarquia para <strong>Administrativo</strong> ou <strong>Master</strong> para vincular este usuário a outras empresas ou proteger menus com senha.
+                        </span>
+                      </div>
+                    ) : linkableCompanies.length === 0 ? (
+                      <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-3 py-2.5 text-[11px] text-slate-500">
+                        Nenhuma outra empresa ativa disponível para vinculação no momento.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2 bg-purple-50/40 rounded-xl border border-purple-200/60 max-h-40 overflow-y-auto">
+                        {linkableCompanies.map((comp) => {
+                          const checked = uLinkedCompanyIds.includes(comp.id);
+                          return (
+                            <label
+                              key={comp.id}
+                              className={`flex items-center gap-2.5 p-2.5 rounded-lg border transition-all cursor-pointer select-none ${
+                                checked
+                                  ? 'bg-white border-[#6D28D9]/60 shadow-2xs ring-1 ring-[#6D28D9]/20'
+                                  : 'bg-white/70 border-slate-200 hover:border-purple-300'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => handleToggleLinkedCompany(comp.id)}
+                                className="rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="text-xs font-semibold text-slate-900 truncate">
+                                  {comp.name}
+                                </div>
+                                <div className="text-[10px] text-slate-500 truncate">
+                                  {comp.cnpj || comp.niche || 'Empresa SaaS'}
+                                </div>
+                              </div>
+                              <Lock
+                                className={`w-3.5 h-3.5 shrink-0 ${
+                                  checked ? 'text-[#6D28D9]' : 'text-slate-300'
+                                }`}
+                              />
+                            </label>
+                          );
+                        })}
+                      </div>
                     )}
                   </div>
-
-                  {!canAssignModuleLinks ? (
-                    <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-[11px] text-slate-600 flex items-center gap-2">
-                      <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span>
-                        Altere a hierarquia para <strong>Administrativo</strong> ou <strong>Master</strong> para vincular este usuário a outros módulos/empresas ou proteger menus com senha.
-                      </span>
-                    </div>
-                  ) : linkableCompanies.length === 0 ? (
-                    <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-3 py-2.5 text-[11px] text-slate-500">
-                      Nenhum outro módulo/empresa ativo disponível para vinculação no momento.
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2 bg-purple-50/40 rounded-xl border border-purple-200/60 max-h-40 overflow-y-auto">
-                      {linkableCompanies.map((comp) => {
-                        const checked = uLinkedCompanyIds.includes(comp.id);
-                        return (
-                          <label
-                            key={comp.id}
-                            className={`flex items-center gap-2.5 p-2.5 rounded-lg border transition-all cursor-pointer select-none ${
-                              checked
-                                ? 'bg-white border-[#6D28D9]/60 shadow-2xs ring-1 ring-[#6D28D9]/20'
-                                : 'bg-white/70 border-slate-200 hover:border-purple-300'
-                            }`}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => handleToggleLinkedCompany(comp.id)}
-                              className="rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="text-xs font-semibold text-slate-900 truncate">
-                                {comp.name}
-                              </div>
-                              <div className="text-[10px] text-slate-500 truncate">
-                                {comp.cnpj || comp.niche || 'Módulo SaaS'}
-                              </div>
-                            </div>
-                            <Lock
-                              className={`w-3.5 h-3.5 shrink-0 ${
-                                checked ? 'text-[#6D28D9]' : 'text-slate-300'
-                              }`}
-                            />
-                          </label>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
+                )}
               </div>
               )}
 

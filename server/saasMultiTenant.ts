@@ -269,6 +269,105 @@ export async function loadCompanyWorkspaceRecord(
   };
 }
 
+export async function sanitizeWorkspacePayloadCompanyLinks(
+  rawCompanyId: string,
+  authBaseDir: string,
+  dataBaseDir: string,
+  body: {
+    workspace?: Record<string, unknown>;
+    config?: Record<string, unknown>;
+  }
+): Promise<void> {
+  const companyId = sanitizeCompanyId(rawCompanyId);
+  const wsHasUsers = Array.isArray(body.workspace?.users);
+  const cfgHasUsers = Array.isArray(body.config?.users);
+  if (!wsHasUsers && !cfgHasUsers) return;
+
+  const registry = await loadSaasRegistry(dataBaseDir);
+  const validIds = new Set(registry.map((c) => c.id));
+
+  if (companyId === DEFAULT_COMPANY_ID) {
+    const sanitizeForLaema = (users: unknown[]): unknown[] =>
+      users.map((entry) => {
+        if (!entry || typeof entry !== 'object') return entry;
+        const userObj = entry as Record<string, unknown>;
+        const role = typeof userObj.role === 'string' ? userObj.role : 'usuario';
+        const linked =
+          role === 'master' || role === 'administrativo'
+            ? sanitizeLinkedCompanyIds(
+                userObj.linkedCompanyIds,
+                companyId,
+                validIds,
+                true
+              )
+            : [];
+        return { ...userObj, linkedCompanyIds: linked };
+      });
+
+    if (wsHasUsers && body.workspace) {
+      body.workspace.users = sanitizeForLaema(body.workspace.users as unknown[]);
+    }
+    if (cfgHasUsers && body.config) {
+      body.config.users = sanitizeForLaema(body.config.users as unknown[]);
+    }
+    return;
+  }
+
+  // Non-LAEMA companies cannot create or alter linkedCompanyIds via workspace sync;
+  // only existing links previously provisioned by LAEMA Admin are preserved on matching admin/master users.
+  const existingRec = await loadCompanyWorkspaceRecord(
+    companyId,
+    authBaseDir,
+    dataBaseDir
+  );
+  const existingLinksByUserId = new Map<string, string[]>();
+  const existingSources = [
+    existingRec.config?.users,
+    existingRec.workspace?.users,
+  ];
+  for (const src of existingSources) {
+    if (!Array.isArray(src)) continue;
+    for (const u of src) {
+      if (!u || typeof u !== 'object') continue;
+      const uRec = u as Record<string, unknown>;
+      const uid = typeof uRec.id === 'string' ? uRec.id : '';
+      if (!uid || existingLinksByUserId.has(uid)) continue;
+      const role = typeof uRec.role === 'string' ? uRec.role : 'usuario';
+      existingLinksByUserId.set(
+        uid,
+        role === 'master' || role === 'administrativo'
+          ? sanitizeLinkedCompanyIds(
+              uRec.linkedCompanyIds,
+              companyId,
+              validIds,
+              false
+            )
+          : []
+      );
+    }
+  }
+
+  const stripClientLinks = (users: unknown[]): unknown[] =>
+    users.map((entry) => {
+      if (!entry || typeof entry !== 'object') return entry;
+      const userObj = entry as Record<string, unknown>;
+      const uid = typeof userObj.id === 'string' ? userObj.id : '';
+      const role = typeof userObj.role === 'string' ? userObj.role : 'usuario';
+      const preserved =
+        (role === 'master' || role === 'administrativo') && uid
+          ? existingLinksByUserId.get(uid) || []
+          : [];
+      return { ...userObj, linkedCompanyIds: preserved };
+    });
+
+  if (wsHasUsers && body.workspace) {
+    body.workspace.users = stripClientLinks(body.workspace.users as unknown[]);
+  }
+  if (cfgHasUsers && body.config) {
+    body.config.users = stripClientLinks(body.config.users as unknown[]);
+  }
+}
+
 export async function saveCompanyWorkspaceRecord(
   rawCompanyId: string,
   authBaseDir: string,

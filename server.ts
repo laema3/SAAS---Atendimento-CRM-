@@ -57,6 +57,7 @@ import {
   loadSaasRegistry,
   registerSaasRoutes,
   sanitizeCompanyId,
+  sanitizeWorkspacePayloadCompanyLinks,
   saveCompanyWorkspaceRecord,
   saveSaasRegistry,
 } from './server/saasMultiTenant.ts';
@@ -3972,6 +3973,13 @@ async function bootstrap(): Promise<void> {
         res.status(400).json({ error: 'Payload inválido.' });
         return;
       }
+
+      await sanitizeWorkspacePayloadCompanyLinks(
+        companyId,
+        BASE_AUTH_DIR,
+        DATA_DIR,
+        body
+      );
 
       const saved = await saveCompanyWorkspaceRecord(
         companyId,
