@@ -144,6 +144,9 @@ export const CaixaEntradaScreen: React.FC = () => {
   const [transferSectorId, setTransferSectorId] = useState('');
   const [transferAssigneeId, setTransferAssigneeId] = useState('');
   const [transferNote, setTransferNote] = useState('');
+  const [headerTagsOpen, setHeaderTagsOpen] = useState(false);
+  const [newQuickTagName, setNewQuickTagName] = useState('');
+  const [newQuickTagColor, setNewQuickTagColor] = useState('#6D28D9');
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [showMobileDetails, setShowMobileDetails] = useState(false);
   const [mobileView, setMobileView] = useState<'list' | 'chat'>('list');
@@ -706,10 +709,13 @@ export const CaixaEntradaScreen: React.FC = () => {
       }
 
       // Tab Filtering Rules
-      if (filterTab === 'minhas') {
-        if (conv.assigneeId !== activeUser.id) return false;
+      if (filterTab === 'fechadas') {
+        if (conv.status !== 'finalizada') return false;
+      } else if (filterTab === 'minhas') {
+        if (conv.status === 'finalizada' || conv.assigneeId !== activeUser.id) return false;
       } else if (filterTab === 'fila') {
         // Fila: unassigned or assigned to current attendant or in attendant's sector
+        if (conv.status === 'finalizada') return false;
         if (
           conv.assigneeId &&
           conv.assigneeId !== activeUser.id &&
@@ -719,22 +725,23 @@ export const CaixaEntradaScreen: React.FC = () => {
         }
       } else if (filterTab === 'ia') {
         // I.A: conversations handled by automated agent or tagged AI
+        if (conv.status === 'finalizada') return false;
         const hasAiTag = contact.tags?.some((t) => t.toLowerCase().includes('ia') || t.toLowerCase().includes('bot'));
         if (!hasAiTag && !conv.lastMessage.toLowerCase().includes('bot')) return false;
       } else if (filterTab === 'chatbot') {
         // Chatbot interactions
+        if (conv.status === 'finalizada') return false;
         const isBot = contact.source === 'whatsapp' && conv.messages.some((m) => m.sender === 'system' || m.text.includes('*'));
         if (!isBot) return false;
       } else if (filterTab === 'grupos') {
         // Grupos: contacts or JIDs containing group indicators
+        if (conv.status === 'finalizada') return false;
         const isGroup = contact.name.toLowerCase().includes('grupo') || contact.phone.includes('g.us') || contact.address.toLowerCase().includes('grupo');
         if (!isGroup) return false;
       } else if (filterTab === 'nao_lidas') {
-        if (conv.unreadCount <= 0) return false;
+        if (conv.status === 'finalizada' || conv.unreadCount <= 0) return false;
       } else if (filterTab === 'sem_resposta') {
         if (!conv.unanswered || conv.status === 'finalizada') return false;
-      } else if (filterTab === 'fechadas') {
-        if (conv.status !== 'finalizada') return false;
       } else {
         // 'todas': hide finished unless explicitly selected
         if (conv.status === 'finalizada' && conv.id !== selectedConversationId) return false;
@@ -1571,18 +1578,69 @@ export const CaixaEntradaScreen: React.FC = () => {
     );
   };
 
+  const closedConversationsCount = useMemo(
+    () => permittedConversations.filter((c) => c.status === 'finalizada').length,
+    [permittedConversations]
+  );
+
   const handleToggleTag = (tagName: string) => {
     if (!activeContact) return;
     const hasTag = activeContact.tags.includes(tagName);
     const updatedTags = hasTag
       ? activeContact.tags.filter((t) => t !== tagName)
       : [...activeContact.tags, tagName];
-    updateActiveCompany((comp) => ({
-      ...comp,
-      contacts: comp.contacts.map((c) =>
-        c.id === activeContact.id ? { ...c, tags: updatedTags } : c
-      ),
-    }));
+    updateActiveCompany((comp) => {
+      const exists = comp.contacts.some((c) => c.id === activeContact.id);
+      return {
+        ...comp,
+        contacts: exists
+          ? comp.contacts.map((c) =>
+              c.id === activeContact.id ? { ...c, tags: updatedTags } : c
+            )
+          : [{ ...activeContact, tags: updatedTags }, ...comp.contacts],
+      };
+    });
+  };
+
+  const handleCreateQuickTag = (e: React.FormEvent) => {
+    e.preventDefault();
+    const label = newQuickTagName.trim();
+    if (!label || !activeContact) return;
+    const alreadyExists = activeCompany.tags.some(
+      (t) => t.name.trim().toLowerCase() === label.toLowerCase()
+    );
+    const existingTagName =
+      activeCompany.tags.find(
+        (t) => t.name.trim().toLowerCase() === label.toLowerCase()
+      )?.name || label;
+
+    updateActiveCompany((comp) => {
+      const nextTags = alreadyExists
+        ? comp.tags
+        : [
+            ...comp.tags,
+            {
+              id: `tag-${Date.now()}`,
+              name: label,
+              color: newQuickTagColor,
+            },
+          ];
+      const contactExists = comp.contacts.some((c) => c.id === activeContact.id);
+      const nextContactTags = activeContact.tags.includes(existingTagName)
+        ? activeContact.tags
+        : [...activeContact.tags, existingTagName];
+      return {
+        ...comp,
+        tags: nextTags,
+        contacts: contactExists
+          ? comp.contacts.map((c) =>
+              c.id === activeContact.id ? { ...c, tags: nextContactTags } : c
+            )
+          : [{ ...activeContact, tags: nextContactTags }, ...comp.contacts],
+      };
+    });
+    setNewQuickTagName('');
+    showToast(`Etiqueta "${existingTagName}" aplicada à conversa.`, 'success');
   };
 
   const handleCreateFollowup = async (e: React.FormEvent) => {
@@ -1679,17 +1737,23 @@ export const CaixaEntradaScreen: React.FC = () => {
           </div>
 
           {/* Inbox Filter Tabs */}
-          <div className="flex items-center gap-1 overflow-x-auto pt-1 pb-1 scrollbar-none text-[11px]">
+          <div className="flex flex-wrap items-center gap-1 pt-1 pb-0.5 text-[11px]">
             {[
               { id: 'todas', label: 'TODAS' },
               { id: 'minhas', label: 'MEUS' },
               { id: 'fila', label: 'FILA' },
-              { id: 'ia', label: 'I.A' },
-              { id: 'chatbot', label: 'CHATBOT' },
-              { id: 'grupos', label: 'GRUPOS' },
+              {
+                id: 'fechadas',
+                label:
+                  closedConversationsCount > 0
+                    ? `FECHADAS (${closedConversationsCount})`
+                    : 'FECHADAS',
+              },
               { id: 'nao_lidas', label: 'NÃO LIDAS' },
               { id: 'sem_resposta', label: 'NÃO RESPONDIDAS' },
-              { id: 'fechadas', label: 'FECHADAS' },
+              { id: 'chatbot', label: 'CHATBOT' },
+              { id: 'ia', label: 'I.A' },
+              { id: 'grupos', label: 'GRUPOS' },
             ].map((tab) => {
               const active = filterTab === tab.id;
               return (
@@ -1697,9 +1761,11 @@ export const CaixaEntradaScreen: React.FC = () => {
                   key={tab.id}
                   type="button"
                   onClick={() => setFilterTab(tab.id as any)}
-                  className={`px-2.5 py-1.5 rounded-lg font-bold whitespace-nowrap transition-colors ${
+                  className={`px-2 py-1 rounded-lg font-bold whitespace-nowrap transition-colors ${
                     active
                       ? 'bg-[#15803D] text-white shadow-2xs'
+                      : tab.id === 'fechadas'
+                      ? 'bg-slate-100 text-slate-700 hover:bg-emerald-50 hover:text-emerald-800 border border-slate-200/80'
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80'
                   }`}
                 >
@@ -1824,8 +1890,8 @@ export const CaixaEntradaScreen: React.FC = () => {
           ) : (
             <>
               {/* Chat Header matching Screenshot */}
-              <div className="bg-white border-b border-slate-100 px-5 py-3.5 flex items-center justify-between gap-3 shrink-0">
-                <div className="flex items-center gap-3 min-w-0">
+              <div className="bg-white border-b border-slate-100 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+                <div className="flex items-center gap-3 min-w-[200px] flex-1">
                   <button
                     type="button"
                     onClick={() => setMobileView('list')}
@@ -1852,8 +1918,23 @@ export const CaixaEntradaScreen: React.FC = () => {
                         activeCompany.settings.lgpdMaskPhone
                       )}
                     </h2>
-                    <div className="text-xs text-slate-500 truncate mt-0.5 flex items-center gap-1.5 flex-wrap">
+                    <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
                       <span>Setor {activeSector?.name || 'Comercial'}</span>
+                      {activeContact.tags.map((tag) => {
+                        const tagDef = activeCompany.tags.find((t) => t.name === tag);
+                        return (
+                          <span
+                            key={tag}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border border-slate-200 bg-slate-50 text-slate-700"
+                          >
+                            <span
+                              className="w-1.5 h-1.5 rounded-full shrink-0"
+                              style={{ backgroundColor: tagDef?.color || '#6D28D9' }}
+                            />
+                            {tag}
+                          </span>
+                        );
+                      })}
                       {activeConversation.status === 'finalizada' &&
                         activeConversation.closingReason && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-semibold">
@@ -1865,11 +1946,11 @@ export const CaixaEntradaScreen: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
                     <button
                       type="button"
                       onClick={handleClaimConversation}
-                      className={`border px-3.5 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                      className={`border px-2.5 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
                         isConversationClaimedByMe
                           ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
                           : 'border-emerald-300 bg-[#DCFCE7] hover:bg-emerald-200 text-emerald-900'
@@ -1882,23 +1963,47 @@ export const CaixaEntradaScreen: React.FC = () => {
                     <button
                       type="button"
                       onClick={handleOpenCallModal}
-                      className="border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 px-3.5 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5"
+                      className="border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 px-2.5 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5"
                       title="Fazer ligação telefônica para o contato"
                     >
                       <Phone className="w-3.5 h-3.5 text-sky-600" />
                       Ligar
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHeaderTagsOpen((v) => !v);
+                        setTransferOpen(false);
+                      }}
+                      className={`border px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                        headerTagsOpen || activeContact.tags.length > 0
+                          ? 'border-purple-300 bg-purple-50 hover:bg-purple-100 text-purple-900'
+                          : 'border-slate-200 bg-white hover:bg-purple-50 hover:border-purple-200 text-slate-700'
+                      }`}
+                      title="Aplicar ou remover etiquetas nesta conversa"
+                    >
+                      <Tag className="w-3.5 h-3.5 text-purple-600" />
+                      Etiquetas
+                      {activeContact.tags.length > 0 && (
+                        <span className="inline-flex items-center justify-center min-w-[16px] h-[16px] px-1 rounded-full bg-purple-600 text-white text-[10px] font-bold">
+                          {activeContact.tags.length}
+                        </span>
+                      )}
+                    </button>
                   <button
                     type="button"
-                    onClick={() => setTransferOpen((v) => !v)}
-                    className="border border-amber-300 bg-[#FFFBEB] hover:bg-amber-100/70 text-amber-900 px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap"
+                    onClick={() => {
+                      setTransferOpen((v) => !v);
+                      setHeaderTagsOpen(false);
+                    }}
+                    className="border border-amber-300 bg-[#FFFBEB] hover:bg-amber-100/70 text-amber-900 px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap"
                   >
                     Transferir conversa
                   </button>
                   <button
                     type="button"
                     onClick={handleToggleFinish}
-                    className="border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap"
+                    className="border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap"
                   >
                     {activeConversation.status === 'finalizada'
                       ? 'Reabrir'
@@ -1914,6 +2019,96 @@ export const CaixaEntradaScreen: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+            {/* Quick Etiquetas Banner */}
+            {headerTagsOpen && (
+              <div className="bg-purple-50/70 border-b border-purple-200 px-4 py-3 space-y-2.5 shrink-0">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-purple-950 flex items-center gap-1.5">
+                    <Tag className="w-3.5 h-3.5 text-purple-600" />
+                    Etiquetas da conversa ({activeContact.name})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setHeaderTagsOpen(false)}
+                    className="text-purple-700 hover:text-purple-950"
+                    aria-label="Fechar painel de etiquetas"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {activeCompany.tags.length === 0 ? (
+                    <span className="text-xs text-purple-800/70">
+                      Nenhuma etiqueta cadastrada ainda. Crie uma abaixo:
+                    </span>
+                  ) : (
+                    activeCompany.tags.map((t) => {
+                      const active = activeContact.tags.includes(t.name);
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => handleToggleTag(t.name)}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold transition-all border ${
+                            active
+                              ? 'bg-purple-700 text-white border-purple-700 shadow-2xs'
+                              : 'bg-white text-slate-700 border-purple-200 hover:border-purple-400'
+                          }`}
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: active ? '#FFFFFF' : t.color }}
+                          />
+                          <span>{t.name}</span>
+                          {active && <Check className="w-3 h-3" />}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+
+                <form
+                  onSubmit={handleCreateQuickTag}
+                  className="flex flex-wrap items-center gap-2 pt-1 border-t border-purple-200/70"
+                >
+                  <input
+                    type="text"
+                    value={newQuickTagName}
+                    onChange={(e) => setNewQuickTagName(e.target.value)}
+                    placeholder="Nova etiqueta (ex.: VIP, Urgente, Orçamento)..."
+                    className="flex-1 min-w-[180px] rounded-lg border border-purple-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-purple-500"
+                  />
+                  <div className="flex items-center gap-1">
+                    {['#6D28D9', '#0284C7', '#059669', '#D97706', '#DC2626', '#EC4899'].map(
+                      (c) => (
+                        <button
+                          key={c}
+                          type="button"
+                          onClick={() => setNewQuickTagColor(c)}
+                          className={`w-5 h-5 rounded-full transition-transform ${
+                            newQuickTagColor === c
+                              ? 'ring-2 ring-offset-1 ring-purple-700 scale-110'
+                              : 'opacity-75 hover:opacity-100'
+                          }`}
+                          style={{ backgroundColor: c }}
+                          aria-label={`Cor ${c}`}
+                        />
+                      )
+                    )}
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={!newQuickTagName.trim()}
+                    className="px-3 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-800 disabled:opacity-50 text-white text-xs font-semibold transition-colors inline-flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Criar e aplicar
+                  </button>
+                </form>
+              </div>
+            )}
 
             {/* Yellow Transfer Banner */}
             {transferOpen && (
