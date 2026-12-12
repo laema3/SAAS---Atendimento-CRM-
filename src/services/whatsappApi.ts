@@ -23,6 +23,29 @@ export interface WaAntiBanSnapshot {
   dayKey: string;
 }
 
+export type WaProviderType = 'baileys' | 'meta_cloud';
+
+export interface MetaCloudPublicStatus {
+  configured: boolean;
+  verified: boolean;
+  phoneNumberId: string;
+  wabaId: string;
+  displayPhoneNumber: string;
+  verifiedName: string;
+  qualityRating: string | null;
+  apiVersion: string;
+  verifyToken: string;
+  hasAccessToken: boolean;
+  accessTokenMasked: string;
+  hasAppSecret: boolean;
+  webhookUrl: string;
+  globalWebhookUrl: string;
+  lastVerifiedAt: number | null;
+  lastWebhookAt: number | null;
+  lastError: string | null;
+  messagesToday: number;
+}
+
 export interface BaileysStatusResponse {
   status: BaileysConnectionStatus;
   qrDataUrl: string | null;
@@ -35,6 +58,8 @@ export interface BaileysStatusResponse {
   contactsCount?: number;
   lastError: string | null;
   antiBan?: WaAntiBanSnapshot;
+  provider?: WaProviderType;
+  metaCloud?: MetaCloudPublicStatus;
 }
 
 export interface IncomingBaileysMessage {
@@ -169,8 +194,19 @@ export async function sendWhatsAppMessage(
     mediaType: 'image' | 'video' | 'audio' | 'pdf';
     fileName?: string;
     clientMsgId?: string;
+  },
+  template?: {
+    templateName: string;
+    templateLang?: string;
   }
-): Promise<{ ok: boolean; jid?: string; phone?: string; error?: string }> {
+): Promise<{
+  ok: boolean;
+  jid?: string;
+  phone?: string;
+  messageId?: string;
+  provider?: WaProviderType;
+  error?: string;
+}> {
   const res = await fetch(withCompanyQuery('/api/whatsapp/send'), {
     method: 'POST',
     headers: getHeaders(true),
@@ -183,6 +219,8 @@ export async function sendWhatsAppMessage(
       mediaUrl: media?.mediaUrl,
       mediaType: media?.mediaType,
       fileName: media?.fileName,
+      templateName: template?.templateName,
+      templateLang: template?.templateLang,
       companyId: activeWhatsAppCompanyId,
     }),
   });
@@ -190,12 +228,20 @@ export async function sendWhatsAppMessage(
     ok?: boolean;
     jid?: string;
     phone?: string;
+    messageId?: string;
+    provider?: WaProviderType;
     error?: string;
   };
   if (!res.ok) {
     return { ok: false, error: data.error || 'Erro ao enviar mensagem.' };
   }
-  return { ok: true, jid: data.jid, phone: data.phone };
+  return {
+    ok: true,
+    jid: data.jid,
+    phone: data.phone,
+    messageId: data.messageId,
+    provider: data.provider,
+  };
 }
 
 export async function getIncomingWhatsAppMessages(
@@ -474,5 +520,127 @@ export async function updateWhatsAppAntiBanConfig(
   }
   return { ok: true, antiBan: data.antiBan };
 }
+
+export async function switchWhatsAppProvider(
+  provider: WaProviderType
+): Promise<{ ok: boolean; status?: BaileysStatusResponse; error?: string }> {
+  const res = await fetch(withCompanyQuery('/api/whatsapp/provider'), {
+    method: 'POST',
+    headers: getHeaders(true),
+    body: JSON.stringify({ provider, companyId: activeWhatsAppCompanyId }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    status?: BaileysStatusResponse;
+    error?: string;
+  };
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: data.error || 'Não foi possível alternar a plataforma do WhatsApp.',
+    };
+  }
+  return { ok: true, status: data.status };
+}
+
+export async function saveMetaCloudConfig(payload: {
+  phoneNumberId: string;
+  wabaId?: string;
+  accessToken?: string;
+  appSecret?: string;
+  clearAppSecret?: boolean;
+  verifyToken?: string;
+  apiVersion?: string;
+  activateProvider?: boolean;
+  verifyNow?: boolean;
+}): Promise<{
+  ok: boolean;
+  verified?: boolean;
+  status?: BaileysStatusResponse;
+  error?: string;
+}> {
+  const res = await fetch(withCompanyQuery('/api/whatsapp/meta-cloud/config'), {
+    method: 'POST',
+    headers: getHeaders(true),
+    body: JSON.stringify({ ...payload, companyId: activeWhatsAppCompanyId }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    verified?: boolean;
+    status?: BaileysStatusResponse;
+    error?: string;
+  };
+  if (!res.ok) {
+    return {
+      ok: false,
+      verified: false,
+      status: data.status,
+      error: data.error || 'Não foi possível salvar as credenciais da API Oficial da Meta.',
+    };
+  }
+  return {
+    ok: Boolean(data.ok),
+    verified: Boolean(data.verified),
+    status: data.status,
+    error: data.error,
+  };
+}
+
+export async function testMetaCloudConnection(): Promise<{
+  ok: boolean;
+  verified?: boolean;
+  status?: BaileysStatusResponse;
+  error?: string;
+}> {
+  const res = await fetch(withCompanyQuery('/api/whatsapp/meta-cloud/test'), {
+    method: 'POST',
+    headers: getHeaders(true),
+    body: JSON.stringify({ companyId: activeWhatsAppCompanyId }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    verified?: boolean;
+    status?: BaileysStatusResponse;
+    error?: string;
+  };
+  if (!res.ok) {
+    return {
+      ok: false,
+      verified: false,
+      error: data.error || 'Não foi possível testar a conexão com a Meta.',
+    };
+  }
+  return {
+    ok: Boolean(data.ok),
+    verified: Boolean(data.verified),
+    status: data.status,
+    error: data.error,
+  };
+}
+
+export async function disconnectMetaCloud(): Promise<{
+  ok: boolean;
+  status?: BaileysStatusResponse;
+  error?: string;
+}> {
+  const res = await fetch(withCompanyQuery('/api/whatsapp/meta-cloud/disconnect'), {
+    method: 'POST',
+    headers: getHeaders(true),
+    body: JSON.stringify({ companyId: activeWhatsAppCompanyId }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    status?: BaileysStatusResponse;
+    error?: string;
+  };
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: data.error || 'Não foi possível desconectar a API Oficial da Meta.',
+    };
+  }
+  return { ok: true, status: data.status };
+}
+
 
 

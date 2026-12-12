@@ -444,8 +444,11 @@ export interface PendingInvite {
   sentAt: string;
 }
 
+export type WaProviderType = 'baileys' | 'meta_cloud';
+
 export interface WhatsAppConnectionInfo {
   status: 'conectado' | 'desconectado';
+  provider?: WaProviderType;
   number: string;
   lastSync: string;
   messagesToday: number;

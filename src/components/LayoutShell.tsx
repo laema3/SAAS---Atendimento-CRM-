@@ -509,8 +509,10 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               WhatsApp {activeCompany.whatsapp.status === 'conectado' ? 'conectado' : 'desconectado'}
             </span>
           </div>
-          <span className="text-[10px] text-slate-400 tabular-nums">
-            {activeCompany.whatsapp.number.slice(-4)}
+          <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
+            {activeCompany.whatsapp.provider === 'meta_cloud'
+              ? 'Meta Oficial'
+              : activeCompany.whatsapp.number.slice(-4)}
           </span>
         </button>
       </div>

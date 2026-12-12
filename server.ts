@@ -18,6 +18,26 @@ import pino from 'pino';
 import QRCode from 'qrcode';
 import { registerMetaRoutes } from './server/metaIntegration.ts';
 import {
+  type MetaCloudPublicStatus,
+  type MetaCloudStoredConfig,
+  type ParsedMetaWebhookMessage,
+  type WaProviderType,
+  buildMetaCloudPublicStatus,
+  createDefaultMetaCloudConfig,
+  downloadMetaCloudMedia,
+  encryptMetaSecret,
+  isValidMetaNumericId,
+  loadMetaCloudConfig,
+  parseIncomingMetaWebhookPayload,
+  resolveEffectiveMetaSecrets,
+  safeEqualString,
+  sanitizeGraphVersion,
+  saveMetaCloudConfig,
+  sendMetaCloudMessage,
+  verifyMetaCloudCredentials,
+  verifyMetaWebhookSignature,
+} from './server/whatsappMetaCloud.ts';
+import {
   getPostgresDiagnostics,
   hasPostgresConfig,
   initPostgresStore,
@@ -249,6 +269,7 @@ function createWaTenantInstance(rawCompanyId: string) {
 const lidToPnMap = new Map<string, string>();
 const contactsStore = new Map<string, SyncedWaContact>();
 const scheduledFollowUps = new Map<string, ScheduledFollowUpJob>();
+let metaCloudConfig: MetaCloudStoredConfig = createDefaultMetaCloudConfig(paths.companyId);
 
 const defaultPreset = getPresetAntiBanValues('aquecido');
 const state: WaSessionSnapshot = {
@@ -284,6 +305,155 @@ function formatNowBr(): string {
   const hh = String(now.getHours()).padStart(2, '0');
   const mm = String(now.getMinutes()).padStart(2, '0');
   return `Hoje, ${hh}:${mm}`;
+}
+
+function formatBrFromMs(ms: number): string {
+  const dt = new Date(ms);
+  const d = dt.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+  const hh = String(dt.getHours()).padStart(2, '0');
+  const mm = String(dt.getMinutes()).padStart(2, '0');
+  return `${d}, ${hh}:${mm}`;
+}
+
+async function loadMetaCloud(): Promise<void> {
+  metaCloudConfig = await loadMetaCloudConfig(paths.companyId, DATA_DIR);
+}
+
+async function persistMetaCloud(): Promise<void> {
+  await saveMetaCloudConfig(paths.companyId, metaCloudConfig, DATA_DIR);
+}
+
+function getProvider(): WaProviderType {
+  return metaCloudConfig.provider === 'meta_cloud' ? 'meta_cloud' : 'baileys';
+}
+
+function buildUnifiedStatusSnapshot(reqHost?: string, reqProto?: string) {
+  refreshAntiBanDayCounters();
+  state.contactsCount = getSortedContactsList('', 5000).length;
+  const metaPublic: MetaCloudPublicStatus = buildMetaCloudPublicStatus(
+    paths.companyId,
+    metaCloudConfig,
+    DATA_DIR,
+    reqHost,
+    reqProto
+  );
+  const baileysSummary = {
+    status: state.status,
+    qrDataUrl: state.qrDataUrl,
+    qrUpdatedAt: state.qrUpdatedAt,
+    phoneNumber: state.phoneNumber,
+    pushName: state.pushName,
+    deviceLabel: state.deviceLabel,
+    lastSync: state.lastSync,
+    messagesToday: state.messagesToday,
+    lastError: state.lastError,
+  };
+
+  if (getProvider() === 'meta_cloud') {
+    const metaConnStatus: WaConnectionState = metaPublic.verified
+      ? 'connected'
+      : metaPublic.configured && metaPublic.lastError
+      ? 'error'
+      : 'disconnected';
+
+    const metaLastSync = metaPublic.lastWebhookAt
+      ? formatBrFromMs(metaPublic.lastWebhookAt)
+      : metaPublic.lastVerifiedAt
+      ? formatBrFromMs(metaPublic.lastVerifiedAt)
+      : state.lastSync;
+
+    return {
+      status: metaConnStatus,
+      qrDataUrl: null,
+      qrUpdatedAt: null,
+      phoneNumber: metaPublic.displayPhoneNumber || metaPublic.phoneNumberId || null,
+      pushName: metaPublic.verifiedName || null,
+      deviceLabel: 'API Oficial Meta (Cloud API)',
+      lastSync: metaLastSync,
+      messagesToday: metaPublic.messagesToday,
+      contactsCount: state.contactsCount,
+      lastError: metaPublic.lastError,
+      antiBan: state.antiBan,
+      provider: 'meta_cloud' as WaProviderType,
+      baileys: baileysSummary,
+      metaCloud: metaPublic,
+    };
+  }
+
+  return {
+    ...state,
+    provider: 'baileys' as WaProviderType,
+    baileys: baileysSummary,
+    metaCloud: metaPublic,
+  };
+}
+
+async function enqueueIncomingMetaMessage(
+  parsed: ParsedMetaWebhookMessage
+): Promise<boolean> {
+  if (incomingQueue.some((item) => item.id === parsed.id)) {
+    return false;
+  }
+
+  const normalizedJid = `${parsed.fromPhone}@s.whatsapp.net`;
+  const formattedPhone = formatBrPhone(parsed.fromPhone);
+  let resolvedMediaUrl: string | undefined;
+
+  if (parsed.mediaId) {
+    const downloaded = await downloadMetaCloudMedia(
+      metaCloudConfig,
+      DATA_DIR,
+      parsed.mediaId
+    );
+    if (downloaded?.dataUrl) {
+      await saveMessageMedia(
+        parsed.id,
+        downloaded.dataUrl,
+        parsed.fileName,
+        parsed.type
+      );
+      resolvedMediaUrl = `/api/whatsapp/media-raw/${encodeURIComponent(
+        paths.companyId
+      )}/${encodeURIComponent(parsed.id)}`;
+    }
+  }
+
+  incomingQueue.push({
+    id: parsed.id,
+    remoteJid: normalizedJid,
+    rawRemoteJid: normalizedJid,
+    replyJid: normalizedJid,
+    phone: formattedPhone,
+    pushName: parsed.pushName || formattedPhone,
+    text: parsed.text,
+    type: parsed.type,
+    mediaUrl: resolvedMediaUrl,
+    fileName: parsed.fileName,
+    fromMe: false,
+    timestamp: parsed.timestampMs,
+    queuedAt: Date.now(),
+  });
+  if (incomingQueue.length > MAX_INCOMING_QUEUE) {
+    incomingQueue.splice(0, incomingQueue.length - MAX_INCOMING_QUEUE);
+  }
+
+  await upsertContactRecord({
+    id: normalizedJid,
+    notify: parsed.pushName,
+    source: 'mensagem',
+  });
+
+  const today = getTodayBrDayKey();
+  if (metaCloudConfig.dayKey !== today) {
+    metaCloudConfig.dayKey = today;
+    metaCloudConfig.messagesToday = 0;
+  }
+  metaCloudConfig.messagesToday += 1;
+  metaCloudConfig.lastWebhookAt = Date.now();
+  metaCloudConfig.lastError = null;
+  await persistMetaCloud();
+  schedulePersistContacts();
+  return true;
 }
 
 function extractDigits(raw: string): string {
@@ -750,7 +920,18 @@ function updateAntiBanConfig(input: Partial<WaAntiBanSnapshot>): WaAntiBanSnapsh
 }
 
 async function processDueFollowUps(): Promise<void> {
-  if (isProcessingFollowUps || !sock || state.status !== 'connected') return;
+  const activeProvider = getProvider();
+  if (isProcessingFollowUps) return;
+  if (activeProvider === 'baileys' && (!sock || state.status !== 'connected')) {
+    return;
+  }
+  if (activeProvider === 'meta_cloud') {
+    const metaSecrets = resolveEffectiveMetaSecrets(metaCloudConfig, DATA_DIR);
+    if (!metaCloudConfig.verified || !metaSecrets.phoneNumberId || !metaSecrets.accessToken) {
+      return;
+    }
+  }
+
   isProcessingFollowUps = true;
   try {
     const now = Date.now();
@@ -760,7 +941,55 @@ async function processDueFollowUps(): Promise<void> {
 
     if (dueJobs.length === 0) return;
 
-    // Process one due follow-up at a time respecting the Anti-Ban random delay (15s-35s) and batch pauses (every 20 sends)
+    if (activeProvider === 'meta_cloud') {
+      for (const job of dueJobs) {
+        try {
+          const sent = await sendMetaCloudMessage(metaCloudConfig, DATA_DIR, {
+            phone: job.phone,
+            jid: job.jid,
+            text: job.message,
+          });
+          if (!sent.ok) {
+            job.status = 'failed';
+            job.lastError = sent.error || 'Falha ao enviar follow-up via API Oficial Meta.';
+            job.updatedAt = Date.now();
+            persistFollowUps();
+            continue;
+          }
+
+          if (sent.jid) {
+            await upsertContactRecord({ id: sent.jid, source: 'mensagem' });
+          }
+
+          job.status = 'sent';
+          job.sentAt = Date.now();
+          job.resolvedJid = sent.jid;
+          job.resolvedPhone = sent.phone;
+          job.lastError = undefined;
+          job.updatedAt = Date.now();
+
+          const today = getTodayBrDayKey();
+          if (metaCloudConfig.dayKey !== today) {
+            metaCloudConfig.dayKey = today;
+            metaCloudConfig.messagesToday = 0;
+          }
+          metaCloudConfig.messagesToday += 1;
+          await persistMetaCloud();
+          persistFollowUps();
+        } catch (err) {
+          job.status = 'failed';
+          job.lastError =
+            err instanceof Error
+              ? err.message
+              : 'Falha ao enviar follow-up automático via Meta Cloud API.';
+          job.updatedAt = Date.now();
+          persistFollowUps();
+        }
+      }
+      return;
+    }
+
+    // Baileys: Process one due follow-up at a time respecting the Anti-Ban random delay (15s-35s) and batch pauses (every 20 sends)
     for (const job of dueJobs) {
       if (!sock || state.status !== 'connected') break;
       try {
@@ -3277,6 +3506,17 @@ async function syncOldChatHistory(
     recordAntiBanSend,
     simulateHumanTypingIfEnabled,
     updateAntiBanConfig,
+    get metaCloudConfig() {
+      return metaCloudConfig;
+    },
+    set metaCloudConfig(next: MetaCloudStoredConfig) {
+      metaCloudConfig = next;
+    },
+    loadMetaCloud,
+    persistMetaCloud,
+    getProvider,
+    buildUnifiedStatusSnapshot,
+    enqueueIncomingMetaMessage,
   };
 }
 
@@ -3295,6 +3535,7 @@ async function getOrInitWaTenant(rawCompanyId: string): Promise<WaTenantInstance
   const initPromise = (async () => {
     const instance = createWaTenantInstance(companyId);
     waTenants.set(companyId, instance);
+    await instance.loadMetaCloud();
     if (!fs.existsSync(path.join(instance.paths.authDir, 'creds.json'))) {
       await instance.restoreAuthDirFromPostgres();
     }
@@ -3854,13 +4095,380 @@ async function bootstrap(): Promise<void> {
   // --- Meta (Instagram Direct & Facebook Messenger) routes ---
   registerMetaRoutes(app, requireSameOriginClient, DATA_DIR);
 
-  // --- Isolated Multi-Tenant WhatsApp Baileys API routes (per companyId) ---
+  // --- Isolated Multi-Tenant WhatsApp (Baileys + Meta Cloud API) routes (per companyId) ---
   app.get('/api/whatsapp/status', async (req: Request, res: Response) => {
     const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
-    tenant.refreshAntiBanDayCounters();
-    tenant.state.contactsCount = tenant.getSortedContactsList('', 5000).length;
-    res.json(tenant.state);
+    const reqHost = req.get('x-forwarded-host') || req.get('host');
+    const reqProto = (req.get('x-forwarded-proto') || req.protocol || 'https')
+      .split(',')[0]
+      .trim();
+    res.json(tenant.buildUnifiedStatusSnapshot(reqHost, reqProto));
   });
+
+  app.post(
+    '/api/whatsapp/provider',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const rawProvider = (req.body as { provider?: unknown } | undefined)?.provider;
+      if (rawProvider !== 'baileys' && rawProvider !== 'meta_cloud') {
+        res.status(400).json({ error: 'Provedor inválido. Use "baileys" ou "meta_cloud".' });
+        return;
+      }
+
+      tenant.metaCloudConfig.provider = rawProvider;
+      await tenant.persistMetaCloud();
+
+      if (rawProvider === 'meta_cloud' && tenant.sock) {
+        // Pause Baileys socket cleanly without deleting creds so switching back later is seamless
+        tenant.gracefulCloseForDeploy();
+      } else if (
+        rawProvider === 'baileys' &&
+        !tenant.sock &&
+        fs.existsSync(path.join(tenant.paths.authDir, 'creds.json'))
+      ) {
+        void tenant.startBaileysSession(false);
+      }
+
+      const reqHost = req.get('x-forwarded-host') || req.get('host');
+      const reqProto = (req.get('x-forwarded-proto') || req.protocol || 'https')
+        .split(',')[0]
+        .trim();
+      res.json({
+        ok: true,
+        status: tenant.buildUnifiedStatusSnapshot(reqHost, reqProto),
+      });
+    }
+  );
+
+  app.post(
+    '/api/whatsapp/meta-cloud/config',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const body = (req.body || {}) as {
+        phoneNumberId?: unknown;
+        wabaId?: unknown;
+        accessToken?: unknown;
+        appSecret?: unknown;
+        clearAppSecret?: unknown;
+        verifyToken?: unknown;
+        apiVersion?: unknown;
+        activateProvider?: unknown;
+        verifyNow?: unknown;
+      };
+
+      const phoneNumberId =
+        typeof body.phoneNumberId === 'string' ? body.phoneNumberId.trim() : '';
+      const wabaId = typeof body.wabaId === 'string' ? body.wabaId.trim() : '';
+      const accessToken =
+        typeof body.accessToken === 'string' ? body.accessToken.trim() : '';
+      const appSecret =
+        typeof body.appSecret === 'string' ? body.appSecret.trim() : '';
+      const verifyToken =
+        typeof body.verifyToken === 'string' ? body.verifyToken.trim() : '';
+
+      if (!isValidMetaNumericId(phoneNumberId)) {
+        res.status(400).json({
+          ok: false,
+          error:
+            'Phone Number ID inválido. Informe apenas os dígitos numéricos do ID do número no Meta for Developers.',
+        });
+        return;
+      }
+      if (wabaId && !isValidMetaNumericId(wabaId)) {
+        res.status(400).json({
+          ok: false,
+          error: 'WABA ID inválido. Informe apenas dígitos numéricos.',
+        });
+        return;
+      }
+      if (verifyToken && (verifyToken.length < 8 || verifyToken.length > 120)) {
+        res.status(400).json({
+          ok: false,
+          error: 'O Token de Verificação do Webhook deve ter entre 8 e 120 caracteres.',
+        });
+        return;
+      }
+
+      const cfg = tenant.metaCloudConfig;
+      cfg.phoneNumberId = phoneNumberId;
+      cfg.wabaId = wabaId;
+      cfg.apiVersion = sanitizeGraphVersion(body.apiVersion);
+      if (verifyToken) {
+        cfg.verifyToken = verifyToken;
+      }
+      if (accessToken) {
+        if (accessToken.length < 20 || accessToken.length > 1024) {
+          res.status(400).json({
+            ok: false,
+            error: 'Token de Acesso Permanente da Meta parece inválido.',
+          });
+          return;
+        }
+        cfg.accessTokenEnc = encryptMetaSecret(accessToken, DATA_DIR);
+      }
+      if (body.clearAppSecret === true) {
+        cfg.appSecretEnc = '';
+      } else if (appSecret) {
+        if (appSecret.length < 16 || appSecret.length > 256) {
+          res.status(400).json({
+            ok: false,
+            error: 'App Secret da Meta parece inválido.',
+          });
+          return;
+        }
+        cfg.appSecretEnc = encryptMetaSecret(appSecret, DATA_DIR);
+      }
+
+      if (body.activateProvider !== false) {
+        cfg.provider = 'meta_cloud';
+        if (tenant.sock) {
+          tenant.gracefulCloseForDeploy();
+        }
+      }
+
+      let verifyResult: Awaited<ReturnType<typeof verifyMetaCloudCredentials>> = {
+        ok: false,
+      };
+      if (body.verifyNow !== false) {
+        verifyResult = await verifyMetaCloudCredentials(cfg, DATA_DIR);
+        if (verifyResult.ok) {
+          cfg.verified = true;
+          cfg.displayPhoneNumber = verifyResult.displayPhoneNumber || cfg.displayPhoneNumber;
+          cfg.verifiedName = verifyResult.verifiedName || cfg.verifiedName;
+          cfg.qualityRating = verifyResult.qualityRating || cfg.qualityRating;
+          cfg.lastVerifiedAt = Date.now();
+          cfg.lastError = null;
+        } else {
+          cfg.verified = false;
+          cfg.lastError = verifyResult.error || 'Não foi possível validar as credenciais na Meta.';
+        }
+      }
+
+      await tenant.persistMetaCloud();
+
+      const reqHost = req.get('x-forwarded-host') || req.get('host');
+      const reqProto = (req.get('x-forwarded-proto') || req.protocol || 'https')
+        .split(',')[0]
+        .trim();
+
+      res.json({
+        ok: body.verifyNow === false ? true : verifyResult.ok,
+        verified: cfg.verified,
+        error: cfg.verified ? undefined : verifyResult.error,
+        status: tenant.buildUnifiedStatusSnapshot(reqHost, reqProto),
+      });
+    }
+  );
+
+  app.post(
+    '/api/whatsapp/meta-cloud/test',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const cfg = tenant.metaCloudConfig;
+      const result = await verifyMetaCloudCredentials(cfg, DATA_DIR);
+      if (result.ok) {
+        cfg.verified = true;
+        cfg.displayPhoneNumber = result.displayPhoneNumber || cfg.displayPhoneNumber;
+        cfg.verifiedName = result.verifiedName || cfg.verifiedName;
+        cfg.qualityRating = result.qualityRating || cfg.qualityRating;
+        cfg.lastVerifiedAt = Date.now();
+        cfg.lastError = null;
+      } else {
+        cfg.verified = false;
+        cfg.lastError = result.error || 'Falha ao validar conexão com a API Oficial da Meta.';
+      }
+      await tenant.persistMetaCloud();
+
+      const reqHost = req.get('x-forwarded-host') || req.get('host');
+      const reqProto = (req.get('x-forwarded-proto') || req.protocol || 'https')
+        .split(',')[0]
+        .trim();
+      res.json({
+        ok: result.ok,
+        verified: cfg.verified,
+        error: result.ok ? undefined : result.error,
+        status: tenant.buildUnifiedStatusSnapshot(reqHost, reqProto),
+      });
+    }
+  );
+
+  app.post(
+    '/api/whatsapp/meta-cloud/disconnect',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const cfg = tenant.metaCloudConfig;
+      cfg.accessTokenEnc = '';
+      cfg.appSecretEnc = '';
+      cfg.verified = false;
+      cfg.displayPhoneNumber = '';
+      cfg.verifiedName = '';
+      cfg.qualityRating = undefined;
+      cfg.lastVerifiedAt = null;
+      cfg.lastError = null;
+      await tenant.persistMetaCloud();
+
+      const reqHost = req.get('x-forwarded-host') || req.get('host');
+      const reqProto = (req.get('x-forwarded-proto') || req.protocol || 'https')
+        .split(',')[0]
+        .trim();
+      res.json({
+        ok: true,
+        status: tenant.buildUnifiedStatusSnapshot(reqHost, reqProto),
+      });
+    }
+  );
+
+  // --- Official Meta WhatsApp Cloud API Webhooks (Per-company & Global auto-routing) ---
+  const handleMetaCloudWebhookVerify = async (req: Request, res: Response) => {
+    const mode = typeof req.query['hub.mode'] === 'string' ? req.query['hub.mode'] : '';
+    const token =
+      typeof req.query['hub.verify_token'] === 'string' ? req.query['hub.verify_token'] : '';
+    const challenge =
+      typeof req.query['hub.challenge'] === 'string' ? req.query['hub.challenge'] : '';
+
+    if (mode !== 'subscribe' || !token || !challenge || !/^[a-zA-Z0-9._-]{1,128}$/.test(challenge)) {
+      res.status(403).send('Forbidden');
+      return;
+    }
+
+    const companyIdParam =
+      typeof req.params.companyId === 'string' && req.params.companyId.trim()
+        ? sanitizeCompanyId(req.params.companyId)
+        : '';
+
+    if (companyIdParam) {
+      const tenant = await getOrInitWaTenant(companyIdParam);
+      const effective = resolveEffectiveMetaSecrets(tenant.metaCloudConfig, DATA_DIR);
+      if (effective.verifyToken && safeEqualString(token, effective.verifyToken)) {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.status(200).send(challenge);
+        return;
+      }
+      res.status(403).send('Forbidden');
+      return;
+    }
+
+    // Global webhook URL: match against global env verify token or any registered company's verifyToken
+    const globalEnvVerify =
+      (process.env.META_WA_VERIFY_TOKEN || '').trim() ||
+      (process.env.META_WEBHOOK_VERIFY_TOKEN || '').trim();
+    if (globalEnvVerify && safeEqualString(token, globalEnvVerify)) {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.status(200).send(challenge);
+      return;
+    }
+
+    try {
+      const registry = await loadSaasRegistry(DATA_DIR);
+      for (const comp of registry) {
+        const tenant = await getOrInitWaTenant(comp.id);
+        const effective = resolveEffectiveMetaSecrets(tenant.metaCloudConfig, DATA_DIR);
+        if (effective.verifyToken && safeEqualString(token, effective.verifyToken)) {
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.status(200).send(challenge);
+          return;
+        }
+      }
+    } catch (err) {
+      console.error('[MetaCloud Webhook] Verify error:', err);
+    }
+
+    res.status(403).send('Forbidden');
+  };
+
+  const handleMetaCloudWebhookReceive = async (req: Request, res: Response) => {
+    const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+    const signatureHeader = req.get('x-hub-signature-256');
+    const companyIdParam =
+      typeof req.params.companyId === 'string' && req.params.companyId.trim()
+        ? sanitizeCompanyId(req.params.companyId)
+        : '';
+
+    const parsedMessages = parseIncomingMetaWebhookPayload(req.body);
+
+    if (companyIdParam) {
+      const tenant = await getOrInitWaTenant(companyIdParam);
+      const effective = resolveEffectiveMetaSecrets(tenant.metaCloudConfig, DATA_DIR);
+      if (!verifyMetaWebhookSignature(rawBody, signatureHeader, effective.appSecret)) {
+        res.status(401).json({ error: 'Invalid webhook signature.' });
+        return;
+      }
+      tenant.metaCloudConfig.lastWebhookAt = Date.now();
+      for (const msg of parsedMessages) {
+        if (
+          effective.phoneNumberId &&
+          msg.phoneNumberId &&
+          msg.phoneNumberId !== effective.phoneNumberId
+        ) {
+          continue;
+        }
+        await tenant.enqueueIncomingMetaMessage(msg);
+      }
+      res.status(200).json({ ok: true });
+      return;
+    }
+
+    // Global webhook URL: route each incoming message to the company whose phoneNumberId matches
+    const registry = await loadSaasRegistry(DATA_DIR);
+    const tenantByPhoneId = new Map<string, WaTenantInstance>();
+    for (const comp of registry) {
+      const t = await getOrInitWaTenant(comp.id);
+      const eff = resolveEffectiveMetaSecrets(t.metaCloudConfig, DATA_DIR);
+      if (eff.phoneNumberId) {
+        tenantByPhoneId.set(eff.phoneNumberId, t);
+      }
+    }
+
+    const globalAppSecret =
+      (process.env.META_WA_APP_SECRET || '').trim() ||
+      (process.env.META_APP_SECRET || '').trim();
+    if (
+      globalAppSecret &&
+      !verifyMetaWebhookSignature(rawBody, signatureHeader, globalAppSecret)
+    ) {
+      // If a matched tenant has its own appSecret, verify against that below; otherwise reject
+      const matchedTenants = new Set<WaTenantInstance>();
+      for (const m of parsedMessages) {
+        const t = tenantByPhoneId.get(m.phoneNumberId);
+        if (t) matchedTenants.add(t);
+      }
+      const anyValidTenantSig = Array.from(matchedTenants).some((t) => {
+        const eff = resolveEffectiveMetaSecrets(t.metaCloudConfig, DATA_DIR);
+        return (
+          Boolean(eff.appSecret) &&
+          verifyMetaWebhookSignature(rawBody, signatureHeader, eff.appSecret)
+        );
+      });
+      if (!anyValidTenantSig) {
+        res.status(401).json({ error: 'Invalid webhook signature.' });
+        return;
+      }
+    }
+
+    for (const msg of parsedMessages) {
+      const tenant = tenantByPhoneId.get(msg.phoneNumberId);
+      if (!tenant) continue;
+      const eff = resolveEffectiveMetaSecrets(tenant.metaCloudConfig, DATA_DIR);
+      if (
+        eff.appSecret &&
+        !verifyMetaWebhookSignature(rawBody, signatureHeader, eff.appSecret)
+      ) {
+        continue;
+      }
+      await tenant.enqueueIncomingMetaMessage(msg);
+    }
+
+    res.status(200).json({ ok: true });
+  };
+
+  app.get('/api/whatsapp/meta-cloud/webhook', handleMetaCloudWebhookVerify);
+  app.post('/api/whatsapp/meta-cloud/webhook', handleMetaCloudWebhookReceive);
+  app.get('/api/whatsapp/meta-cloud/webhook/:companyId', handleMetaCloudWebhookVerify);
+  app.post('/api/whatsapp/meta-cloud/webhook/:companyId', handleMetaCloudWebhookReceive);
 
   app.post(
     '/api/whatsapp/antiban-config',
@@ -4098,6 +4706,8 @@ async function bootstrap(): Promise<void> {
             mediaUrl?: unknown;
             mediaType?: unknown;
             fileName?: unknown;
+            templateName?: unknown;
+            templateLang?: unknown;
           }
         | undefined;
       const rawPhone = typeof body?.phone === 'string' ? body.phone.trim() : '';
@@ -4114,6 +4724,10 @@ async function bootstrap(): Promise<void> {
         typeof body?.mediaType === 'string' ? body.mediaType.trim() : '';
       const rawFileName =
         typeof body?.fileName === 'string' ? body.fileName.trim() : '';
+      const templateName =
+        typeof body?.templateName === 'string' ? body.templateName.trim() : '';
+      const templateLang =
+        typeof body?.templateLang === 'string' ? body.templateLang.trim() : 'pt_BR';
 
       if (rawMediaUrl && clientMsgId) {
         await tenant.saveMessageMedia(
@@ -4122,6 +4736,80 @@ async function bootstrap(): Promise<void> {
           rawFileName || undefined,
           rawMediaType || undefined
         );
+      }
+
+      // Route to Official Meta WhatsApp Cloud API when active for this company
+      if (tenant.getProvider() === 'meta_cloud') {
+        if (dedupeKey) {
+          const scopedDedupeKey = `${tenant.companyId}:meta:${dedupeKey}`;
+          const now = Date.now();
+          const recentMap: Map<string, number> =
+            (globalThis as unknown as { __laemaSendDedupe?: Map<string, number> })
+              .__laemaSendDedupe || new Map<string, number>();
+          (globalThis as unknown as { __laemaSendDedupe?: Map<string, number> }).__laemaSendDedupe =
+            recentMap;
+          for (const [k, ts] of recentMap.entries()) {
+            if (now - ts > 120_000) recentMap.delete(k);
+          }
+          if (recentMap.has(scopedDedupeKey)) {
+            res.json({ ok: true, deduplicated: true, sentAt: now, provider: 'meta_cloud' });
+            return;
+          }
+          recentMap.set(scopedDedupeKey, now);
+        }
+
+        const metaResult = await sendMetaCloudMessage(tenant.metaCloudConfig, DATA_DIR, {
+          phone: rawPhone,
+          jid: rawJid,
+          text: rawText,
+          mediaUrl: rawMediaUrl || undefined,
+          mediaType: rawMediaType || undefined,
+          fileName: rawFileName || undefined,
+          templateName: templateName || undefined,
+          templateLang: templateLang || undefined,
+        });
+
+        if (!metaResult.ok) {
+          res.status(502).json({
+            ok: false,
+            error: metaResult.error || 'Erro ao enviar via API Oficial da Meta.',
+          });
+          return;
+        }
+
+        if (rawMediaUrl && metaResult.messageId) {
+          await tenant.saveMessageMedia(
+            metaResult.messageId,
+            rawMediaUrl,
+            rawFileName || undefined,
+            rawMediaType || undefined
+          );
+        }
+
+        if (metaResult.jid) {
+          await tenant.upsertContactRecord({
+            id: metaResult.jid,
+            source: 'mensagem',
+          });
+        }
+
+        const today = getTodayBrDayKey();
+        if (tenant.metaCloudConfig.dayKey !== today) {
+          tenant.metaCloudConfig.dayKey = today;
+          tenant.metaCloudConfig.messagesToday = 0;
+        }
+        tenant.metaCloudConfig.messagesToday += 1;
+        await tenant.persistMetaCloud();
+
+        res.json({
+          ok: true,
+          jid: metaResult.jid,
+          phone: metaResult.phone,
+          messageId: metaResult.messageId,
+          sentAt: Date.now(),
+          provider: 'meta_cloud',
+        });
+        return;
       }
 
       if (!tenant.sock || tenant.state.status !== 'connected') {
@@ -4701,7 +5389,10 @@ async function bootstrap(): Promise<void> {
         const registry = await loadSaasRegistry(DATA_DIR);
         for (const comp of registry) {
           const tenant = await getOrInitWaTenant(comp.id);
-          if (fs.existsSync(path.join(tenant.paths.authDir, 'creds.json'))) {
+          if (
+            tenant.getProvider() === 'baileys' &&
+            fs.existsSync(path.join(tenant.paths.authDir, 'creds.json'))
+          ) {
             void tenant.startBaileysSession(false);
           }
         }

@@ -2805,6 +2805,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!active || activeCompanyRef.current.id !== targetCid) return;
 
         const isConnectedNow = snapshot.status === 'connected';
+        const nextProvider = snapshot.provider === 'meta_cloud' ? 'meta_cloud' : 'baileys';
         setActiveCompany((prev) => {
           if (prev.id !== targetCid) return prev;
           const nextStatus = isConnectedNow ? 'conectado' : 'desconectado';
@@ -2813,6 +2814,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const nextSync = isConnectedNow ? (snapshot.lastSync || prev.whatsapp.lastSync) : '';
           if (
             prev.whatsapp.status === nextStatus &&
+            prev.whatsapp.provider === nextProvider &&
             prev.whatsapp.number === nextNumber &&
             prev.whatsapp.device === nextDevice &&
             prev.whatsapp.lastSync === nextSync
@@ -2824,6 +2826,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             whatsapp: {
               ...prev.whatsapp,
               status: nextStatus,
+              provider: nextProvider,
               number: nextNumber,
               device: nextDevice,
               lastSync: nextSync,
