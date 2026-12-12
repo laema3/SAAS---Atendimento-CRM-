@@ -2201,7 +2201,11 @@ export const ConfiguracoesScreen: React.FC = () => {
                   >
                     Todos os usuários ({activeCompany.users.length})
                   </button>
-                  {activeCompany.users.map((u) => (
+                  {[...activeCompany.users]
+                    .sort((a, b) =>
+                      a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' })
+                    )
+                    .map((u) => (
                     <button
                       key={u.id}
                       type="button"
@@ -2219,7 +2223,10 @@ export const ConfiguracoesScreen: React.FC = () => {
 
                 {/* All Users Module Permission Cards */}
                 <div className="space-y-4">
-                  {activeCompany.users
+                  {[...activeCompany.users]
+                    .sort((a, b) =>
+                      a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' })
+                    )
                     .filter((u) => selectedUserFilter === 'ALL' || u.id === selectedUserFilter)
                     .map((u) => {
                       const isTargetMaster = u.role === 'master';

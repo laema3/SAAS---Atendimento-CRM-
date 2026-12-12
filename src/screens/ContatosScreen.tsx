@@ -255,7 +255,9 @@ export const ContatosScreen: React.FC = () => {
             className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white text-slate-700"
           >
             <option value="">Todos os atendentes</option>
-            {activeCompany.users.map((u) => (
+            {[...activeCompany.users]
+              .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' }))
+              .map((u) => (
               <option key={u.id} value={u.id}>
                 {u.name}
               </option>
@@ -486,7 +488,9 @@ export const ContatosScreen: React.FC = () => {
                     onChange={(e) => setAssigneeId(e.target.value)}
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
                   >
-                    {activeCompany.users.map((u) => (
+                    {[...activeCompany.users]
+                      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' }))
+                      .map((u) => (
                       <option key={u.id} value={u.id}>
                         {u.name}
                       </option>

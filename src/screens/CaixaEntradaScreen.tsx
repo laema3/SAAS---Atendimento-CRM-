@@ -2369,7 +2369,11 @@ export const CaixaEntradaScreen: React.FC = () => {
                     className="rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none"
                   >
                     <option value="">Qualquer do setor (fila)</option>
-                    {activeCompany.users.map((u) => {
+                    {[...activeCompany.users]
+                      .sort((a, b) =>
+                        a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' })
+                      )
+                      .map((u) => {
                       const secNames = activeCompany.sectors
                         .filter((s) => u.sectorIds.includes(s.id))
                         .map((s) => s.name)

@@ -30,7 +30,7 @@ import {
   getMenuSectionLabel,
   isSectionAllowedForUser,
 } from '../types/crm';
-import { getInitials } from '../utils/crmHelpers';
+import { getInitials, sortUsersAlphabetically } from '../utils/crmHelpers';
 
 export const SetoresUsuariosScreen: React.FC = () => {
   const {
@@ -48,9 +48,11 @@ export const SetoresUsuariosScreen: React.FC = () => {
   const isAdminOrMaster =
     activeUser.role === 'master' || activeUser.role === 'administrativo';
 
-  const visibleUsers = isAdminOrMaster
-    ? activeCompany.users
-    : activeCompany.users.filter((u) => u.id === activeUser.id);
+  const visibleUsers = sortUsersAlphabetically(
+    isAdminOrMaster
+      ? activeCompany.users
+      : activeCompany.users.filter((u) => u.id === activeUser.id)
+  );
 
   // Sector Modal & Form State
   const [sectorModalOpen, setSectorModalOpen] = useState(false);
@@ -404,40 +406,42 @@ export const SetoresUsuariosScreen: React.FC = () => {
     if (editingUserId) {
       updateActiveCompany((comp) => ({
         ...comp,
-        users: comp.users.map((u) =>
-          u.id === editingUserId
-            ? isAdminOrMaster
-              ? {
-                  ...u,
-                  name: uName.trim(),
-                  email: uEmail.trim(),
-                  password: uPassword.trim() || u.password || '123456',
-                  role: uRole,
-                  allowedSections: sanitizedAllowed,
-                  linkedCompanyIds: sanitizedLinkedCompanies,
-                  passwordProtectedSections: sanitizedProtectedSections,
-                  sectorIds:
-                    sanitizedSectorIds.length > 0
-                      ? sanitizedSectorIds
-                      : comp.sectors[0]?.id
-                      ? [comp.sectors[0].id]
-                      : [],
-                  initials: getInitials(uName.trim()),
-                  avatarBg:
-                    uRole === 'master'
-                      ? '#6D28D9'
-                      : uRole === 'administrativo'
-                      ? '#0F766E'
-                      : '#0284C7',
-                }
-              : {
-                  ...u,
-                  name: uName.trim(),
-                  email: uEmail.trim(),
-                  password: uPassword.trim() || u.password || '123456',
-                  initials: getInitials(uName.trim()),
-                }
-            : u
+        users: sortUsersAlphabetically(
+          comp.users.map((u) =>
+            u.id === editingUserId
+              ? isAdminOrMaster
+                ? {
+                    ...u,
+                    name: uName.trim(),
+                    email: uEmail.trim(),
+                    password: uPassword.trim() || u.password || '123456',
+                    role: uRole,
+                    allowedSections: sanitizedAllowed,
+                    linkedCompanyIds: sanitizedLinkedCompanies,
+                    passwordProtectedSections: sanitizedProtectedSections,
+                    sectorIds:
+                      sanitizedSectorIds.length > 0
+                        ? sanitizedSectorIds
+                        : comp.sectors[0]?.id
+                        ? [comp.sectors[0].id]
+                        : [],
+                    initials: getInitials(uName.trim()),
+                    avatarBg:
+                      uRole === 'master'
+                        ? '#6D28D9'
+                        : uRole === 'administrativo'
+                        ? '#0F766E'
+                        : '#0284C7',
+                  }
+                : {
+                    ...u,
+                    name: uName.trim(),
+                    email: uEmail.trim(),
+                    password: uPassword.trim() || u.password || '123456',
+                    initials: getInitials(uName.trim()),
+                  }
+              : u
+          )
         ),
       }));
       logAudit(`Editou usuário: ${uName.trim()}`, activeCompany.name);
@@ -445,7 +449,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
     } else if (isAdminOrMaster) {
       updateActiveCompany((comp) => ({
         ...comp,
-        users: [
+        users: sortUsersAlphabetically([
           ...comp.users,
           {
             id: `usr-${Date.now()}`,
@@ -471,7 +475,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
                 ? '#0F766E'
                 : '#0284C7',
           },
-        ],
+        ]),
       }));
       logAudit(`Adicionou usuário: ${uName.trim()}`, activeCompany.name);
       showToast('Usuário adicionado à equipe com módulos e permissões configurados.', 'success');

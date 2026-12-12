@@ -284,7 +284,9 @@ export const AgendamentosScreen: React.FC = () => {
     for (const a of appointments) {
       if (a.professionalName?.trim()) names.add(a.professionalName.trim());
     }
-    return Array.from(names);
+    return Array.from(names).sort((a, b) =>
+      a.localeCompare(b, 'pt-BR', { sensitivity: 'base' })
+    );
   }, [activeCompany.users, appointments]);
 
   // Appointments for the selected date

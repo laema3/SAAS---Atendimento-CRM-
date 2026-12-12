@@ -66,6 +66,7 @@ import {
   parseDueDateTimeMs,
   parseMessageTimestampMs,
   playNotificationChime,
+  sortUsersAlphabetically,
   triggerBrowserAlert,
 } from '../utils/crmHelpers';
 import {
@@ -512,7 +513,7 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
           : rawComp.name,
       cnpj: cleanedLaemaCnpj,
       sectors: laemaSectors,
-      users: mergedLaemaUsers,
+      users: sortUsersAlphabetically(mergedLaemaUsers),
       contacts: Array.isArray(rawComp.contacts) ? rawComp.contacts : [],
       conversations: Array.isArray(rawComp.conversations) ? rawComp.conversations : [],
       followups: Array.isArray(rawComp.followups) ? rawComp.followups : [],
@@ -610,7 +611,7 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
       name: rawComp.name || 'Empresa Cliente',
       cnpj: rawComp.cnpj ?? '',
       sectors: clientSectors,
-      users: clientUsers,
+      users: sortUsersAlphabetically(clientUsers),
       contacts: Array.isArray(rawComp.contacts) ? rawComp.contacts : [],
       conversations: Array.isArray(rawComp.conversations) ? rawComp.conversations : [],
       followups: Array.isArray(rawComp.followups) ? rawComp.followups : [],
@@ -928,7 +929,7 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
     id: 'ls_guarato',
     name: isLegacyName ? LS_GUARATO_COMPANY.name : rawComp.name!,
     sectors: baseSectors,
-    users: normalizedUsers,
+    users: sortUsersAlphabetically(normalizedUsers),
     contacts: baseContacts,
     conversations: normalizedConversations,
     pendingTransferAlert: normalizedTransferAlert,
@@ -1970,8 +1971,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? remoteConfig.sectors
           : prev.sectors,
         users: Array.isArray(remoteConfig.users) && remoteConfig.users.length > 0
-          ? remoteConfig.users
-          : prev.users,
+          ? sortUsersAlphabetically(remoteConfig.users)
+          : sortUsersAlphabetically(prev.users),
         tags: Array.isArray(remoteConfig.tags) ? remoteConfig.tags : prev.tags,
         quickReplies: Array.isArray(remoteConfig.quickReplies)
           ? remoteConfig.quickReplies

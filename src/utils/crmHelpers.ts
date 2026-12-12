@@ -400,3 +400,17 @@ export function evaluateBusinessHours(
     nextOpeningLabel: `hoje até ${todaySchedule.closeTime}`,
   };
 }
+
+export function sortUsersAlphabetically<T extends { name?: string; email?: string }>(
+  users: T[]
+): T[] {
+  return [...users].sort((a, b) => {
+    const nameA = (a?.name || a?.email || '').trim();
+    const nameB = (b?.name || b?.email || '').trim();
+    const cmp = nameA.localeCompare(nameB, 'pt-BR', { sensitivity: 'base' });
+    if (cmp !== 0) return cmp;
+    return (a?.email || '').localeCompare(b?.email || '', 'pt-BR', {
+      sensitivity: 'base',
+    });
+  });
+}

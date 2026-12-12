@@ -37,6 +37,7 @@ import {
   isSectionAllowedForUser,
   isSectionEnabledForCompany,
 } from '../types/crm';
+import { sortUsersAlphabetically } from '../utils/crmHelpers';
 
 export interface NavItemDef {
   id: SectionId;
@@ -198,9 +199,11 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const isAdminOrMaster =
     activeUser.role === 'master' || activeUser.role === 'administrativo';
-  const dropdownUsers = isAdminOrMaster
-    ? activeCompany.users
-    : activeCompany.users.filter((u) => u.id === activeUser.id);
+  const dropdownUsers = sortUsersAlphabetically(
+    isAdminOrMaster
+      ? activeCompany.users
+      : activeCompany.users.filter((u) => u.id === activeUser.id)
+  );
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
