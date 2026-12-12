@@ -14,6 +14,8 @@ import {
   Info,
   MessageSquareText,
   Mic,
+  PanelRightClose,
+  PanelRightOpen,
   Paperclip,
   Pause,
   Play,
@@ -148,7 +150,22 @@ export const CaixaEntradaScreen: React.FC = () => {
   const [newQuickTagName, setNewQuickTagName] = useState('');
   const [newQuickTagColor, setNewQuickTagColor] = useState('#6D28D9');
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
-  const [showMobileDetails, setShowMobileDetails] = useState(false);
+  const [showContactDetails, setShowContactDetails] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('laema_inbox_show_contact_details') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const toggleContactDetails = (next?: boolean) => {
+    setShowContactDetails((prev) => {
+      const value = typeof next === 'boolean' ? next : !prev;
+      try {
+        localStorage.setItem('laema_inbox_show_contact_details', value ? 'true' : 'false');
+      } catch {}
+      return value;
+    });
+  };
   const [mobileView, setMobileView] = useState<'list' | 'chat'>('list');
 
   // Closing reason modal states
@@ -2011,11 +2028,29 @@ export const CaixaEntradaScreen: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setShowMobileDetails((v) => !v)}
-                    className="xl:hidden p-2 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
-                    aria-label="Dados do contato"
+                    onClick={() => toggleContactDetails()}
+                    className={`border px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                      showContactDetails
+                        ? 'border-slate-300 bg-slate-100 hover:bg-slate-200/80 text-slate-800'
+                        : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+                    }`}
+                    title={
+                      showContactDetails
+                        ? 'Esconder painel Dados do contato'
+                        : 'Mostrar painel Dados do contato'
+                    }
+                    aria-label={
+                      showContactDetails
+                        ? 'Esconder dados do contato'
+                        : 'Mostrar dados do contato'
+                    }
                   >
-                    <Info className="w-4 h-4" />
+                    {showContactDetails ? (
+                      <PanelRightClose className="w-3.5 h-3.5 text-slate-600" />
+                    ) : (
+                      <PanelRightOpen className="w-3.5 h-3.5 text-slate-600" />
+                    )}
+                    <span className="hidden sm:inline">Dados</span>
                   </button>
                 </div>
               </div>
@@ -2875,29 +2910,24 @@ export const CaixaEntradaScreen: React.FC = () => {
         )}
       </section>
 
-      {/* COLUMN 3: Contact Details Sidebar matching Screenshot */}
-      {activeContact && activeConversation && (
-        <aside
-          className={`${
-            showMobileDetails
-              ? 'fixed inset-y-4 right-4 z-50 w-[320px] max-w-[90vw] bg-white rounded-2xl border border-slate-200 shadow-2xl flex flex-col p-5 overflow-y-auto space-y-4'
-              : 'hidden xl:flex flex-col w-[300px] lg:w-[320px] shrink-0 bg-white rounded-2xl border border-slate-200/80 shadow-xs p-5 overflow-y-auto space-y-4'
-          }`}
-        >
+      {/* COLUMN 3: Collapsible Contact Details Sidebar */}
+      {activeContact && activeConversation && showContactDetails && (
+        <aside className="fixed inset-y-4 right-4 z-50 w-[320px] max-w-[90vw] shadow-2xl xl:static xl:inset-auto xl:z-auto xl:w-[300px] 2xl:w-[320px] xl:shadow-xs shrink-0 bg-white rounded-2xl border border-slate-200/80 flex flex-col p-5 overflow-y-auto space-y-4">
           {/* Header */}
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h3 className="font-bold text-base text-slate-900 tracking-tight">
               Dados do contato
             </h3>
-            {showMobileDetails && (
-              <button
-                type="button"
-                onClick={() => setShowMobileDetails(false)}
-                className="xl:hidden p-1 text-slate-400 hover:text-slate-700"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => toggleContactDetails(false)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium text-slate-500 hover:text-slate-800 hover:bg-slate-100 transition-colors"
+              title="Esconder painel Dados do contato"
+              aria-label="Esconder dados do contato"
+            >
+              <span>Esconder</span>
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
 
           {/* Contact Avatar & Identity */}
