@@ -189,7 +189,7 @@ export function parseMessageTimestampMs(
 export function getConversationLatestTimestampMs(
   conv: {
     lastMessageTime?: string;
-    messages?: Array<{ id?: string; timestamp?: string }>;
+    messages?: Array<{ id?: string; timestamp?: string; timestampMs?: number }>;
   },
   contactCreatedAt?: string
 ): number {
@@ -199,16 +199,22 @@ export function getConversationLatestTimestampMs(
       conv.messages && conv.messages.length > 0
         ? conv.messages[conv.messages.length - 1]
         : undefined;
-    const ts = parseMessageTimestampMs(
-      conv.lastMessageTime,
-      lastMsg?.id,
-      contactCreatedAt
-    );
+    const ts =
+      typeof lastMsg?.timestampMs === 'number' && lastMsg.timestampMs > 946_684_800_000
+        ? lastMsg.timestampMs
+        : parseMessageTimestampMs(
+            conv.lastMessageTime,
+            lastMsg?.id,
+            contactCreatedAt
+          );
     if (ts > latest) latest = ts;
   }
   if (Array.isArray(conv.messages)) {
     for (const m of conv.messages) {
-      const ts = parseMessageTimestampMs(m.timestamp, m.id, contactCreatedAt);
+      const ts =
+        typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
+          ? m.timestampMs
+          : parseMessageTimestampMs(m.timestamp, m.id, contactCreatedAt);
       if (ts > latest) latest = ts;
     }
   }

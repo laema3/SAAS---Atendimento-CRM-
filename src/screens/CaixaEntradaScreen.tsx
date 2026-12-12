@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRightLeft,
@@ -681,8 +681,12 @@ export const CaixaEntradaScreen: React.FC = () => {
     setCallTimerSeconds(0);
   };
 
-  const messagesTopRef = useRef<HTMLDivElement>(null);
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const prevScrolledConvIdRef = useRef<string | null>(null);
+  const prevLastMsgIdRef = useRef<string | null>(null);
+  const prevMobileViewRef = useRef<'list' | 'chat'>(mobileView);
+  const convOpenedAtRef = useRef<number>(0);
 
   const nicheMeta = NICHE_META[activeCompany.niche] || {
     ...NICHE_META.outro,
@@ -842,7 +846,7 @@ export const CaixaEntradaScreen: React.FC = () => {
     return resolveContact(activeConversation.contactId);
   }, [activeConversation, activeCompany.contacts]);
 
-  // Sort messages inside the active conversation from newest to oldest (today on top, yesterday below, etc.)
+  // Sort messages inside the active conversation in natural WhatsApp chronological order (oldest at top, latest at bottom right above the input)
   const orderedActiveMessages = useMemo(() => {
     if (!activeConversation) return [];
     const fallbackDate = activeContact?.createdAt;
@@ -850,14 +854,22 @@ export const CaixaEntradaScreen: React.FC = () => {
       .map((msg, originalIdx) => ({
         msg,
         originalIdx,
-        ts: parseMessageTimestampMs(msg.timestamp, msg.id, fallbackDate),
+        ts:
+          typeof msg.timestampMs === 'number' && msg.timestampMs > 946_684_800_000
+            ? msg.timestampMs
+            : parseMessageTimestampMs(msg.timestamp, msg.id, fallbackDate),
       }))
       .sort((a, b) => {
-        if (b.ts !== a.ts) return b.ts - a.ts;
-        return b.originalIdx - a.originalIdx;
+        if (a.ts !== b.ts) return a.ts - b.ts;
+        return a.originalIdx - b.originalIdx;
       })
       .map((entry) => entry.msg);
   }, [activeConversation?.messages, activeContact?.createdAt]);
+
+  const lastOrderedMessageId =
+    orderedActiveMessages.length > 0
+      ? orderedActiveMessages[orderedActiveMessages.length - 1].id
+      : null;
 
   // Apply prefilled draft message from Follow-ups / Cobranças
   useEffect(() => {
@@ -958,9 +970,55 @@ export const CaixaEntradaScreen: React.FC = () => {
     }
   }, [activeConversation?.id]);
 
-  useEffect(() => {
-    messagesTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }, [activeConversation?.id, activeConversation?.messages.length]);
+  // Always land straight on the latest message at the bottom when opening/switching a conversation, and smoothly scroll down when new messages arrive
+  useLayoutEffect(() => {
+    const convId = activeConversation?.id || null;
+    if (!convId) {
+      prevScrolledConvIdRef.current = null;
+      prevLastMsgIdRef.current = null;
+      return;
+    }
+
+    const isSwitchingConversation = prevScrolledConvIdRef.current !== convId;
+    const isEnteringMobileChat =
+      prevMobileViewRef.current !== 'chat' && mobileView === 'chat';
+    const hasNewLatestMessage = Boolean(
+      lastOrderedMessageId && lastOrderedMessageId !== prevLastMsgIdRef.current
+    );
+
+    prevScrolledConvIdRef.current = convId;
+    prevLastMsgIdRef.current = lastOrderedMessageId;
+    prevMobileViewRef.current = mobileView;
+
+    const scrollToLatest = (behavior: 'auto' | 'smooth') => {
+      const container = messagesContainerRef.current;
+      if (!container) return;
+      if (behavior === 'smooth') {
+        container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+      } else {
+        container.scrollTop = container.scrollHeight;
+      }
+    };
+
+    if (isSwitchingConversation || isEnteringMobileChat) {
+      convOpenedAtRef.current = Date.now();
+      scrollToLatest('auto');
+      const rafId = window.requestAnimationFrame(() => scrollToLatest('auto'));
+      const timerId = window.setTimeout(() => scrollToLatest('auto'), 120);
+      return () => {
+        window.cancelAnimationFrame(rafId);
+        window.clearTimeout(timerId);
+      };
+    }
+
+    if (hasNewLatestMessage) {
+      scrollToLatest('smooth');
+      const rafId = window.requestAnimationFrame(() => scrollToLatest('smooth'));
+      return () => {
+        window.cancelAnimationFrame(rafId);
+      };
+    }
+  }, [activeConversation?.id, orderedActiveMessages.length, lastOrderedMessageId, mobileView]);
 
   // Automatically sync any local data: media to server & heal missing mediaUrl for files/images in the open conversation
   useEffect(() => {
@@ -1035,6 +1093,10 @@ export const CaixaEntradaScreen: React.FC = () => {
 
   const appendMessage = (msg: ChatMessage, isClient = false) => {
     if (!activeConversation) return;
+    const stampedMsg: ChatMessage =
+      typeof msg.timestampMs === 'number' && msg.timestampMs > 946_684_800_000
+        ? msg
+        : { ...msg, timestampMs: Date.now() };
     updateActiveCompany((comp) => ({
       ...comp,
       whatsapp: {
@@ -1048,9 +1110,9 @@ export const CaixaEntradaScreen: React.FC = () => {
               status: c.status === 'finalizada' ? 'aberta' : c.status,
               unanswered: isClient,
               unreadCount: 0,
-              lastMessage: msg.text || msg.fileName || 'Mídia enviada',
-              lastMessageTime: msg.timestamp,
-              messages: [...c.messages, msg],
+              lastMessage: stampedMsg.text || stampedMsg.fileName || 'Mídia enviada',
+              lastMessageTime: stampedMsg.timestamp,
+              messages: [...c.messages, stampedMsg],
             }
           : c
       ),
@@ -2274,9 +2336,11 @@ export const CaixaEntradaScreen: React.FC = () => {
               </form>
             )}
 
-            {/* Messages Feed (Newest messages at the top, older days below) */}
-            <div className="flex-1 overflow-y-auto bg-[#FAF8F5] px-5 py-4 space-y-3">
-              <div ref={messagesTopRef} />
+            {/* Messages Feed (Chronological: oldest at top, newest/latest at bottom) */}
+            <div
+              ref={messagesContainerRef}
+              className="flex-1 overflow-y-auto bg-[#FAF8F5] px-5 py-4 space-y-3"
+            >
               {orderedActiveMessages.map((msg, idx) => {
                 const fullMsgTimestamp = ensureMessageTimestampWithDate(
                   msg.timestamp,
@@ -2391,6 +2455,15 @@ export const CaixaEntradaScreen: React.FC = () => {
                                     <img
                                       src={effectiveMediaUrl}
                                       alt={msg.fileName || 'Imagem'}
+                                      onLoad={() => {
+                                        const container = messagesContainerRef.current;
+                                        if (
+                                          container &&
+                                          Date.now() - convOpenedAtRef.current < 1500
+                                        ) {
+                                          container.scrollTop = container.scrollHeight;
+                                        }
+                                      }}
                                       onError={() => markMediaFailed(msg.id)}
                                       className="max-h-72 rounded-xl object-contain bg-slate-950/5 w-full shadow-2xs"
                                     />
