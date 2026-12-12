@@ -387,34 +387,75 @@ function scrubLegacyTestBrandWorkspace(ws: CompanyWorkspace): CompanyWorkspace {
 function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): CompanyWorkspace {
   // 0. Primary SaaS Owner Company: LAEMA - Soluções Digitais (id: 'laema')
   if (rawComp.id === 'laema') {
+    const rawLaemaSectors = Array.isArray(rawComp.sectors) ? rawComp.sectors : [];
+    const hasLeakedLsSectors = rawLaemaSectors.some(
+      (s) =>
+        s?.id === 'sec-fiscal' ||
+        (s?.name || '').trim().toUpperCase() === 'FISCAL' ||
+        (s?.description || '').toLowerCase().includes('laudos sanitários')
+    );
     const laemaSectors =
-      Array.isArray(rawComp.sectors) && rawComp.sectors.length > 0
-        ? rawComp.sectors
+      rawLaemaSectors.length > 0 && !hasLeakedLsSectors
+        ? rawLaemaSectors
         : LAEMA_PRIMARY_COMPANY.sectors;
 
+    const lsGuaratoKnownEmails = new Set(
+      LS_GUARATO_COMPANY.users.map((u) => (u.email || '').trim().toLowerCase())
+    );
+    const lsGuaratoKnownIds = new Set(LS_GUARATO_COMPANY.users.map((u) => u.id));
+
     const rawLaemaUsers = Array.isArray(rawComp.users) ? rawComp.users : [];
-    const hasLaemaMaster = rawLaemaUsers.some(
+    const dedupedLaemaUsers: TeamUser[] = [];
+    const seenLaemaKeys = new Set<string>();
+    for (const u of rawLaemaUsers) {
+      if (!u || !u.id) continue;
+      const emailLower = (u.email || '').trim().toLowerCase();
+      if (
+        emailLower.endsWith('@lsguarato.com.br') ||
+        (emailLower && lsGuaratoKnownEmails.has(emailLower)) ||
+        lsGuaratoKnownIds.has(u.id)
+      ) {
+        continue;
+      }
+      const key = emailLower || u.id;
+      if (seenLaemaKeys.has(key)) continue;
+      seenLaemaKeys.add(key);
+      dedupedLaemaUsers.push(u);
+    }
+
+    const hasLaemaMaster = dedupedLaemaUsers.some(
       (u) => (u.email || '').trim().toLowerCase() === 'lazaro@laemasolucoes.com.br'
     );
+    const validLaemaSectorIds = new Set(laemaSectors.map((s) => s.id));
     const mergedLaemaUsers: TeamUser[] = (
       hasLaemaMaster
-        ? rawLaemaUsers
-        : [LAEMA_PRIMARY_COMPANY.users[0], ...rawLaemaUsers.filter((u) => u.email !== 'lazaro@lsguarato.com.br')]
-    ).map((u) => ({
-      ...u,
-      sectorIds:
-        u.role === 'master'
-          ? laemaSectors.map((s) => s.id)
-          : Array.isArray(u.sectorIds) && u.sectorIds.length > 0
-          ? u.sectorIds
-          : [laemaSectors[0].id],
-      allowedSections:
-        u.role === 'master'
-          ? DEFAULT_MASTER_SECTIONS
-          : u.allowedSections && u.allowedSections.length > 0
-          ? u.allowedSections
-          : DEFAULT_ATENDENTE_SECTIONS,
-    }));
+        ? dedupedLaemaUsers
+        : [LAEMA_PRIMARY_COMPANY.users[0], ...dedupedLaemaUsers]
+    ).map((u) => {
+      const validUserSectors = Array.isArray(u.sectorIds)
+        ? u.sectorIds.filter((sid) => validLaemaSectorIds.has(sid))
+        : [];
+      return {
+        ...u,
+        sectorIds:
+          u.role === 'master'
+            ? laemaSectors.map((s) => s.id)
+            : validUserSectors.length > 0
+            ? validUserSectors
+            : [laemaSectors[0].id],
+        allowedSections:
+          u.role === 'master'
+            ? DEFAULT_MASTER_SECTIONS
+            : u.allowedSections && u.allowedSections.length > 0
+            ? u.allowedSections
+            : DEFAULT_ATENDENTE_SECTIONS,
+      };
+    });
+
+    const cleanedLaemaCnpj =
+      (rawComp.cnpj || '').trim() === LS_GUARATO_COMPANY.cnpj
+        ? ''
+        : rawComp.cnpj ?? LAEMA_PRIMARY_COMPANY.cnpj;
 
     return scrubLegacyTestBrandWorkspace({
       ...LAEMA_PRIMARY_COMPANY,
@@ -426,7 +467,7 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
         rawComp.name.trim().toLowerCase() === 'laema – produtos e serviços digitais'
           ? LAEMA_PRIMARY_COMPANY.name
           : rawComp.name,
-      cnpj: rawComp.cnpj ?? LAEMA_PRIMARY_COMPANY.cnpj,
+      cnpj: cleanedLaemaCnpj,
       sectors: laemaSectors,
       users: mergedLaemaUsers,
       contacts: Array.isArray(rawComp.contacts) ? rawComp.contacts : [],
@@ -928,11 +969,10 @@ function loadInitialState(): {
       if (parsedCfg && parsedCfg.config && typeof parsedCfg.config === 'object') {
         const cfgTs = Number(parsedCfg.updatedAt) || 0;
         const sameCompany =
-          !parsedCompany ||
-          !parsedCompany.id ||
-          !parsedCfg.companyId ||
-          parsedCfg.companyId === parsedCompany.id;
-        if (sameCompany && (!parsedCompany || cfgTs >= configUpdatedAt)) {
+          Boolean(parsedCfg.companyId) &&
+          Boolean(parsedCompany?.id) &&
+          parsedCfg.companyId === parsedCompany?.id;
+        if (sameCompany && cfgTs >= configUpdatedAt) {
           parsedCompany = {
             ...(parsedCompany || INITIAL_COMPANY),
             ...parsedCfg.config,
@@ -1574,7 +1614,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     remoteConfig: Partial<CompanyConfigPayload>,
     remoteTs: number,
     isInitialLoad: boolean,
-    expectedCompanyId?: string
+    expectedCompanyId?: string,
+    forceAuthoritative = false
   ) => {
     if (!remoteConfig || typeof remoteConfig !== 'object') return;
     if (expectedCompanyId && activeCompanyRef.current.id !== expectedCompanyId) return;
@@ -1583,13 +1624,15 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const localIsCustomized = !isDefaultSeedConfig(currentLocalComp);
     const remoteIsDefaultSeed = isDefaultSeedConfig(remoteConfig);
 
-    // CRITICAL PROTECTION: Never let default seed data or an older remote config overwrite customized local settings!
-    if (localIsCustomized && remoteIsDefaultSeed) {
+    // CRITICAL PROTECTION: Never let default seed data or an older remote config overwrite customized local settings
+    // UNLESS the server explicitly bumped contactsResetEpoch (forceAuthoritative = true)!
+    if (!forceAuthoritative && localIsCustomized && remoteIsDefaultSeed) {
       hasPendingLocalConfigEditRef.current = true;
       return;
     }
 
     if (
+      !forceAuthoritative &&
       lastAppliedConfigTsRef.current > 0 &&
       remoteTs > 0 &&
       remoteTs < lastAppliedConfigTsRef.current
@@ -1601,6 +1644,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const msSinceLocalEdit = Date.now() - lastLocalMutationAtRef.current;
     if (
+      !forceAuthoritative &&
       !isInitialLoad &&
       msSinceLocalEdit < 4000 &&
       (remoteTs === 0 || remoteTs <= lastLocalMutationAtRef.current)
@@ -1608,8 +1652,17 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
-    if (!isInitialLoad && remoteTs > 0 && remoteTs <= lastAppliedConfigTsRef.current) {
+    if (
+      !forceAuthoritative &&
+      !isInitialLoad &&
+      remoteTs > 0 &&
+      remoteTs <= lastAppliedConfigTsRef.current
+    ) {
       return;
+    }
+
+    if (forceAuthoritative) {
+      hasPendingLocalConfigEditRef.current = false;
     }
 
     if (remoteTs > 0) {
@@ -1745,12 +1798,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       lastAppliedConfigTsRef.current > 0 && remoteTs < lastAppliedConfigTsRef.current;
 
     const preserveAuthoritativeConfig =
-      source === 'server' ||
-      (source === 'firestore' && hasRemoteConfigDocRef.current) ||
-      localConfigIsNewer ||
-      (localIsCustomized && remoteIsDefaultSeed);
+      !remoteIsAuthoritativeReset &&
+      (source === 'server' ||
+        (source === 'firestore' && hasRemoteConfigDocRef.current) ||
+        localConfigIsNewer ||
+        (localIsCustomized && remoteIsDefaultSeed));
 
-    if (localConfigIsNewer || (localIsCustomized && remoteIsDefaultSeed)) {
+    if (remoteIsAuthoritativeReset) {
+      hasPendingLocalConfigEditRef.current = false;
+      hasPendingLocalWorkspaceEditRef.current = false;
+    } else if (localConfigIsNewer || (localIsCustomized && remoteIsDefaultSeed)) {
       hasPendingLocalConfigEditRef.current = true;
     }
 
@@ -1861,9 +1918,13 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ...remoteCompany,
         ...configOverlay,
         id: prev.id,
-        users: preserveAuthoritativeConfig
+        users: isAuthoritativeReset
+          ? remoteUsers
+          : preserveAuthoritativeConfig
           ? prev.users
-          : [...remoteUsers, ...localUsers],
+          : remoteUsers.length > 0
+          ? remoteUsers
+          : localUsers,
         contacts: finalContacts,
         conversations: finalConversations,
         appointments: Array.isArray(remoteCompany.appointments)
@@ -2042,11 +2103,26 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               unsubWorkspace = null;
             }
 
+            const isAuthoritativeServerReset = Boolean(
+              (res.workspace &&
+                (Number(res.workspace.contactsResetEpoch) || 0) >
+                  (activeCompanyRef.current.contactsResetEpoch || 0)) ||
+                (res.config &&
+                  (Number(res.config.contactsResetEpoch) || 0) >
+                    (activeCompanyRef.current.contactsResetEpoch || 0))
+            );
+
             if (res.workspace && res.workspace.id) {
               applyRemoteWorkspace(res.workspace, remoteTs, 'postgres', isInitial);
             }
             if (res.config && typeof res.config === 'object') {
-              applyRemoteConfig(res.config, cfgTs, isInitial, cid);
+              applyRemoteConfig(
+                res.config,
+                cfgTs,
+                isInitial,
+                cid,
+                isAuthoritativeServerReset
+              );
             }
 
             hasLoadedFirestoreConfigRef.current = true;
@@ -2057,6 +2133,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             // If PostgreSQL is brand-new/empty OR our local browser config is newer than PostgreSQL, push local state to PostgreSQL
             if (
               isInitial &&
+              !isAuthoritativeServerReset &&
               ((!res.workspace && !res.config) ||
                 (lastAppliedConfigTsRef.current > cfgTs &&
                   !isDefaultSeedConfig(activeCompanyRef.current)))
@@ -2068,20 +2145,40 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           // Disk-backed server (when DATABASE_URL is not yet linked on Railway):
           // Apply server disk config/workspace if the server disk has newer data than this browser
-          if (res.workspace && res.workspace.id && remoteTs > lastAppliedServerTsRef.current) {
+          const isAuthoritativeDiskReset = Boolean(
+            (res.workspace &&
+              (Number(res.workspace.contactsResetEpoch) || 0) >
+                (activeCompanyRef.current.contactsResetEpoch || 0)) ||
+              (res.config &&
+                (Number(res.config.contactsResetEpoch) || 0) >
+                  (activeCompanyRef.current.contactsResetEpoch || 0))
+          );
+
+          if (
+            res.workspace &&
+            res.workspace.id &&
+            (isAuthoritativeDiskReset || remoteTs > lastAppliedServerTsRef.current)
+          ) {
             applyRemoteWorkspace(res.workspace, remoteTs, 'server', isInitial);
           }
           if (
             res.config &&
             typeof res.config === 'object' &&
-            cfgTs > lastAppliedConfigTsRef.current
+            (isAuthoritativeDiskReset || cfgTs > lastAppliedConfigTsRef.current)
           ) {
-            applyRemoteConfig(res.config, cfgTs, isInitial, cid);
+            applyRemoteConfig(
+              res.config,
+              cfgTs,
+              isInitial,
+              cid,
+              isAuthoritativeDiskReset
+            );
           }
 
           // AUTO-RESTORE AFTER DEPLOY: If a fresh deploy wiped the server disk (remoteTs === 0) or this browser has newer customized settings, push this browser's saved settings back to the server immediately!
           if (
             isInitial &&
+            !isAuthoritativeDiskReset &&
             (remoteTs === 0 || lastAppliedConfigTsRef.current > cfgTs) &&
             !isDefaultSeedConfig(activeCompanyRef.current)
           ) {

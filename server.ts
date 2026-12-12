@@ -28,6 +28,7 @@ import {
 } from './server/postgresStore.ts';
 import {
   DEFAULT_COMPANY_ID,
+  LS_GUARATO_COMPANY_ID,
   extractCompanyIdFromReq,
   getCachedWorkspaceTimestamps,
   getCompanyStoragePaths,
@@ -39,6 +40,10 @@ import {
   saveCompanyWorkspaceRecord,
   saveSaasRegistry,
 } from './server/saasMultiTenant.ts';
+import {
+  LAEMA_PRIMARY_COMPANY,
+  LS_GUARATO_COMPANY,
+} from './src/data/seedData.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2995,9 +3000,183 @@ async function runLaemaTenantIsolationMigration(): Promise<void> {
   }
 }
 
+async function runLaemaUsersAndConfigIsolationMigration(): Promise<void> {
+  const MIGRATION_KEY = 'laema_users_isolation_v4';
+  const markerFile = path.join(DATA_DIR, `${MIGRATION_KEY}.json`);
+  try {
+    if (isPostgresReady()) {
+      const pgMarker = await pgGetRecord<{ done?: boolean }>(MIGRATION_KEY);
+      if (pgMarker?.payload?.done) return;
+    } else if (fs.existsSync(markerFile)) {
+      return;
+    }
+
+    const [existingLaema, existingLsGuarato] = await Promise.all([
+      loadCompanyWorkspaceRecord(DEFAULT_COMPANY_ID, BASE_AUTH_DIR, DATA_DIR),
+      loadCompanyWorkspaceRecord(LS_GUARATO_COMPANY_ID, BASE_AUTH_DIR, DATA_DIR),
+    ]);
+
+    const nowTs = Date.now();
+    if (existingLaema.workspace || existingLaema.config) {
+      const baseWs = (existingLaema.workspace || existingLaema.config || {}) as Record<string, unknown>;
+      const baseCfg = (existingLaema.config || {}) as Record<string, unknown>;
+      const lsWs = (existingLsGuarato.workspace || existingLsGuarato.config || {}) as Record<string, unknown>;
+
+      // Build set of LS Guarato user emails & IDs so none of them remain inside LAEMA
+      const lsGuaratoEmails = new Set<string>(
+        LS_GUARATO_COMPANY.users.map((u) => (u.email || '').trim().toLowerCase())
+      );
+      const lsGuaratoIds = new Set<string>(LS_GUARATO_COMPANY.users.map((u) => u.id));
+      const lsSavedUsers = Array.isArray(lsWs.users) ? (lsWs.users as Array<Record<string, unknown>>) : [];
+      for (const u of lsSavedUsers) {
+        const email = typeof u?.email === 'string' ? u.email.trim().toLowerCase() : '';
+        const id = typeof u?.id === 'string' ? u.id : '';
+        if (email && email !== 'lazaro@laemasolucoes.com.br') {
+          lsGuaratoEmails.add(email);
+        }
+        if (id && id !== 'usr-laema-master') {
+          lsGuaratoIds.add(id);
+        }
+      }
+
+      const rawLaemaUsers = Array.isArray(baseWs.users)
+        ? (baseWs.users as Array<Record<string, unknown>>)
+        : Array.isArray(baseCfg.users)
+        ? (baseCfg.users as Array<Record<string, unknown>>)
+        : [];
+
+      const dedupedLaemaUsers: Array<Record<string, unknown>> = [];
+      const seenEmails = new Set<string>();
+      for (const u of rawLaemaUsers) {
+        if (!u || typeof u !== 'object') continue;
+        const email = typeof u.email === 'string' ? u.email.trim().toLowerCase() : '';
+        const id = typeof u.id === 'string' ? u.id : '';
+        if (
+          email.endsWith('@lsguarato.com.br') ||
+          (email && lsGuaratoEmails.has(email)) ||
+          (id && lsGuaratoIds.has(id))
+        ) {
+          continue;
+        }
+        const key = email || id;
+        if (!key || seenEmails.has(key)) continue;
+        seenEmails.add(key);
+        dedupedLaemaUsers.push(u);
+      }
+
+      const hasLaemaMaster = dedupedLaemaUsers.some(
+        (u) => typeof u.email === 'string' && u.email.trim().toLowerCase() === 'lazaro@laemasolucoes.com.br'
+      );
+      const cleanedUsers: Array<Record<string, unknown>> = hasLaemaMaster
+        ? dedupedLaemaUsers
+        : [
+            LAEMA_PRIMARY_COMPANY.users[0] as unknown as Record<string, unknown>,
+            ...dedupedLaemaUsers,
+          ];
+
+      // Clean leaked LS Guarato sectors from LAEMA (e.g. FISCAL / RITA / Técnico de laudos)
+      const rawLaemaSectors = Array.isArray(baseWs.sectors)
+        ? (baseWs.sectors as Array<Record<string, unknown>>)
+        : [];
+      const hasLsGuaratoSectors = rawLaemaSectors.some((s) => {
+        const sid = typeof s?.id === 'string' ? s.id : '';
+        const sname = typeof s?.name === 'string' ? s.name.trim().toUpperCase() : '';
+        const sdesc = typeof s?.description === 'string' ? s.description.toLowerCase() : '';
+        return (
+          sid === 'sec-fiscal' ||
+          sname === 'FISCAL' ||
+          sdesc.includes('laudos sanitários') ||
+          sdesc.includes('orçamentos residenciais')
+        );
+      });
+      const cleanedSectors =
+        hasLsGuaratoSectors || rawLaemaSectors.length === 0
+          ? (LAEMA_PRIMARY_COMPANY.sectors as unknown as Array<Record<string, unknown>>)
+          : rawLaemaSectors;
+
+      const cleanedSectorIds = cleanedSectors
+        .map((s) => (typeof s.id === 'string' ? s.id : ''))
+        .filter(Boolean);
+      const finalUsers: Array<Record<string, unknown>> = cleanedUsers.map((u) => ({
+        ...u,
+        sectorIds:
+          u.role === 'master'
+            ? cleanedSectorIds
+            : Array.isArray(u.sectorIds) &&
+              (u.sectorIds as string[]).some((sid) => cleanedSectorIds.includes(sid))
+            ? (u.sectorIds as string[]).filter((sid) => cleanedSectorIds.includes(sid))
+            : cleanedSectorIds.slice(0, 1),
+      }));
+
+      const rawCnpj = typeof baseWs.cnpj === 'string' ? baseWs.cnpj.trim() : '';
+      const cleanedCnpj = rawCnpj === LS_GUARATO_COMPANY.cnpj ? '' : rawCnpj;
+      const prevEpoch = Number(baseWs.contactsResetEpoch) || 10;
+      const nextEpoch = Math.max(prevEpoch + 1, 20);
+
+      const cleanedWorkspace: Record<string, unknown> = {
+        ...baseWs,
+        id: DEFAULT_COMPANY_ID,
+        name: 'LAEMA - Soluções Digitais',
+        cnpj: cleanedCnpj,
+        sectors: cleanedSectors,
+        users: finalUsers,
+        contactsResetEpoch: nextEpoch,
+      };
+      const cleanedConfig: Record<string, unknown> = {
+        ...baseCfg,
+        name: 'LAEMA - Soluções Digitais',
+        cnpj: cleanedCnpj,
+        sectors: cleanedSectors,
+        users: finalUsers,
+        contactsResetEpoch: nextEpoch,
+      };
+
+      await saveCompanyWorkspaceRecord(DEFAULT_COMPANY_ID, BASE_AUTH_DIR, DATA_DIR, {
+        workspace: cleanedWorkspace,
+        config: cleanedConfig,
+        updatedAt: nowTs,
+      });
+
+      // Keep saas_companies_registry usersCount & masterEmail synced for LAEMA
+      const registry = await loadSaasRegistry(DATA_DIR);
+      const laemaMaster =
+        finalUsers.find((u) => u.role === 'master') || finalUsers[0];
+      const updatedRegistry = registry.map((c) => {
+        if (c.id === DEFAULT_COMPANY_ID) {
+          return {
+            ...c,
+            name: 'LAEMA - Soluções Digitais',
+            cnpj: cleanedCnpj,
+            usersCount: finalUsers.length,
+            masterName:
+              (typeof laemaMaster?.name === 'string' && laemaMaster.name) || c.masterName,
+            masterEmail:
+              (typeof laemaMaster?.email === 'string' && laemaMaster.email) ||
+              'lazaro@laemasolucoes.com.br',
+          };
+        }
+        return c;
+      });
+      await saveSaasRegistry(DATA_DIR, updatedRegistry);
+    }
+
+    if (isPostgresReady()) {
+      await pgSetRecord(MIGRATION_KEY, { done: true, migratedAt: nowTs }, nowTs);
+    }
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.writeFileSync(markerFile, JSON.stringify({ done: true, migratedAt: nowTs }), 'utf8');
+    } catch {}
+    console.log('[SaaS Isolation] LAEMA users & sectors cleanly isolated from LS Guarato.');
+  } catch (err) {
+    console.error('[SaaS Isolation] Users migration warning:', err);
+  }
+}
+
 async function bootstrap(): Promise<void> {
   await initPostgresStore();
   await runLaemaTenantIsolationMigration();
+  await runLaemaUsersAndConfigIsolationMigration();
   // Initialize default primary company tenant
   await getOrInitWaTenant(DEFAULT_COMPANY_ID);
 
