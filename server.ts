@@ -1200,24 +1200,37 @@ async function triggerAppStateContactSync(
 ): Promise<void> {
   try {
     if (forceFullSnapshot) {
-      await activeSock.authState.keys.set({
-        'app-state-sync-version': {
-          critical_unblock_low: null,
-        },
-      });
+      await Promise.race([
+        activeSock.authState.keys.set({
+          'app-state-sync-version': {
+            critical_unblock_low: null,
+          },
+        }),
+        new Promise<void>((r) => setTimeout(r, 3000)),
+      ]);
     }
-    await activeSock.resyncAppState(
-      ['critical_unblock_low', 'regular_high', 'regular'],
-      true
-    );
+    if (typeof activeSock.resyncAppState === 'function') {
+      await Promise.race([
+        activeSock.resyncAppState(
+          ['critical_unblock_low', 'regular_high', 'regular'],
+          true
+        ),
+        new Promise<void>((r) => setTimeout(r, 7000)),
+      ]);
+    }
   } catch (err) {
     console.error('[Baileys] App state contact sync warning:', err);
   }
 
-  // Upgrade any lid-only entries using local reverse mappings
+  // Upgrade any lid-only entries using local reverse mappings (bounded to 4s so sync never hangs)
+  const lidDeadline = Date.now() + 4000;
   for (const [key, ct] of Array.from(contactsStore.entries())) {
+    if (Date.now() > lidDeadline) break;
     if (key.startsWith('lid:') && ct.lid) {
-      await resolvePhoneFromJid(ct.lid, null, activeSock);
+      await Promise.race([
+        resolvePhoneFromJid(ct.lid, null, activeSock),
+        new Promise<void>((r) => setTimeout(r, 1000)),
+      ]).catch(() => {});
     }
   }
 }
@@ -1389,7 +1402,7 @@ function normalizeMediaKeyToBuffer(rawKey: unknown): Buffer | undefined {
 function unwrapBaileysMessageContent(rawMessage: any): any {
   let message = rawMessage;
   let depth = 0;
-  while (depth < 8 && message) {
+  while (depth < 10 && message) {
     if (message.ephemeralMessage?.message) {
       message = message.ephemeralMessage.message;
     } else if (message.viewOnceMessage?.message) {
@@ -1400,10 +1413,20 @@ function unwrapBaileysMessageContent(rawMessage: any): any {
       message = message.viewOnceMessageV2Extension.message;
     } else if (message.documentWithCaptionMessage?.message) {
       message = message.documentWithCaptionMessage.message;
+    } else if (message.deviceSentMessage?.message) {
+      message = message.deviceSentMessage.message;
+    } else if (message.groupMentionedMessage?.message) {
+      message = message.groupMentionedMessage.message;
+    } else if (message.lottieStickerMessage?.message) {
+      message = message.lottieStickerMessage.message;
+    } else if (message.botInvokeMessage?.message) {
+      message = message.botInvokeMessage.message;
     } else if (message.editedMessage?.message?.protocolMessage?.editedMessage) {
       message = message.editedMessage.message.protocolMessage.editedMessage;
     } else if (message.editedMessage?.message) {
       message = message.editedMessage.message;
+    } else if (message.protocolMessage?.editedMessage) {
+      message = message.protocolMessage.editedMessage;
     } else if (message.associatedChildMessage?.message) {
       message = message.associatedChildMessage.message;
     } else {
@@ -1428,27 +1451,35 @@ function extractMediaDescriptorFromMessage(msg: any): {
   const message = unwrapBaileysMessageContent(msg?.message);
   if (!message) return null;
 
-  if (message.imageMessage) {
-    const img = message.imageMessage;
+  const imageObj =
+    message.imageMessage ||
+    message.interactiveMessage?.header?.imageMessage ||
+    message.templateMessage?.hydratedTemplate?.imageMessage;
+  if (imageObj) {
     return {
-      unwrappedMessage: message,
-      mediaObj: img,
+      unwrappedMessage: message.imageMessage ? message : { imageMessage: imageObj },
+      mediaObj: imageObj,
       mediaType: 'image',
       crmType: 'image',
-      mimetype: (img.mimetype || 'image/jpeg').split(';')[0].trim() || 'image/jpeg',
-      caption: img.caption || undefined,
+      mimetype: (imageObj.mimetype || 'image/jpeg').split(';')[0].trim() || 'image/jpeg',
+      caption: imageObj.caption || undefined,
     };
   }
-  if (message.videoMessage || message.ptvMessage) {
-    const vid = message.videoMessage || message.ptvMessage;
+  const videoObj =
+    message.videoMessage ||
+    message.ptvMessage ||
+    message.interactiveMessage?.header?.videoMessage ||
+    message.templateMessage?.hydratedTemplate?.videoMessage;
+  if (videoObj) {
     return {
-      unwrappedMessage: message,
-      mediaObj: vid,
+      unwrappedMessage:
+        message.videoMessage || message.ptvMessage ? message : { videoMessage: videoObj },
+      mediaObj: videoObj,
       mediaType: message.ptvMessage ? 'ptv' : 'video',
       crmType: 'video',
-      mimetype: (vid.mimetype || 'video/mp4').split(';')[0].trim() || 'video/mp4',
-      caption: vid.caption || undefined,
-      seconds: typeof vid.seconds === 'number' ? vid.seconds : undefined,
+      mimetype: (videoObj.mimetype || 'video/mp4').split(';')[0].trim() || 'video/mp4',
+      caption: videoObj.caption || undefined,
+      seconds: typeof videoObj.seconds === 'number' ? videoObj.seconds : undefined,
     };
   }
   if (message.audioMessage) {
@@ -1462,11 +1493,14 @@ function extractMediaDescriptorFromMessage(msg: any): {
       seconds: typeof aud.seconds === 'number' ? aud.seconds : undefined,
     };
   }
-  if (message.documentMessage) {
-    const doc = message.documentMessage;
-    const fileName = doc.fileName || doc.title || 'documento.pdf';
+  const docObj =
+    message.documentMessage ||
+    message.interactiveMessage?.header?.documentMessage ||
+    message.templateMessage?.hydratedTemplate?.documentMessage;
+  if (docObj) {
+    const fileName = docObj.fileName || docObj.title || 'documento.pdf';
     const mimetype =
-      (doc.mimetype || 'application/pdf').split(';')[0].trim() || 'application/pdf';
+      (docObj.mimetype || 'application/pdf').split(';')[0].trim() || 'application/pdf';
     const crmType: 'image' | 'video' | 'audio' | 'pdf' = mimetype.startsWith('image/')
       ? 'image'
       : mimetype.startsWith('video/')
@@ -1475,13 +1509,13 @@ function extractMediaDescriptorFromMessage(msg: any): {
       ? 'audio'
       : 'pdf';
     return {
-      unwrappedMessage: message,
-      mediaObj: doc,
+      unwrappedMessage: message.documentMessage ? message : { documentMessage: docObj },
+      mediaObj: docObj,
       mediaType: 'document',
       crmType,
       mimetype,
       fileName,
-      caption: doc.caption || undefined,
+      caption: docObj.caption || undefined,
     };
   }
   if (message.stickerMessage) {
@@ -1496,6 +1530,78 @@ function extractMediaDescriptorFromMessage(msg: any): {
     };
   }
   return null;
+}
+
+function buildMediaSummaryFromDescriptor(
+  info: NonNullable<ReturnType<typeof extractMediaDescriptorFromMessage>>
+): {
+  type: 'image' | 'video' | 'audio' | 'pdf';
+  text: string;
+  duration?: string;
+  fileName?: string;
+} {
+  if (info.isSticker) {
+    return {
+      type: 'image',
+      text: '[Figurinha recebida]',
+      fileName: 'figurinha.webp',
+    };
+  }
+  if (info.mediaType === 'image') {
+    return {
+      type: 'image',
+      text: info.caption ? `[Imagem] ${info.caption}` : '[Imagem recebida]',
+    };
+  }
+  if (info.mediaType === 'video' || info.mediaType === 'ptv') {
+    const secs = info.seconds;
+    const duration = secs
+      ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`
+      : undefined;
+    return {
+      type: 'video',
+      text: info.caption ? `[Vídeo] ${info.caption}` : '[Vídeo recebido]',
+      duration,
+    };
+  }
+  if (info.mediaType === 'audio') {
+    const secs = info.seconds;
+    const duration = secs
+      ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`
+      : '0:05';
+    return {
+      type: 'audio',
+      text: '[Áudio recebido]',
+      duration,
+    };
+  }
+  const fileName = info.fileName || 'documento.pdf';
+  if (info.crmType === 'image') {
+    return {
+      type: 'image',
+      text: info.caption ? `[Imagem] ${info.caption}` : `[Imagem] ${fileName}`,
+      fileName,
+    };
+  }
+  if (info.crmType === 'video') {
+    return {
+      type: 'video',
+      text: info.caption ? `[Vídeo] ${info.caption}` : `[Vídeo] ${fileName}`,
+      fileName,
+    };
+  }
+  if (info.crmType === 'audio') {
+    return {
+      type: 'audio',
+      text: `[Áudio] ${fileName}`,
+      fileName,
+    };
+  }
+  return {
+    type: 'pdf',
+    text: info.caption ? `[Arquivo] ${fileName} — ${info.caption}` : `[Arquivo] ${fileName}`,
+    fileName,
+  };
 }
 
 async function saveRawMediaDescriptor(
@@ -1678,21 +1784,83 @@ async function saveMessageMedia(
     console.error('[Baileys] Failed to persist media to disk:', err);
   }
 
-  await ensurePostgresReadyIfConfigured();
-  if (isPostgresReady() && mediaUrl.length <= 22_000_000) {
-    await pgSetRecord(
-      `wa_media:${paths.companyId}:${cleanId}`,
-      {
-        mediaUrl,
-        fileName,
-        type,
-        updatedAt: Date.now(),
-      },
-      Date.now()
-    ).catch((err) => {
+  // Persist to PostgreSQL in the background so large PDFs/photos NEVER block incoming message delivery
+  void (async () => {
+    try {
+      await ensurePostgresReadyIfConfigured();
+      if (isPostgresReady() && mediaUrl.length <= 22_000_000) {
+        await pgSetRecord(
+          `wa_media:${paths.companyId}:${cleanId}`,
+          {
+            mediaUrl,
+            fileName,
+            type,
+            updatedAt: Date.now(),
+          },
+          Date.now()
+        );
+      }
+    } catch (err) {
       console.error('[Baileys] Failed to persist media to PostgreSQL:', err);
-    });
-  }
+    }
+  })();
+}
+
+let lastMonotonicQueuedAt = 0;
+function getNextQueuedAt(): number {
+  const now = Date.now();
+  lastMonotonicQueuedAt = now > lastMonotonicQueuedAt ? now : lastMonotonicQueuedAt + 1;
+  return lastMonotonicQueuedAt;
+}
+
+const inFlightMediaDownloads = new Map<
+  string,
+  Promise<{ mediaUrl: string; fileName?: string; type?: string } | null>
+>();
+
+function startBackgroundMediaDownload(
+  msgId: string,
+  msg: any,
+  info: NonNullable<ReturnType<typeof extractMediaDescriptorFromMessage>>,
+  socket: WASocket | null
+): Promise<{ mediaUrl: string; fileName?: string; type?: string } | null> {
+  const cleanId = msgId.replace(/^wa-in-/, '').trim();
+  const existing = inFlightMediaDownloads.get(cleanId);
+  if (existing) return existing;
+
+  const summary = buildMediaSummaryFromDescriptor(info);
+  const promise = (async () => {
+    try {
+      const buffer = await downloadMediaBufferResilient(
+        msg,
+        info.unwrappedMessage,
+        info.mediaObj,
+        info.mediaType,
+        socket
+      );
+      const dataUrl = `data:${info.mimetype};base64,${buffer.toString('base64')}`;
+      await saveMessageMedia(cleanId, dataUrl, summary.fileName, summary.type);
+      const queuedEntry = incomingQueue.find((i) => i.id === msgId || i.id === cleanId);
+      if (queuedEntry) {
+        const rawUrl = `/api/whatsapp/media-raw/${encodeURIComponent(
+          paths.companyId
+        )}/${encodeURIComponent(cleanId)}`;
+        if (!queuedEntry.mediaUrl) {
+          queuedEntry.mediaUrl = rawUrl;
+          queuedEntry.queuedAt = getNextQueuedAt();
+          schedulePersistContacts();
+        }
+      }
+      return { mediaUrl: dataUrl, fileName: summary.fileName, type: summary.type };
+    } catch {
+      return null;
+    } finally {
+      inFlightMediaDownloads.delete(cleanId);
+    }
+  })();
+
+  inFlightMediaDownloads.set(cleanId, promise);
+  return promise;
 }
 
 async function processAndQueueMessage(
@@ -1729,28 +1897,50 @@ async function processAndQueueMessage(
   }
 
   // Always persist raw media descriptor even before attempting download (and for fromMe messages too)
-  const mediaDesc = await saveRawMediaDescriptor(msgId, msg);
+  const mediaInfo = extractMediaDescriptorFromMessage(msg);
+  if (mediaInfo) {
+    void saveRawMediaDescriptor(msgId, msg).catch(() => {});
+  }
 
   if (msg.key?.fromMe) {
-    // If an outbound media message came from the phone/history sync and isn't cached yet, cache it silently
-    if (mediaDesc && !mediaDataUrlStore.has(msgId)) {
-      const outDetails = await extractMessageDetails(msg, socket);
-      if (outDetails.mediaUrl) {
-        await saveMessageMedia(msgId, outDetails.mediaUrl, outDetails.fileName, outDetails.type);
-      }
+    // If an outbound media message came from the phone/history sync and isn't cached yet, cache it silently in background
+    if (mediaInfo && !mediaDataUrlStore.has(msgId)) {
+      void startBackgroundMediaDownload(msgId, msg, mediaInfo, socket);
     }
     return;
   }
 
-  const details = await extractMessageDetails(msg, socket);
-  if (!details.text) return;
-
+  let details: {
+    type: 'text' | 'image' | 'video' | 'audio' | 'pdf';
+    text: string;
+    mediaUrl?: string;
+    duration?: string;
+    fileName?: string;
+  };
   let queuedMediaUrl: string | undefined;
-  if (details.mediaUrl) {
-    await saveMessageMedia(msgId, details.mediaUrl, details.fileName, details.type);
+
+  if (mediaInfo) {
+    const summary = buildMediaSummaryFromDescriptor(mediaInfo);
+    const dlPromise = startBackgroundMediaDownload(msgId, msg, mediaInfo, socket);
+    // Give the fast direct download up to 4.5s so normal photos/PDFs arrive already cached;
+    // if CDN is slow or needs reupload, NEVER block the message — queue immediately and let media-raw await dlPromise!
+    await Promise.race([
+      dlPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, isHistorySync ? 1200 : 4500)),
+    ]);
     queuedMediaUrl = `/api/whatsapp/media-raw/${encodeURIComponent(
       paths.companyId
     )}/${encodeURIComponent(msgId)}`;
+    details = {
+      type: summary.type,
+      text: summary.text,
+      duration: summary.duration,
+      fileName: summary.fileName,
+      mediaUrl: queuedMediaUrl,
+    };
+  } else {
+    details = await extractMessageDetails(msg, socket);
+    if (!details.text) return;
   }
 
   const displayName =
@@ -1782,7 +1972,7 @@ async function processAndQueueMessage(
     duration: details.duration,
     fileName: details.fileName,
     timestamp: msgTimestamp,
-    queuedAt: isHistorySync ? msgTimestamp : Date.now(),
+    queuedAt: isHistorySync ? msgTimestamp : getNextQueuedAt(),
   };
 
   const existingInQueue = incomingQueue.find((i) => i.id === item.id);
@@ -1795,7 +1985,7 @@ async function processAndQueueMessage(
   } else if (!existingInQueue.mediaUrl && item.mediaUrl) {
     existingInQueue.mediaUrl = item.mediaUrl;
     existingInQueue.fileName = item.fileName || existingInQueue.fileName;
-    existingInQueue.queuedAt = Date.now();
+    existingInQueue.queuedAt = getNextQueuedAt();
     schedulePersistContacts();
   }
   if (!isHistorySync) {
@@ -2026,106 +2216,45 @@ async function extractMessageDetails(
   const message = unwrapBaileysMessageContent(msg?.message);
   if (!message) return { type: 'text', text: '' };
 
-  if (typeof message.conversation === 'string') {
+  // ALWAYS check media BEFORE conversation/extendedText so an empty protobuf `conversation: ""` never drops photos/PDFs!
+  const info = extractMediaDescriptorFromMessage(msg);
+  if (info) {
+    const summary = buildMediaSummaryFromDescriptor(info);
+    let mediaUrl: string | undefined;
+    try {
+      const buffer = await downloadMediaBufferResilient(
+        msg,
+        info.unwrappedMessage,
+        info.mediaObj,
+        info.mediaType,
+        sockInstance
+      );
+      mediaUrl = `data:${info.mimetype};base64,${buffer.toString('base64')}`;
+    } catch {
+      // Error already logged inside downloadMediaBufferResilient
+    }
+    return {
+      ...summary,
+      mediaUrl,
+    };
+  }
+
+  if (typeof message.conversation === 'string' && message.conversation.trim()) {
     return { type: 'text', text: message.conversation };
   }
   const ext = message.extendedTextMessage as { text?: string } | undefined;
-  if (ext?.text) {
+  if (ext?.text && ext.text.trim()) {
     return { type: 'text', text: ext.text };
   }
-
-  const info = extractMediaDescriptorFromMessage(msg);
-  if (!info) return { type: 'text', text: '' };
-
-  let mediaUrl: string | undefined;
-  try {
-    const buffer = await downloadMediaBufferResilient(
-      msg,
-      info.unwrappedMessage,
-      info.mediaObj,
-      info.mediaType,
-      sockInstance
-    );
-    mediaUrl = `data:${info.mimetype};base64,${buffer.toString('base64')}`;
-  } catch {
-    // Error already logged inside downloadMediaBufferResilient
+  if (message.contactMessage?.displayName) {
+    return { type: 'text', text: `[Contato] ${message.contactMessage.displayName}` };
   }
-
-  if (info.isSticker) {
-    return {
-      type: 'image',
-      text: '[Figurinha recebida]',
-      mediaUrl,
-      fileName: 'figurinha.webp',
-    };
+  if (message.locationMessage) {
+    const loc = message.locationMessage;
+    const locLabel = loc.name || loc.address || `${loc.degreesLatitude}, ${loc.degreesLongitude}`;
+    return { type: 'text', text: `[Localização] ${locLabel}` };
   }
-
-  if (info.mediaType === 'image') {
-    return {
-      type: 'image',
-      text: info.caption ? `[Imagem] ${info.caption}` : '[Imagem recebida]',
-      mediaUrl,
-    };
-  }
-
-  if (info.mediaType === 'video' || info.mediaType === 'ptv') {
-    const secs = info.seconds;
-    const duration = secs
-      ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`
-      : undefined;
-    return {
-      type: 'video',
-      text: info.caption ? `[Vídeo] ${info.caption}` : '[Vídeo recebido]',
-      mediaUrl,
-      duration,
-    };
-  }
-
-  if (info.mediaType === 'audio') {
-    const secs = info.seconds;
-    const duration = secs
-      ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`
-      : '0:05';
-    return {
-      type: 'audio',
-      text: '[Áudio recebido]',
-      mediaUrl,
-      duration,
-    };
-  }
-
-  // Document (pdf, image doc, video doc, audio doc, spreadsheet, etc.)
-  const fileName = info.fileName || 'documento.pdf';
-  if (info.crmType === 'image') {
-    return {
-      type: 'image',
-      text: info.caption ? `[Imagem] ${info.caption}` : `[Imagem] ${fileName}`,
-      mediaUrl,
-      fileName,
-    };
-  }
-  if (info.crmType === 'video') {
-    return {
-      type: 'video',
-      text: info.caption ? `[Vídeo] ${info.caption}` : `[Vídeo] ${fileName}`,
-      mediaUrl,
-      fileName,
-    };
-  }
-  if (info.crmType === 'audio') {
-    return {
-      type: 'audio',
-      text: `[Áudio] ${fileName}`,
-      mediaUrl,
-      fileName,
-    };
-  }
-  return {
-    type: 'pdf',
-    text: `[Arquivo] ${fileName}`,
-    mediaUrl,
-    fileName,
-  };
+  return { type: 'text', text: '' };
 }
 
 async function getOrDownloadMessageMedia(
@@ -2141,8 +2270,24 @@ async function getOrDownloadMessageMedia(
   if (!cleanId && !exactId) return null;
 
   const candidateIds = Array.from(new Set([exactId, cleanId, rawMsgId].filter(Boolean)));
-  // Strict multi-tenant isolation: ONLY look up media belonging to THIS company
-  const candidateCompanyIds = [paths.companyId];
+  // Strict multi-tenant isolation:
+  // - LAEMA and all normal client companies ONLY look up media belonging to their own companyId.
+  // - LS Guarato LTDA ('ls_guarato') may also read its own historical pre-migration keys ('dedetimax' / legacy 'laema') by exact WhatsApp msgId.
+  const candidateCompanyIds =
+    paths.companyId === LS_GUARATO_COMPANY_ID
+      ? [LS_GUARATO_COMPANY_ID, 'dedetimax', DEFAULT_COMPANY_ID]
+      : [paths.companyId];
+
+  // 0. If a background download is already in progress for this message, await it first
+  for (const cid of candidateIds) {
+    const pending = inFlightMediaDownloads.get(cid);
+    if (pending) {
+      const done = await pending.catch(() => null);
+      if (done?.mediaUrl && done.mediaUrl.startsWith('data:')) {
+        return done;
+      }
+    }
+  }
 
   // 1. Check in-memory mediaDataUrlStore
   for (const cid of candidateIds) {
@@ -2624,10 +2769,14 @@ async function startBaileysSession(forceFresh = false): Promise<void> {
       }
     });
 
-    socket.ev.on('messages.upsert', async ({ messages, type }) => {
-      const isHist = type !== 'notify';
+    socket.ev.on('messages.upsert', async ({ messages }) => {
+      // Treat ALL messages.upsert events ('notify' and 'append') as live arrivals so monotonic queuedAt never gets skipped by `since` polling
       for (const msg of messages) {
-        await processAndQueueMessage(msg, socket, isHist);
+        try {
+          await processAndQueueMessage(msg, socket, false);
+        } catch (err) {
+          console.error(`[Baileys][${paths.companyId}] Error processing incoming message:`, err);
+        }
       }
     });
   } catch (err) {
@@ -3581,25 +3730,17 @@ async function bootstrap(): Promise<void> {
           .json({ error: 'WhatsApp não está conectado no momento.' });
       }
       try {
-        if (typeof tenant.sock.resyncAppState === 'function') {
-          await tenant.sock.resyncAppState(
-            [
-              'critical_block',
-              'critical_unblock_low',
-              'regular_high',
-              'regular_low',
-              'regular',
-            ],
-            true
-          ).catch(() => {});
-        }
-        await tenant.triggerAppStateContactSync(tenant.sock, true);
-        await new Promise((resolve) => setTimeout(resolve, 2000));
+        await Promise.race([
+          tenant.triggerAppStateContactSync(tenant.sock, true),
+          new Promise<void>((resolve) => setTimeout(resolve, 9000)),
+        ]);
+        await new Promise((resolve) => setTimeout(resolve, 1200));
         const contacts = tenant.getSortedContactsList('', 600);
         tenant.state.lastSync = tenant.formatNowBr();
         res.json({
           ok: true,
           totalContacts: contacts.length,
+          queuedMessages: tenant.incomingQueue.length,
           message: 'Conversas e histórico antigos sincronizados com sucesso!',
         });
       } catch (err: any) {
@@ -3766,8 +3907,8 @@ async function bootstrap(): Promise<void> {
           const commaIdx = rawMediaUrl.indexOf(',');
           const headerPart = commaIdx >= 0 ? rawMediaUrl.slice(0, commaIdx) : '';
           const base64Part = commaIdx >= 0 ? rawMediaUrl.slice(commaIdx + 1) : '';
-          const mimeMatch = headerPart.match(/^data:([^;]+);base64$/i);
-          const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
+          const mimeMatch = headerPart.match(/^data:([^;,]+)/i);
+          const mime = mimeMatch ? mimeMatch[1].trim() : 'application/octet-stream';
           const buffer = Buffer.from(base64Part, 'base64');
 
           if (rawMediaType === 'image' || mime.startsWith('image/')) {

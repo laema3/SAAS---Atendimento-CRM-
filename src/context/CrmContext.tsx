@@ -3672,7 +3672,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           error: res.error || 'Erro ao sincronizar conversas antigas.',
         };
       }
-      await syncContactsFromWhatsApp(true);
+      // Reset incoming cursor so the next poll pulls all queued historical messages/attachments into the inbox
+      lastIncomingTsRef.current = 0;
+      seenIncomingIdsRef.current.clear();
+      await syncContactsFromWhatsApp(false);
       return { ok: true, total: res.totalContacts };
     } catch (err: any) {
       return {

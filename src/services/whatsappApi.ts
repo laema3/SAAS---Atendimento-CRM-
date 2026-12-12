@@ -378,28 +378,43 @@ export async function syncOldWhatsAppChats(): Promise<{
   message?: string;
   error?: string;
 }> {
-  const res = await fetch(withCompanyQuery('/api/whatsapp/sync-chats'), {
-    method: 'POST',
-    headers: getHeaders(true),
-    body: JSON.stringify({ companyId: activeWhatsAppCompanyId }),
-  });
-  const data = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    totalContacts?: number;
-    message?: string;
-    error?: string;
-  };
-  if (!res.ok) {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 20_000);
+  try {
+    const res = await fetch(withCompanyQuery('/api/whatsapp/sync-chats'), {
+      method: 'POST',
+      headers: getHeaders(true),
+      body: JSON.stringify({ companyId: activeWhatsAppCompanyId }),
+      signal: controller.signal,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      totalContacts?: number;
+      message?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data.error || 'Não foi possível sincronizar as conversas antigas.',
+      };
+    }
+    return {
+      ok: true,
+      totalContacts: data.totalContacts,
+      message: data.message || 'Conversas sincronizadas com sucesso!',
+    };
+  } catch (err: any) {
     return {
       ok: false,
-      error: data.error || 'Não foi possível sincronizar as conversas antigas.',
+      error:
+        err?.name === 'AbortError'
+          ? 'Tempo limite excedido ao sincronizar com o WhatsApp. Tente novamente em instantes.'
+          : 'Não foi possível sincronizar as conversas antigas.',
     };
+  } finally {
+    window.clearTimeout(timeoutId);
   }
-  return {
-    ok: true,
-    totalContacts: data.totalContacts,
-    message: data.message || 'Conversas sincronizadas com sucesso!',
-  };
 }
 
 export async function restartWhatsAppSession(): Promise<BaileysStatusResponse> {
