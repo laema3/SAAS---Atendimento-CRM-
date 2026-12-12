@@ -42,6 +42,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
     syncActiveCompanyToCloud,
     cloudSyncStatus,
     saasCompanies,
+    saasSegments,
     isSuperAdmin,
   } = useCrm();
 
@@ -1400,7 +1401,10 @@ export const SetoresUsuariosScreen: React.FC = () => {
                                   {comp.name}
                                 </div>
                                 <div className="text-[10px] text-slate-500 truncate">
-                                  {comp.cnpj || comp.niche || 'Empresa SaaS'}
+                                  {comp.cnpj ||
+                                    saasSegments.find((s) => s.id === comp.niche)?.label ||
+                                    comp.niche ||
+                                    'Empresa SaaS'}
                                 </div>
                               </div>
                               <Lock

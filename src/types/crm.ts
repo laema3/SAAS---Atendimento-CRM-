@@ -37,6 +37,22 @@ export interface SaasSegmentItem {
   hasScheduling?: boolean;
 }
 
+export const DEFAULT_SAAS_SEGMENTS: SaasSegmentItem[] = [
+  { id: 'clinica_estetica', label: 'Clínica de Estética', hasScheduling: true },
+  { id: 'academia', label: 'Academia / Studio', hasScheduling: true },
+  { id: 'salao_beleza', label: 'Salão de Beleza', hasScheduling: true },
+  { id: 'barbearia', label: 'Barbearia', hasScheduling: true },
+  {
+    id: 'profissionais_agendamento',
+    label: 'Profissionais / Consultório (Com Agendamento)',
+    hasScheduling: true,
+  },
+  { id: 'controle_de_pragas', label: 'Controle de Pragas / Serviços', hasScheduling: false },
+  { id: 'madeireira', label: 'Madeireira / Materiais', hasScheduling: false },
+  { id: 'supermercado', label: 'Supermercado / Varejo', hasScheduling: false },
+  { id: 'outro', label: 'Outro Segmento / Geral', hasScheduling: false },
+];
+
 export interface TeamUser {
   id: string;
   name: string;

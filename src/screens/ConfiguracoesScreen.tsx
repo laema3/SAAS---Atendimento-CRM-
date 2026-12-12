@@ -95,6 +95,9 @@ export const ConfiguracoesScreen: React.FC = () => {
     exportBackupJson,
     importBackupJson,
     syncActiveCompanyToCloud,
+    saasSegments,
+    refreshSaasSegments,
+    refreshSaasCompanies,
   } = useCrm();
 
   const isMaster = activeUser.role === 'master';
@@ -215,6 +218,10 @@ export const ConfiguracoesScreen: React.FC = () => {
   const [compCnpj, setCompCnpj] = useState(activeCompany.cnpj);
   const [compLogoUrl, setCompLogoUrl] = useState(activeCompany.logoUrl || '');
   const [compNiche, setCompNiche] = useState<CompanyNiche>(activeCompany.niche);
+
+  useEffect(() => {
+    void refreshSaasSegments();
+  }, []);
 
   useEffect(() => {
     setCompName(activeCompany.name);
@@ -558,13 +565,41 @@ export const ConfiguracoesScreen: React.FC = () => {
     const nextName = compName.trim() || activeCompany.name;
     const nextCnpj = compCnpj.trim();
     const nextLogo = compLogoUrl.trim();
-    updateActiveCompany((comp) => ({
-      ...comp,
-      name: nextName,
-      cnpj: nextCnpj,
-      logoUrl: nextLogo,
-      niche: compNiche,
-    }));
+    const nicheChanged = compNiche !== activeCompany.niche;
+    const matchedSeg = saasSegments.find((s) => s.id === compNiche);
+
+    updateActiveCompany((comp) => {
+      const nextHasScheduling =
+        nicheChanged && matchedSeg && typeof matchedSeg.hasScheduling === 'boolean'
+          ? matchedSeg.hasScheduling
+          : comp.hasScheduling;
+
+      const baseDisabled = Array.isArray(comp.disabledSections)
+        ? comp.disabledSections.filter((s) => s !== 'agendamentos')
+        : comp.id === 'laema'
+        ? []
+        : (['redes_sociais'] as SectionId[]);
+      const nextDisabled: SectionId[] = nextHasScheduling
+        ? baseDisabled
+        : Array.from(new Set([...baseDisabled, 'agendamentos' as SectionId]));
+
+      return {
+        ...comp,
+        name: nextName,
+        cnpj: nextCnpj,
+        logoUrl: nextLogo,
+        niche: compNiche,
+        hasScheduling: nextHasScheduling,
+        schedulingConfig: comp.schedulingConfig
+          ? { ...comp.schedulingConfig, enabled: Boolean(nextHasScheduling) }
+          : comp.schedulingConfig,
+        disabledSections:
+          nicheChanged && matchedSeg && typeof matchedSeg.hasScheduling === 'boolean'
+            ? nextDisabled
+            : comp.disabledSections,
+      };
+    });
+    void refreshSaasCompanies();
     logAudit('Atualizou dados cadastrais e logo da empresa', nextName);
     showToast('Dados da empresa e logomarca salvos com sucesso!', 'success');
   };
@@ -1181,10 +1216,15 @@ export const ConfiguracoesScreen: React.FC = () => {
                   onChange={(e) => setCompNiche(e.target.value as CompanyNiche)}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
                 >
-                  <option value="controle_de_pragas">Controle de pragas</option>
-                  <option value="madeireira">Madeireira</option>
-                  <option value="supermercado">Supermercado</option>
-                  <option value="outro">Outro</option>
+                  {saasSegments.map((seg) => (
+                    <option key={seg.id} value={seg.id}>
+                      {seg.label}
+                      {seg.hasScheduling ? ' • (Com Agendamento)' : ''}
+                    </option>
+                  ))}
+                  {!saasSegments.some((s) => s.id === compNiche) && compNiche && (
+                    <option value={compNiche}>{compNiche}</option>
+                  )}
                 </select>
               </div>
               <button

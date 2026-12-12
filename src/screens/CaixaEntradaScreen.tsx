@@ -129,6 +129,7 @@ export const CaixaEntradaScreen: React.FC = () => {
     addNotification,
     scheduleFollowUpOnServer,
     logAudit,
+    saasSegments,
     showToast,
   } = useCrm();
 
@@ -693,9 +694,12 @@ export const CaixaEntradaScreen: React.FC = () => {
   const prevMobileViewRef = useRef<'list' | 'chat'>(mobileView);
   const convOpenedAtRef = useRef<number>(0);
 
+  const matchedSegLabel =
+    saasSegments.find((s) => s.id === activeCompany.niche)?.label ||
+    activeCompany.niche;
   const nicheMeta = NICHE_META[activeCompany.niche] || {
     ...NICHE_META.outro,
-    label: activeCompany.niche || NICHE_META.outro.label,
+    label: matchedSegLabel || NICHE_META.outro.label,
   };
 
   const contactsIndex = useMemo(() => {

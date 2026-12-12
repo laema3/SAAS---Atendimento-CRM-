@@ -16,6 +16,7 @@ export const ContatosScreen: React.FC = () => {
     clearAndResyncContacts,
     syncOldConversations,
     waContactsCount,
+    saasSegments,
     showToast,
   } = useCrm();
 
@@ -57,9 +58,12 @@ export const ContatosScreen: React.FC = () => {
   const [selectedTag, setSelectedTag] = useState(activeCompany.tags[0]?.name || '');
   const [assigneeId, setAssigneeId] = useState(activeUser.id);
 
+  const matchedSegLabel =
+    saasSegments.find((s) => s.id === activeCompany.niche)?.label ||
+    activeCompany.niche;
   const nicheMeta = NICHE_META[activeCompany.niche] || {
     ...NICHE_META.outro,
-    label: activeCompany.niche || NICHE_META.outro.label,
+    label: matchedSegLabel || NICHE_META.outro.label,
   };
 
   const filteredContacts = useMemo(() => {

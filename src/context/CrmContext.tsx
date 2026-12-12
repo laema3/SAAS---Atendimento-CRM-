@@ -40,6 +40,7 @@ import {
   SaasCompanyStatus,
   SaasCompanySummary,
   SaasPlanId,
+  SaasSegmentItem,
   Sector,
   SectionId,
   TeamUser,
@@ -49,6 +50,7 @@ import {
   DEFAULT_MASTER_SECTIONS,
   DEFAULT_ADMIN_SECTIONS,
   DEFAULT_ATENDENTE_SECTIONS,
+  DEFAULT_SAAS_SEGMENTS,
   isSectionAllowedForUser,
 } from '../types/crm';
 import {
@@ -282,6 +284,9 @@ interface CrmContextValue {
   isSuperAdmin: boolean;
   saasCompanies: SaasCompanySummary[];
   refreshSaasCompanies: () => Promise<void>;
+  saasSegments: SaasSegmentItem[];
+  setSaasSegments: React.Dispatch<React.SetStateAction<SaasSegmentItem[]>>;
+  refreshSaasSegments: () => Promise<void>;
   saveSaasCompany: (payload: {
     id?: string;
     name: string;
@@ -1077,6 +1082,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [isSuperAdmin, setIsSuperAdmin] = useState<boolean>(false);
   const [saasCompanies, setSaasCompanies] = useState<SaasCompanySummary[]>([]);
+  const [saasSegments, setSaasSegments] = useState<SaasSegmentItem[]>(DEFAULT_SAAS_SEGMENTS);
   const [homeSession, setHomeSession] = useState<HomeModuleSession | null>(null);
   const [unlockedProtectedSections, setUnlockedProtectedSections] = useState<SectionId[]>([]);
   const [activeSectorId, setActiveSectorId] = useState<string>('');
@@ -1085,6 +1091,22 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     setActiveWhatsAppCompanyId(activeCompany.id || 'laema');
   }, [activeCompany.id]);
+
+  const refreshSaasSegments = async (): Promise<void> => {
+    try {
+      const res = await fetch('/api/saas/segments', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        ok?: boolean;
+        segments?: SaasSegmentItem[];
+      };
+      if (Array.isArray(data.segments) && data.segments.length > 0) {
+        setSaasSegments(data.segments);
+      }
+    } catch {
+      // Ignore transient fetch error
+    }
+  };
 
   const refreshSaasCompanies = async (): Promise<void> => {
     try {
@@ -1104,6 +1126,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   useEffect(() => {
     void refreshSaasCompanies();
+    void refreshSaasSegments();
   }, []);
 
   const switchActiveCompanyById = async (targetCompanyId: string): Promise<boolean> => {
@@ -1298,6 +1321,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setActiveSectionState('painel');
       }
       void refreshSaasCompanies();
+      void refreshSaasSegments();
       showToast(`Acesso autorizado ao módulo: ${targetWorkspace.name}`, 'success');
       return { ok: true };
     } catch {
@@ -1451,6 +1475,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setIsAuthenticated(true);
         setSelectedConversationId(targetWorkspace.conversations[0]?.id ?? null);
         void refreshSaasCompanies();
+        void refreshSaasSegments();
         showToast(
           `Bem-vindo, ${loggedUser.name}! (${targetWorkspace.name})`,
           'success'
@@ -1505,6 +1530,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
         setIsAuthenticated(true);
         void refreshSaasCompanies();
+        void refreshSaasSegments();
         showToast(`Bem-vindo, ${found.name}! (${activeCompany.name})`, 'success');
         return { ok: true, companyName: activeCompany.name };
       }
@@ -1550,6 +1576,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
         setIsAuthenticated(true);
         void refreshSaasCompanies();
+        void refreshSaasSegments();
         showToast(`Bem-vindo, ${found.name}!`, 'success');
         return true;
       }
@@ -1598,6 +1625,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       }
       await refreshSaasCompanies();
+      if (Array.isArray(data.segments) && data.segments.length > 0) {
+        setSaasSegments(data.segments);
+      } else {
+        await refreshSaasSegments();
+      }
       if (data.workspace && data.company?.id === activeCompanyRef.current.id) {
         const upgraded = upgradeToLSGuaratoWorkspace(data.workspace);
         lastSavedConfigJsonRef.current = JSON.stringify(extractCompanyConfig(upgraded));
@@ -4908,6 +4940,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         isSuperAdmin,
         saasCompanies,
         refreshSaasCompanies,
+        saasSegments,
+        setSaasSegments,
+        refreshSaasSegments,
         saveSaasCompany,
         toggleSaasCompanyStatus,
         deleteSaasCompany,
