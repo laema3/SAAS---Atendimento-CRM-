@@ -205,10 +205,13 @@ export const getMenuSectionLabel = (
 };
 
 export const isSectionEnabledForCompany = (
-  company?: { disabledSections?: SectionId[]; hasScheduling?: boolean } | null,
+  company?: { id?: string; disabledSections?: SectionId[]; hasScheduling?: boolean } | null,
   sectionId?: SectionId | null
 ): boolean => {
   if (!sectionId) return false;
+  if (sectionId === 'redes_sociais' && company?.id && company.id !== 'laema') {
+    return false;
+  }
   if (PROTECTED_MENU_SECTIONS.includes(sectionId)) return true;
   if (sectionId === 'agendamentos' && company?.hasScheduling === false) {
     return false;

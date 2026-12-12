@@ -18,7 +18,7 @@ import { RelatoriosScreen } from './screens/RelatoriosScreen';
 import { SetoresUsuariosScreen } from './screens/SetoresUsuariosScreen';
 
 const ActiveScreenRouter: React.FC = () => {
-  const { activeSection } = useCrm();
+  const { activeSection, activeCompany, isSuperAdmin } = useCrm();
 
   switch (activeSection) {
     case 'painel':
@@ -44,7 +44,11 @@ const ActiveScreenRouter: React.FC = () => {
     case 'whatsapp':
       return <ConexaoWhatsAppScreen />;
     case 'redes_sociais':
-      return <RedesSociaisScreen />;
+      return activeCompany.id === 'laema' && isSuperAdmin ? (
+        <RedesSociaisScreen />
+      ) : (
+        <PainelScreen />
+      );
     case 'configuracoes':
       return <ConfiguracoesScreen />;
     default:

@@ -224,8 +224,8 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const visibleNavItems = useMemo(() => {
     return NAV_ITEMS.filter((item) => {
-      if (item.id === 'redes_sociais' && isSuperAdmin) {
-        return true;
+      if (item.id === 'redes_sociais') {
+        return activeCompany.id === 'laema' && isSuperAdmin;
       }
       return (
         isSectionEnabledForCompany(activeCompany, item.id) &&
