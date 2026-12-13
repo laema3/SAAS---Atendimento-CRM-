@@ -57,6 +57,7 @@ import {
   getLocalIsoDate,
   getTimeWithOffset,
   interpolateTemplate,
+  isConversationVisibleToUser,
   maskPhoneForRole,
   parseMessageTimestampMs,
 } from '../utils/crmHelpers';
@@ -797,18 +798,22 @@ export const CaixaEntradaScreen: React.FC = () => {
     [activeCompany.sectors, activeSectorId]
   );
 
-  // Filter inbox conversations by the currently active attendance module (sector)
+  // Filter inbox conversations by active module (sector) & claimed exclusivity (Master always sees all)
   const permittedConversations = useMemo(() => {
-    if (!activeSectorId || activeSectorId === 'todos') {
-      return activeCompany.conversations;
-    }
-    const defaultSectorId = activeCompany.sectors[0]?.id;
-    return activeCompany.conversations.filter(
-      (conv) =>
-        conv.sectorId === activeSectorId ||
-        (!conv.sectorId && activeSectorId === defaultSectorId)
+    return activeCompany.conversations.filter((conv) =>
+      isConversationVisibleToUser(
+        conv,
+        activeUser,
+        activeSectorId,
+        activeCompany.sectors
+      )
     );
-  }, [activeCompany.conversations, activeCompany.sectors, activeSectorId]);
+  }, [
+    activeCompany.conversations,
+    activeCompany.sectors,
+    activeSectorId,
+    activeUser,
+  ]);
 
   const filteredConversations = useMemo(() => {
     const matched = permittedConversations.filter((conv) => {
@@ -1683,6 +1688,10 @@ export const CaixaEntradaScreen: React.FC = () => {
           sectorId: resolvedSectorId,
           event: 'transfer',
           serviceHint: transferNote.trim() || activeConversation.lastMessage,
+          extraTextHints: activeConversation.messages
+            .filter((m) => m.sender === 'client')
+            .slice(-5)
+            .map((m) => m.text),
         }),
         pendingTransferAlert: {
           userId: transferAssigneeId || '',
@@ -1736,6 +1745,15 @@ export const CaixaEntradaScreen: React.FC = () => {
     );
     setTransferNote('');
     setTransferOpen(false);
+    if (
+      activeUser.role !== 'master' &&
+      (transferAssigneeId !== activeUser.id ||
+        (activeSectorId &&
+          activeSectorId !== 'todos' &&
+          resolvedSectorId !== activeSectorId))
+    ) {
+      setSelectedConversationId('');
+    }
     showToast(`Conversa transferida para ${targetSector?.name} (${agentLabel}).`, 'success');
   };
 
@@ -1885,6 +1903,8 @@ export const CaixaEntradaScreen: React.FC = () => {
             contactName: activeContact.name,
             sectorId: activeConversation.sectorId,
             event: 'finish',
+            targetStageId: chosen.targetStageId,
+            serviceHint: trimmedNote || activeConversation.lastMessage,
           })
         : comp.deals,
       conversations: comp.conversations.map((c) =>
@@ -2015,6 +2035,10 @@ export const CaixaEntradaScreen: React.FC = () => {
         sectorId: activeConversation.sectorId,
         event: 'claim',
         serviceHint: activeConversation.lastMessage,
+        extraTextHints: activeConversation.messages
+          .filter((m) => m.sender === 'client')
+          .slice(-5)
+          .map((m) => m.text),
       }),
       conversations: comp.conversations.map((c) =>
         c.id === activeConversation.id
@@ -2318,7 +2342,8 @@ export const CaixaEntradaScreen: React.FC = () => {
                     ? 'Todos os módulos'
                     : activeModuleObj?.name || userSectors[0]?.name}
                 </span>
-                {activeSectorId &&
+                {activeUser.role === 'master' &&
+                  activeSectorId &&
                   activeSectorId !== 'todos' &&
                   activeCompany.conversations.length > permittedConversations.length && (
                     <span
@@ -2485,6 +2510,25 @@ export const CaixaEntradaScreen: React.FC = () => {
                       {displayLastMessage}
                     </div>
                     <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                      {conv.status !== 'finalizada' &&
+                        conv.claimedByAssignee &&
+                        conv.assigneeId && (
+                          <span
+                            className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                              conv.assigneeId === activeUser.id
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                            }`}
+                          >
+                            <UserCheck className="w-2.5 h-2.5" />
+                            {conv.assigneeId === activeUser.id
+                              ? 'Com você'
+                              : `Assumida: ${
+                                  activeCompany.users.find((u) => u.id === conv.assigneeId)
+                                    ?.name || 'Atendente'
+                                }`}
+                          </span>
+                        )}
                       {conv.aiTriageStatus === 'ativo' && (
                         <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-violet-100 text-violet-800 border border-violet-200">
                           <Sparkles className="w-2.5 h-2.5" />
@@ -2578,6 +2622,22 @@ export const CaixaEntradaScreen: React.FC = () => {
                     </h2>
                     <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
                       <span>Setor {activeSector?.name || 'Comercial'}</span>
+                      {activeConversation.status !== 'finalizada' &&
+                        activeConversation.claimedByAssignee &&
+                        activeConversation.assigneeId && (
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                              activeConversation.assigneeId === activeUser.id
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                            }`}
+                          >
+                            <UserCheck className="w-2.5 h-2.5" />
+                            {activeConversation.assigneeId === activeUser.id
+                              ? 'Atendido por você'
+                              : `Assumida por ${activeAssignee?.name || 'Outro atendente'}`}
+                          </span>
+                        )}
                       {activeConversation.aiTriageStatus === 'ativo' && (
                         <span
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-violet-100 text-violet-800 border border-violet-200"

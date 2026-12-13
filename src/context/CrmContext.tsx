@@ -68,6 +68,7 @@ import {
   formatDateTimeNow,
   getConversationLatestTimestampMs,
   interpolateTemplate,
+  isConversationVisibleToUser,
   parseDueDateTimeMs,
   parseMessageTimestampMs,
   playNotificationChime,
@@ -2889,6 +2890,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   }, [activeCompany, activeUserId, isSuperAdmin, homeSession]);
 
+  const activeUserRef = useRef<TeamUser>(activeUser);
+  activeUserRef.current = activeUser;
+  const activeSectorIdRef = useRef<string>(activeSectorId);
+  activeSectorIdRef.current = activeSectorId;
+
   // Keep homeSession linked modules and protected sections synced when editing active user in home company
   useEffect(() => {
     if (!homeSession || activeCompany.id !== homeSession.homeCompanyId) return;
@@ -3674,6 +3680,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                         sectorId: evConv.sectorId,
                         event: 'incoming',
                         serviceHint: ev.msg.text,
+                        extraTextHints: evConv.messages
+                          .filter((m) => m.sender === 'client')
+                          .slice(-5)
+                          .map((m) => m.text),
                         source: 'whatsapp',
                       });
                       workingComp = { ...workingComp, deals: nextDeals };
@@ -3697,21 +3707,37 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             // Notifications & chatbot auto-replies run ONLY for live real-time incoming messages (max 5 per tick)
             const liveEvents = preview.liveIncomingEvents.slice(-5);
             if (liveEvents.length > 0) {
-              setNotifications((prev) =>
-                [
-                  ...liveEvents.map((ev) => ({
-                    id: `notif-wa-${ev.msg.id}`,
-                    type: 'mensagem' as const,
-                    title: `WhatsApp de ${ev.msg.pushName || ev.msg.phone}`,
-                    description: ev.msg.text.slice(0, 90),
-                    time: ev.timeStr,
-                    read: false,
-                    targetSection: 'caixa' as const,
-                    targetId: ev.convId,
-                  })),
-                  ...prev,
-                ].slice(0, 20)
-              );
+              const notifiableEvents = liveEvents.filter((ev) => {
+                const evConv = preview.nextConversations.find(
+                  (c) =>
+                    c.id === ev.convId ||
+                    c.id === `conv-wa-${ev.deterministicKey}`
+                );
+                if (!evConv) return true;
+                return isConversationVisibleToUser(
+                  evConv,
+                  activeUserRef.current,
+                  activeSectorIdRef.current,
+                  currentComp.sectors
+                );
+              });
+              if (notifiableEvents.length > 0) {
+                setNotifications((prev) =>
+                  [
+                    ...notifiableEvents.map((ev) => ({
+                      id: `notif-wa-${ev.msg.id}`,
+                      type: 'mensagem' as const,
+                      title: `WhatsApp de ${ev.msg.pushName || ev.msg.phone}`,
+                      description: ev.msg.text.slice(0, 90),
+                      time: ev.timeStr,
+                      read: false,
+                      targetSection: 'caixa' as const,
+                      targetId: ev.convId,
+                    })),
+                    ...prev,
+                  ].slice(0, 20)
+                );
+              }
 
               const hoursEval = evaluateBusinessHours(currentComp.businessHours);
               const menuLines = currentComp.chatbot.options
@@ -3946,6 +3972,13 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                                     sectorId: aiRes.targetSectorId,
                                     event: 'ai_transfer',
                                     serviceHint: aiRes.reason || msg.text,
+                                    extraTextHints: [
+                                      aiRes.targetSectorName,
+                                      ...targetConvForDeal.messages
+                                        .filter((m) => m.sender === 'client')
+                                        .slice(-5)
+                                        .map((m) => m.text),
+                                    ],
                                     source: 'ia',
                                   })
                                 : comp.deals;

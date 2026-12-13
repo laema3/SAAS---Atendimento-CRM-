@@ -23,6 +23,7 @@ import { FunnelColumn, FunnelDeal, getMenuSectionLabel } from '../types/crm';
 import { formatBRL } from '../utils/crmHelpers';
 import {
   backfillAutomaticDealsFromConversations,
+  isSubjectSpecificColumn,
   resolveFunnelAutomationConfig,
 } from '../utils/funnelAutomation';
 
@@ -64,6 +65,8 @@ export const FunilVendasScreen: React.FC = () => {
   const [editingCol, setEditingCol] = useState<FunnelColumn | null>(null);
   const [colTitleInput, setColTitleInput] = useState('');
   const [colColorInput, setColColorInput] = useState('#6D28D9');
+  const [colKeywordsInput, setColKeywordsInput] = useState('');
+  const [colAutoMatchByTitle, setColAutoMatchByTitle] = useState(true);
 
   // Column Delete Confirmation Modal
   const [deletingCol, setDeletingCol] = useState<FunnelColumn | null>(null);
@@ -231,6 +234,8 @@ export const FunilVendasScreen: React.FC = () => {
     setEditingCol(null);
     setColTitleInput('');
     setColColorInput('#6D28D9');
+    setColKeywordsInput('');
+    setColAutoMatchByTitle(true);
     setColModalOpen(true);
   };
 
@@ -238,6 +243,8 @@ export const FunilVendasScreen: React.FC = () => {
     setEditingCol(col);
     setColTitleInput(col.title);
     setColColorInput(col.color || '#6D28D9');
+    setColKeywordsInput(Array.isArray(col.keywords) ? col.keywords.join(', ') : '');
+    setColAutoMatchByTitle(col.autoMatchByTitle !== false);
     setColModalOpen(true);
   };
 
@@ -245,13 +252,23 @@ export const FunilVendasScreen: React.FC = () => {
     e.preventDefault();
     const trimmed = colTitleInput.trim();
     if (!trimmed) return;
+    const parsedKeywords = colKeywordsInput
+      .split(/[,;\n]+/)
+      .map((k) => k.trim())
+      .filter(Boolean);
 
     if (editingCol) {
       updateActiveCompany((comp) => ({
         ...comp,
         funnelColumns: comp.funnelColumns.map((c) =>
           c.id === editingCol.id
-            ? { ...c, title: trimmed, color: colColorInput }
+            ? {
+                ...c,
+                title: trimmed,
+                color: colColorInput,
+                keywords: parsedKeywords,
+                autoMatchByTitle: colAutoMatchByTitle,
+              }
             : c
         ),
       }));
@@ -263,13 +280,46 @@ export const FunilVendasScreen: React.FC = () => {
         ...comp,
         funnelColumns: [
           ...comp.funnelColumns,
-          { id, title: trimmed, color: colColorInput },
+          {
+            id,
+            title: trimmed,
+            color: colColorInput,
+            keywords: parsedKeywords,
+            autoMatchByTitle: colAutoMatchByTitle,
+          },
         ],
       }));
       logAudit(`Criou aba "${trimmed}" em ${funnelDisplayName}`, activeCompany.name);
       showToast(`Aba "${trimmed}" criada com sucesso!`, 'success');
     }
     setColModalOpen(false);
+  };
+
+  const handleCreateDefaultFechamentoCol = () => {
+    const existingFech = activeCompany.funnelColumns.find((c) =>
+      /fechamento/i.test(c.title)
+    );
+    if (existingFech) {
+      updateActiveCompany((comp) => ({
+        ...comp,
+        settings: { ...comp.settings, funnelFinishStageId: existingFech.id },
+      }));
+      showToast(`Etapa de finalização vinculada a "${existingFech.title}".`, 'success');
+      return;
+    }
+    const newId = 'fechamento';
+    updateActiveCompany((comp) => ({
+      ...comp,
+      funnelColumns: [
+        ...comp.funnelColumns,
+        { id: newId, title: 'FECHAMENTO', color: '#059669' },
+      ],
+      settings: {
+        ...comp.settings,
+        funnelFinishStageId: newId,
+      },
+    }));
+    showToast('Aba "FECHAMENTO" criada e definida para encerramentos automáticos e manuais!', 'success');
   };
 
   const handleMoveColumn = (colIndex: number, direction: -1 | 1) => {
@@ -766,7 +816,7 @@ export const FunilVendasScreen: React.FC = () => {
 
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  Etapa ao finalizar
+                  Etapa ao finalizar (manual/auto)
                 </label>
                 <select
                   value={funnelCfg.finishStageId}
@@ -787,6 +837,17 @@ export const FunilVendasScreen: React.FC = () => {
                     </option>
                   ))}
                 </select>
+                {!activeCompany.funnelColumns.some((c) =>
+                  /fechamento/i.test(c.title)
+                ) && (
+                  <button
+                    type="button"
+                    onClick={handleCreateDefaultFechamentoCol}
+                    className="mt-1 text-[11px] font-semibold text-[#6D28D9] hover:underline"
+                  >
+                    + Criar aba &quot;FECHAMENTO&quot; automaticamente
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -883,8 +944,23 @@ export const FunilVendasScreen: React.FC = () => {
                 </div>
               </div>
 
-              <div className="px-3.5 pb-2 text-[11px] font-medium text-slate-500 tabular-nums">
-                {formatBRL(colTotal)}
+              <div className="px-3.5 pb-2 flex items-center justify-between gap-2 text-[11px] font-medium text-slate-500 tabular-nums">
+                <span>{formatBRL(colTotal)}</span>
+                {isSubjectSpecificColumn(col) && (
+                  <span
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-50 text-[#6D28D9] border border-purple-200 text-[10px] font-semibold truncate max-w-[165px]"
+                    title={
+                      col.keywords && col.keywords.length > 0
+                        ? `Transferência automática por assunto: ${col.keywords.join(', ')}`
+                        : `Transferência automática quando o assunto citar "${col.title}"`
+                    }
+                  >
+                    <Sparkles className="w-2.5 h-2.5 shrink-0" />
+                    {col.keywords && col.keywords.length > 0
+                      ? col.keywords.slice(0, 2).join(', ')
+                      : `Assunto: ${col.title}`}
+                  </span>
+                )}
               </div>
 
               {/* Cards */}
@@ -1072,6 +1148,27 @@ export const FunilVendasScreen: React.FC = () => {
                   placeholder="Ex.: Aguardando documentos, Apuração, Concluído..."
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:border-[#6D28D9]"
                 />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Assuntos / palavras-chave automáticas (opcional)
+                </label>
+                <input
+                  type="text"
+                  value={colKeywordsInput}
+                  onChange={(e) => setColKeywordsInput(e.target.value)}
+                  placeholder="Ex.: nota fiscal, nf-e, nfe, danfe (separe por vírgula)"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:outline-none focus:border-[#6D28D9]"
+                />
+                <label className="mt-2 flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={colAutoMatchByTitle}
+                    onChange={(e) => setColAutoMatchByTitle(e.target.checked)}
+                    className="rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                  />
+                  Transferir automaticamente também quando o assunto mencionar o nome da aba
+                </label>
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-2">

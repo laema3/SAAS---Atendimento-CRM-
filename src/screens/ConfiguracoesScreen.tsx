@@ -693,6 +693,24 @@ export const ConfiguracoesScreen: React.FC = () => {
     showToast('Motivo de fechamento removido.', 'info');
   };
 
+  const handleChangeClosingReasonStage = (id: string, targetStageId: string) => {
+    updateActiveCompany((comp) => {
+      const existing =
+        Array.isArray(comp.closingReasons) && comp.closingReasons.length > 0
+          ? comp.closingReasons
+          : DEFAULT_CLOSING_REASONS;
+      return {
+        ...comp,
+        closingReasons: existing.map((r) =>
+          r.id === id
+            ? { ...r, targetStageId: targetStageId || undefined }
+            : r
+        ),
+      };
+    });
+    showToast('Etapa de destino do motivo atualizada!', 'success');
+  };
+
   const handleAddQuickReply = (e: React.FormEvent) => {
     e.preventDefault();
     if (!qrShortcut.trim() || !qrContent.trim()) return;
@@ -2573,25 +2591,46 @@ export const ConfiguracoesScreen: React.FC = () => {
                 {currentClosingReasons.map((reason) => (
                   <div
                     key={reason.id}
-                    className="flex items-center justify-between px-3.5 py-2.5 rounded-lg border border-slate-200 bg-[#F4F6F8]"
+                    className="flex flex-col gap-2 px-3.5 py-2.5 rounded-lg border border-slate-200 bg-[#F4F6F8]"
                   >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span
-                        className="w-3 h-3 rounded-full shrink-0"
-                        style={{ backgroundColor: reason.color }}
-                      />
-                      <span className="text-xs font-semibold text-slate-800 truncate">
-                        {reason.label}
-                      </span>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className="w-3 h-3 rounded-full shrink-0"
+                          style={{ backgroundColor: reason.color }}
+                        />
+                        <span className="text-xs font-semibold text-slate-800 truncate">
+                          {reason.label}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveClosingReason(reason.id)}
+                        className="text-slate-400 hover:text-red-600 p-1 rounded shrink-0"
+                        title="Remover motivo"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveClosingReason(reason.id)}
-                      className="text-slate-400 hover:text-red-600 p-1 rounded"
-                      title="Remover motivo"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-slate-500 shrink-0">
+                        Mover no Kanban para:
+                      </span>
+                      <select
+                        value={reason.targetStageId || ''}
+                        onChange={(e) =>
+                          handleChangeClosingReasonStage(reason.id, e.target.value)
+                        }
+                        className="flex-1 min-w-0 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
+                      >
+                        <option value="">Padrão (FECHAMENTO / Etapa final)</option>
+                        {activeCompany.funnelColumns.map((col) => (
+                          <option key={col.id} value={col.id}>
+                            {col.title}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
                 ))}
               </div>

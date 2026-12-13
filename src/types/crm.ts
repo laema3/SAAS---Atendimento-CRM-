@@ -285,6 +285,7 @@ export interface ClosingReasonItem {
   id: string;
   label: string;
   color: string;
+  targetStageId?: string;
 }
 
 export const DEFAULT_CLOSING_REASONS: ClosingReasonItem[] = [
@@ -458,6 +459,8 @@ export interface FunnelColumn {
   id: string;
   title: string;
   color: string;
+  keywords?: string[];
+  autoMatchByTitle?: boolean;
 }
 
 export interface FunnelDeal {

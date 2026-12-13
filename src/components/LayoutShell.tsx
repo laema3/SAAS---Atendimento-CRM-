@@ -37,7 +37,10 @@ import {
   isSectionAllowedForUser,
   isSectionEnabledForCompany,
 } from '../types/crm';
-import { sortUsersAlphabetically } from '../utils/crmHelpers';
+import {
+  isConversationVisibleToUser,
+  sortUsersAlphabetically,
+} from '../utils/crmHelpers';
 
 export interface NavItemDef {
   id: SectionId;
@@ -220,18 +223,22 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     [activeSection]
   );
 
-  // Compute pending counters scoped to active attendance module
+  // Compute pending counters scoped to active attendance module & claimed visibility
   const visibleConversations = useMemo(() => {
-    if (!activeSectorId || activeSectorId === 'todos') {
-      return activeCompany.conversations;
-    }
-    const defaultSectorId = activeCompany.sectors[0]?.id;
-    return activeCompany.conversations.filter(
-      (c) =>
-        c.sectorId === activeSectorId ||
-        (!c.sectorId && activeSectorId === defaultSectorId)
+    return activeCompany.conversations.filter((c) =>
+      isConversationVisibleToUser(
+        c,
+        activeUser,
+        activeSectorId,
+        activeCompany.sectors
+      )
     );
-  }, [activeCompany.conversations, activeCompany.sectors, activeSectorId]);
+  }, [
+    activeCompany.conversations,
+    activeCompany.sectors,
+    activeSectorId,
+    activeUser,
+  ]);
 
   const activeSectorObj = useMemo(
     () => activeCompany.sectors.find((s) => s.id === activeSectorId) || null,

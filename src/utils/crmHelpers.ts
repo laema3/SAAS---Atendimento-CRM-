@@ -442,3 +442,39 @@ export function buildClosingClientMessage(
     .replace(/\{\{\s*empresa\s*\}\}/gi, empresaValue)
     .replace(/\{\{\s*motivo\s*\}\}/gi, motivoValue);
 }
+
+export function isConversationVisibleToUser(
+  conv: {
+    sectorId?: string;
+    status?: string;
+    claimedByAssignee?: boolean;
+    assigneeId?: string;
+  },
+  user: { id: string; role: string },
+  activeSectorId: string,
+  sectors: Array<{ id: string }>
+): boolean {
+  // 1. Module / sector scope
+  if (activeSectorId && activeSectorId !== 'todos') {
+    const defaultSectorId = sectors[0]?.id;
+    const matchesSector =
+      conv.sectorId === activeSectorId ||
+      (!conv.sectorId && activeSectorId === defaultSectorId);
+    if (!matchesSector) return false;
+  }
+
+  // 2. Claimed / specifically assigned conversation exclusivity:
+  // Once an attendant claims (or receives direct assignment of) an active conversation,
+  // only that attendant sees it — unless transferred or viewed by a Master user.
+  if (user.role !== 'master' && conv.status !== 'finalizada') {
+    if (
+      (conv.claimedByAssignee || Boolean(conv.assigneeId)) &&
+      conv.assigneeId !== user.id
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+

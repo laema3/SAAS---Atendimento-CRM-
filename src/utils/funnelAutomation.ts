@@ -1,4 +1,4 @@
-import { CompanyWorkspace, Contact, Conversation, FunnelDeal } from '../types/crm';
+import { CompanyWorkspace, Contact, Conversation, FunnelColumn, FunnelDeal } from '../types/crm';
 
 export interface ResolvedFunnelAutomationConfig {
   mode: 'automatica' | 'manual';
@@ -19,6 +19,99 @@ export type FunnelAutomationEvent =
   | 'finish'
   | 'reopen';
 
+const GENERIC_STAGE_TITLES = new Set([
+  'novo',
+  'novos',
+  'novo lead',
+  'novos leads',
+  'entrada',
+  'triagem',
+  'em atendimento',
+  'atendimento',
+  'demonstracao',
+  'negociacao',
+  'orcamento enviado',
+  'aguardando',
+  'fechado',
+  'fechamento',
+  'concluido',
+  'finalizado',
+  'perdido',
+  'ativo',
+  'cliente ativo',
+  'clientes ativos',
+]);
+
+export function normalizeSubjectText(value: string): string {
+  return (value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function containsNormalizedTerm(haystackNorm: string, rawTerm: string): boolean {
+  const term = normalizeSubjectText(rawTerm);
+  if (!term || term.length < 2) return false;
+  // Exact phrase / word-boundary check using padded spaces
+  return ` ${haystackNorm} `.includes(` ${term} `);
+}
+
+export function matchStageBySubject(
+  comp: CompanyWorkspace,
+  textHints: Array<string | undefined | null>
+): FunnelColumn | null {
+  const cols = Array.isArray(comp.funnelColumns) ? comp.funnelColumns : [];
+  if (cols.length === 0) return null;
+
+  const combinedRaw = textHints.filter(Boolean).join(' ');
+  const haystackNorm = normalizeSubjectText(combinedRaw);
+  if (!haystackNorm) return null;
+
+  // Pass 1: explicit column keywords (longest phrase first for highest specificity)
+  let bestCol: FunnelColumn | null = null;
+  let bestTermLen = 0;
+
+  for (const col of cols) {
+    const kws = Array.isArray(col.keywords) ? col.keywords : [];
+    for (const kw of kws) {
+      const normKw = normalizeSubjectText(kw);
+      if (normKw.length >= 2 && containsNormalizedTerm(haystackNorm, normKw)) {
+        if (normKw.length > bestTermLen) {
+          bestTermLen = normKw.length;
+          bestCol = col;
+        }
+      }
+    }
+  }
+  if (bestCol) return bestCol;
+
+  // Pass 2: match non-generic column titles directly (e.g. "Nota Fiscal", "Boleto", "Folha")
+  for (const col of cols) {
+    if (col.autoMatchByTitle === false) continue;
+    const normTitle = normalizeSubjectText(col.title);
+    if (normTitle.length < 3 || GENERIC_STAGE_TITLES.has(normTitle)) continue;
+    if (containsNormalizedTerm(haystackNorm, normTitle)) {
+      if (normTitle.length > bestTermLen) {
+        bestTermLen = normTitle.length;
+        bestCol = col;
+      }
+    }
+  }
+
+  return bestCol;
+}
+
+export function isSubjectSpecificColumn(col?: FunnelColumn): boolean {
+  if (!col) return false;
+  if (Array.isArray(col.keywords) && col.keywords.length > 0) return true;
+  if (col.autoMatchByTitle === false) return false;
+  const normTitle = normalizeSubjectText(col.title);
+  return normTitle.length >= 3 && !GENERIC_STAGE_TITLES.has(normTitle);
+}
+
 export function resolveFunnelAutomationConfig(
   comp: CompanyWorkspace
 ): ResolvedFunnelAutomationConfig {
@@ -29,15 +122,20 @@ export function resolveFunnelAutomationConfig(
     ? (comp.settings.funnelEntryStageId as string)
     : cols[0]?.id || 'novo_lead';
 
-  const nonEntryFirst = cols.find((c) => c.id !== entryStageId && c.id !== 'perdido');
+  const nonEntryFirst = cols.find(
+    (c) =>
+      c.id !== entryStageId &&
+      c.id !== 'perdido' &&
+      !/fechamento|fechado|conclu|finaliz/i.test(`${c.id} ${c.title}`)
+  );
   const progressStageId = hasCol(comp.settings?.funnelProgressStageId)
     ? (comp.settings.funnelProgressStageId as string)
     : nonEntryFirst?.id || entryStageId;
 
   const finishHeuristic =
-    cols.find((c) =>
-      /fechado|conclu|finaliz|ativo/i.test(`${c.id} ${c.title}`)
-    ) ||
+    cols.find((c) => /fechamento/i.test(normalizeSubjectText(`${c.id} ${c.title}`))) ||
+    cols.find((c) => /fechado|conclu|finaliz/i.test(normalizeSubjectText(`${c.id} ${c.title}`))) ||
+    cols.find((c) => /\bativo\b/i.test(normalizeSubjectText(`${c.id} ${c.title}`))) ||
     [...cols].reverse().find((c) => c.id !== 'perdido') ||
     cols[cols.length - 1];
 
@@ -108,6 +206,8 @@ export function syncDealForConversationEvent(
     sectorId?: string;
     event: FunnelAutomationEvent;
     serviceHint?: string;
+    extraTextHints?: Array<string | undefined | null>;
+    targetStageId?: string;
     source?: 'whatsapp' | 'ia' | 'manual';
   }
 ): FunnelDeal[] {
@@ -135,6 +235,7 @@ export function syncDealForConversationEvent(
     return deals;
   }
 
+  const cols = Array.isArray(comp.funnelColumns) ? comp.funnelColumns : [];
   const sectorName = comp.sectors.find((s) => s.id === params.sectorId)?.name;
   const nowIso = new Date().toISOString();
 
@@ -143,50 +244,84 @@ export function syncDealForConversationEvent(
       (params.conversationId && d.conversationId === params.conversationId) ||
       (params.contactId && d.contactId === params.contactId)
   );
+  const existing = existingIdx >= 0 ? deals[existingIdx] : undefined;
 
-  let targetStageId = cfg.entryStageId;
-  if (
+  const subjectMatchCol =
+    params.event !== 'finish'
+      ? matchStageBySubject(comp, [
+          params.serviceHint,
+          ...(params.extraTextHints || []),
+          existing?.serviceTitle,
+        ])
+      : null;
+
+  let resolvedStageId = cfg.entryStageId;
+  if (params.event === 'finish') {
+    const validOverride =
+      params.targetStageId && cols.some((c) => c.id === params.targetStageId)
+        ? params.targetStageId
+        : undefined;
+    resolvedStageId = validOverride || cfg.finishStageId;
+  } else if (subjectMatchCol) {
+    resolvedStageId = subjectMatchCol.id;
+  } else if (
     params.event === 'ai_transfer' ||
     params.event === 'menu_transfer' ||
     params.event === 'claim' ||
-    params.event === 'transfer'
+    params.event === 'transfer' ||
+    params.event === 'reopen'
   ) {
-    targetStageId = cfg.progressStageId;
-  } else if (params.event === 'finish') {
-    targetStageId = cfg.finishStageId;
-  } else if (params.event === 'reopen') {
-    targetStageId = cfg.progressStageId;
+    resolvedStageId = cfg.progressStageId;
   }
 
-  if (existingIdx >= 0) {
-    const existing = deals[existingIdx];
+  if (existing) {
     // Respect explicit manual adjustment lock or manual cards
     if (existing.manualOverride || existing.mode === 'manual') {
       return deals;
     }
 
-    // On incoming message, don't regress a deal that is already in progress
+    const existingCol = cols.find((c) => c.id === existing.stageId);
+    const existingIsSubjectCol = isSubjectSpecificColumn(existingCol);
+
     if (params.event === 'incoming') {
       const isAlreadyClosedOrLost =
         existing.stageId === cfg.finishStageId || existing.stageId === 'perdido';
       if (!isAlreadyClosedOrLost) {
-        return deals;
+        // Only jump an open active card on incoming if a subject keyword matched a new subject stage
+        if (!subjectMatchCol || subjectMatchCol.id === existing.stageId) {
+          return deals;
+        }
+        resolvedStageId = subjectMatchCol.id;
+      } else if (!subjectMatchCol) {
+        resolvedStageId = cfg.entryStageId;
       }
-      // Re-opened closed deal moves back to entry stage
-      targetStageId = cfg.entryStageId;
+    } else if (params.event !== 'finish' && !subjectMatchCol && existingIsSubjectCol) {
+      // Keep subject-routed cards in their topic column when an agent claims or transfers
+      resolvedStageId = existing.stageId;
     }
 
-    if (existing.stageId === targetStageId && existing.sectorId === (params.sectorId || existing.sectorId)) {
+    const nextServiceTitle =
+      subjectMatchCol &&
+      (!existing.serviceTitle || existing.serviceTitle.startsWith('Atendimento'))
+        ? buildCompactServiceHint(params.serviceHint || subjectMatchCol.title, sectorName)
+        : existing.serviceTitle;
+
+    if (
+      existing.stageId === resolvedStageId &&
+      existing.sectorId === (params.sectorId || existing.sectorId) &&
+      existing.serviceTitle === nextServiceTitle
+    ) {
       return deals;
     }
 
     const updated: FunnelDeal = {
       ...existing,
       contactName: params.contactName || existing.contactName,
+      serviceTitle: nextServiceTitle,
       conversationId: existing.conversationId || params.conversationId,
       sectorId: params.sectorId || existing.sectorId,
-      stageId: targetStageId,
-      daysInStage: existing.stageId === targetStageId ? existing.daysInStage : 0,
+      stageId: resolvedStageId,
+      daysInStage: existing.stageId === resolvedStageId ? existing.daysInStage : 0,
       mode: 'automatica',
       updatedAt: nowIso,
     };
@@ -195,17 +330,17 @@ export function syncDealForConversationEvent(
     return next;
   }
 
-  if (params.event === 'finish') {
-    return deals;
-  }
-
+  // Create card directly (including on 'finish' so closed attendances always appear in FECHAMENTO)
   const newDeal: FunnelDeal = {
     id: `deal-auto-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     contactId: params.contactId,
     contactName: params.contactName || 'Cliente WhatsApp',
-    serviceTitle: buildCompactServiceHint(params.serviceHint, sectorName),
+    serviceTitle: buildCompactServiceHint(
+      params.serviceHint || subjectMatchCol?.title,
+      sectorName
+    ),
     value: 0,
-    stageId: targetStageId,
+    stageId: resolvedStageId,
     daysInStage: 0,
     mode: 'automatica',
     manualOverride: false,
@@ -223,6 +358,7 @@ export function backfillAutomaticDealsFromConversations(
   options?: { includeClosed?: boolean }
 ): { nextDeals: FunnelDeal[]; createdCount: number; updatedCount: number } {
   const cfg = resolveFunnelAutomationConfig(comp);
+  const cols = Array.isArray(comp.funnelColumns) ? comp.funnelColumns : [];
   const deals = [...(Array.isArray(comp.deals) ? comp.deals : [])];
   const contactById = new Map<string, Contact>();
   const contactByTail = new Map<string, Contact>();
@@ -234,12 +370,18 @@ export function backfillAutomaticDealsFromConversations(
     }
   }
   const sectorMap = new Map(comp.sectors.map((s) => [s.id, s.name]));
+  const closingReasonStageByLabel = new Map<string, string>();
+  for (const cr of comp.closingReasons || []) {
+    if (cr.targetStageId && cols.some((c) => c.id === cr.targetStageId)) {
+      closingReasonStageByLabel.set(normalizeSubjectText(cr.label), cr.targetStageId);
+    }
+  }
+
   const includeClosed = options?.includeClosed !== false;
   let createdCount = 0;
   let updatedCount = 0;
   const nowIso = new Date().toISOString();
 
-  // Process most recent conversations first (limit to 150)
   const candidates = (comp.conversations || []).slice(0, 150);
 
   for (const conv of candidates) {
@@ -251,9 +393,24 @@ export function backfillAutomaticDealsFromConversations(
     );
     if (isGroup) continue;
 
+    const clientTexts = conv.messages
+      .filter((m) => m.sender === 'client')
+      .slice(-8)
+      .map((m) => m.text);
+    const subjectMatchCol = matchStageBySubject(comp, [
+      ...clientTexts,
+      conv.lastMessage,
+      conv.aiTransferReason,
+    ]);
+
     let desiredStage = cfg.entryStageId;
     if (conv.status === 'finalizada') {
-      desiredStage = cfg.finishStageId;
+      const mappedReasonStage = conv.closingReason
+        ? closingReasonStageByLabel.get(normalizeSubjectText(conv.closingReason))
+        : undefined;
+      desiredStage = mappedReasonStage || cfg.finishStageId;
+    } else if (subjectMatchCol) {
+      desiredStage = subjectMatchCol.id;
     } else if (
       conv.claimedByAssignee ||
       conv.aiTriageStatus === 'assumido_humano' ||
@@ -263,7 +420,10 @@ export function backfillAutomaticDealsFromConversations(
     }
 
     const existingIdx = deals.findIndex(
-      (d) => d.conversationId === conv.id || d.contactId === contact.id || d.contactId === conv.contactId
+      (d) =>
+        d.conversationId === conv.id ||
+        d.contactId === contact.id ||
+        d.contactId === conv.contactId
     );
 
     if (existingIdx >= 0) {
@@ -286,7 +446,7 @@ export function backfillAutomaticDealsFromConversations(
     if (!includeClosed && conv.status === 'finalizada') continue;
 
     const firstClientMsg = conv.messages.find((m) => m.sender === 'client')?.text;
-    const hint = firstClientMsg || conv.lastMessage;
+    const hint = firstClientMsg || conv.lastMessage || subjectMatchCol?.title;
 
     deals.push({
       id: `deal-auto-${Date.now()}-${createdCount}-${Math.random().toString(36).slice(2, 5)}`,
