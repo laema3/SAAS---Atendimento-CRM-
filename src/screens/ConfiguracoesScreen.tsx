@@ -626,8 +626,14 @@ export const ConfiguracoesScreen: React.FC = () => {
     showToast('Convite enviado por e-mail!', 'success');
   };
 
+  const canManageTags = activeUser.role !== 'usuario';
+
   const handleAddTag = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManageTags) {
+      showToast('Apenas administradores ou master podem criar etiquetas.', 'warning');
+      return;
+    }
     if (!newTagName.trim()) return;
     updateActiveCompany((comp) => ({
       ...comp,
@@ -641,6 +647,10 @@ export const ConfiguracoesScreen: React.FC = () => {
   };
 
   const handleRemoveTag = (id: string) => {
+    if (!canManageTags) {
+      showToast('Apenas administradores ou master podem remover etiquetas.', 'warning');
+      return;
+    }
     updateActiveCompany((comp) => ({
       ...comp,
       tags: comp.tags.filter((t) => t.id !== id),
@@ -1777,32 +1787,38 @@ export const ConfiguracoesScreen: React.FC = () => {
               <h3 className="font-display font-bold text-base text-slate-900">
                 Etiquetas coloridas de segmentação
               </h3>
-              <form
-                onSubmit={handleAddTag}
-                className="flex flex-wrap items-center gap-2.5"
-              >
-                <input
-                  type="text"
-                  required
-                  value={newTagName}
-                  onChange={(e) => setNewTagName(e.target.value)}
-                  placeholder="Nova etiqueta (ex.: Contrato Anual)"
-                  className="flex-1 min-w-[200px] rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                />
-                <input
-                  type="color"
-                  value={newTagColor}
-                  onChange={(e) => setNewTagColor(e.target.value)}
-                  className="w-10 h-9 rounded-lg border border-slate-300 cursor-pointer"
-                />
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-xs font-semibold"
+              {canManageTags ? (
+                <form
+                  onSubmit={handleAddTag}
+                  className="flex flex-wrap items-center gap-2.5"
                 >
-                  <Plus className="w-4 h-4" />
-                  Adicionar
-                </button>
-              </form>
+                  <input
+                    type="text"
+                    required
+                    value={newTagName}
+                    onChange={(e) => setNewTagName(e.target.value)}
+                    placeholder="Nova etiqueta (ex.: Contrato Anual)"
+                    className="flex-1 min-w-[200px] rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <input
+                    type="color"
+                    value={newTagColor}
+                    onChange={(e) => setNewTagColor(e.target.value)}
+                    className="w-10 h-9 rounded-lg border border-slate-300 cursor-pointer"
+                  />
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-xs font-semibold"
+                  >
+                    <Plus className="w-4 h-4" />
+                    Adicionar
+                  </button>
+                </form>
+              ) : (
+                <p className="text-xs text-slate-500">
+                  Apenas usuários Master ou Administrativo podem criar ou excluir etiquetas.
+                </p>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
                 {activeCompany.tags.map((t) => (
@@ -1819,13 +1835,15 @@ export const ConfiguracoesScreen: React.FC = () => {
                         {t.name}
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveTag(t.id)}
-                      className="text-slate-400 hover:text-red-600"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {canManageTags && (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveTag(t.id)}
+                        className="text-slate-400 hover:text-red-600"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>

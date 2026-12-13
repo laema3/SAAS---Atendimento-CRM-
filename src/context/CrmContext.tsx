@@ -893,12 +893,16 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
       normSector = assignedUser.sectorIds[0];
     }
 
-    const shouldReopen = false;
+    const isLegitimatelyLocked =
+      Boolean(conv.claimedByAssignee) ||
+      (conv.transfersCount || 0) > 0 ||
+      conv.aiTriageStatus === 'assumido_humano';
 
     return {
       ...conv,
       sectorId: normSector,
-      assigneeId: normAssignee,
+      assigneeId:
+        conv.status === 'finalizada' || isLegitimatelyLocked ? normAssignee : '',
       status: conv.status,
       unanswered: conv.unanswered,
     };
@@ -4685,7 +4689,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 nicheValue: `Atendimento ${channelLabel}`,
                 propertyType: channelLabel,
                 tags: [channelLabel],
-                assigneeId: comp.users[0]?.id || '',
+                assigneeId: '',
                 notes: `Contato criado automaticamente via ${channelLabel}.`,
                 channel: msg.channel,
                 channelHandle: msg.senderHandle,
@@ -4749,7 +4753,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 contactId: contact.id,
                 channel: msg.channel,
                 sectorId: comp.sectors[0]?.id || '',
-                assigneeId: contact.assigneeId || comp.users[0]?.id || '',
+                assigneeId: '',
                 status: 'aberta',
                 unanswered: true,
                 unreadCount: 1,
@@ -5019,6 +5023,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         contactId,
         sectorId: activeCompany.sectors[0]?.id || 'sec-comercial',
         assigneeId: activeUser.id,
+        claimedByAssignee: true,
         status: 'aberta',
         unreadCount: 0,
         unanswered: false,

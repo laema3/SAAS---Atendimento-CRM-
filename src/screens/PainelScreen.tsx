@@ -26,6 +26,7 @@ import {
   formatTodayPtBr,
   getGreetingPtBr,
   interpolateTemplate,
+  isConversationVisibleToUser,
 } from '../utils/crmHelpers';
 
 export const PainelScreen: React.FC = () => {
@@ -46,17 +47,13 @@ export const PainelScreen: React.FC = () => {
   const [initialMessage, setInitialMessage] = useState('');
 
   const visibleConversations = useMemo(() => {
-    if (activeSectorId && activeSectorId !== 'todos') {
-      const defaultSectorId = activeCompany.sectors[0]?.id;
-      return activeCompany.conversations.filter(
-        (c) =>
-          c.sectorId === activeSectorId ||
-          (!c.sectorId && activeSectorId === defaultSectorId)
-      );
-    }
-    if (activeUser.role === 'master') return activeCompany.conversations;
     return activeCompany.conversations.filter((c) =>
-      activeUser.sectorIds.includes(c.sectorId)
+      isConversationVisibleToUser(
+        c,
+        activeUser,
+        activeSectorId,
+        activeCompany.sectors
+      )
     );
   }, [activeCompany.conversations, activeCompany.sectors, activeUser, activeSectorId]);
 

@@ -149,6 +149,8 @@ export const CaixaEntradaScreen: React.FC = () => {
     showToast,
   } = useCrm();
 
+  const canManageTagsAndAi = activeUser.role !== 'usuario';
+
   const [searchTerm, setSearchTerm] = useState('');
   const [filterTab, setFilterTab] = useState<
     | 'todas'
@@ -1191,6 +1193,7 @@ export const CaixaEntradaScreen: React.FC = () => {
           contactId,
           sectorId: newCallSectorId || comp.sectors[0]?.id || 'sec-comercial',
           assigneeId: activeUser.id,
+          claimedByAssignee: true,
           status: 'aberta',
           unreadCount: 0,
           unanswered: false,
@@ -2116,6 +2119,10 @@ export const CaixaEntradaScreen: React.FC = () => {
 
   const handleCreateQuickTag = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManageTagsAndAi) {
+      showToast('Apenas administradores ou master podem criar novas etiquetas.', 'warning');
+      return;
+    }
     const label = newQuickTagName.trim();
     if (!label || !activeContact) return;
     const alreadyExists = activeCompany.tags.some(
@@ -2690,7 +2697,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                 </div>
 
                 <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
-                    {activeCompany.chatbot.aiAgent?.enabled && activeConversation.status !== 'finalizada' && (
+                    {canManageTagsAndAi && activeCompany.chatbot.aiAgent?.enabled && activeConversation.status !== 'finalizada' && (
                       <button
                         type="button"
                         onClick={() => {
@@ -3086,8 +3093,10 @@ export const CaixaEntradaScreen: React.FC = () => {
 
                 <div className="flex flex-wrap gap-1.5">
                   {activeCompany.tags.length === 0 ? (
-                    <span className="text-xs text-purple-800/70">
-                      Nenhuma etiqueta cadastrada ainda. Crie uma abaixo:
+                    <span className="text-xs text-purple-700/70">
+                      {canManageTagsAndAi
+                        ? 'Nenhuma etiqueta cadastrada ainda. Crie uma abaixo:'
+                        : 'Nenhuma etiqueta cadastrada ainda.'}
                     </span>
                   ) : (
                     activeCompany.tags.map((t) => {
@@ -3115,44 +3124,46 @@ export const CaixaEntradaScreen: React.FC = () => {
                   )}
                 </div>
 
-                <form
-                  onSubmit={handleCreateQuickTag}
-                  className="flex flex-wrap items-center gap-2 pt-1 border-t border-purple-200/70"
-                >
-                  <input
-                    type="text"
-                    value={newQuickTagName}
-                    onChange={(e) => setNewQuickTagName(e.target.value)}
-                    placeholder="Nova etiqueta (ex.: VIP, Urgente, Orçamento)..."
-                    className="flex-1 min-w-[180px] rounded-lg border border-purple-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-purple-500"
-                  />
-                  <div className="flex items-center gap-1">
-                    {['#6D28D9', '#0284C7', '#059669', '#D97706', '#DC2626', '#EC4899'].map(
-                      (c) => (
-                        <button
-                          key={c}
-                          type="button"
-                          onClick={() => setNewQuickTagColor(c)}
-                          className={`w-5 h-5 rounded-full transition-transform ${
-                            newQuickTagColor === c
-                              ? 'ring-2 ring-offset-1 ring-purple-700 scale-110'
-                              : 'opacity-75 hover:opacity-100'
-                          }`}
-                          style={{ backgroundColor: c }}
-                          aria-label={`Cor ${c}`}
-                        />
-                      )
-                    )}
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={!newQuickTagName.trim()}
-                    className="px-3 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-800 disabled:opacity-50 text-white text-xs font-semibold transition-colors inline-flex items-center gap-1"
+                {canManageTagsAndAi && (
+                  <form
+                    onSubmit={handleCreateQuickTag}
+                    className="flex flex-wrap items-center gap-2 pt-1 border-t border-purple-200/70"
                   >
-                    <Plus className="w-3.5 h-3.5" />
-                    Criar e aplicar
-                  </button>
-                </form>
+                    <input
+                      type="text"
+                      value={newQuickTagName}
+                      onChange={(e) => setNewQuickTagName(e.target.value)}
+                      placeholder="Nova etiqueta (ex.: VIP, Urgente, Orçamento)..."
+                      className="flex-1 min-w-[180px] rounded-lg border border-purple-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-purple-500"
+                    />
+                    <div className="flex items-center gap-1">
+                      {['#6D28D9', '#0284C7', '#059669', '#D97706', '#DC2626', '#EC4899'].map(
+                        (c) => (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => setNewQuickTagColor(c)}
+                            className={`w-5 h-5 rounded-full transition-transform ${
+                              newQuickTagColor === c
+                                ? 'ring-2 ring-offset-1 ring-purple-700 scale-110'
+                                : 'opacity-75 hover:opacity-100'
+                            }`}
+                            style={{ backgroundColor: c }}
+                            aria-label={`Cor ${c}`}
+                          />
+                        )
+                      )}
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={!newQuickTagName.trim()}
+                      className="px-3 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-800 disabled:opacity-50 text-white text-xs font-semibold transition-colors inline-flex items-center gap-1"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Criar e aplicar
+                    </button>
+                  </form>
+                )}
               </div>
             )}
 

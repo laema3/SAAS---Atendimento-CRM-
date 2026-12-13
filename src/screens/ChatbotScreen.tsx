@@ -52,12 +52,15 @@ function getMergedAiAgent(cfg: ChatbotConfig, defaultSectorId: string): AiAgentC
 export const ChatbotScreen: React.FC = () => {
   const {
     activeCompany,
+    activeUser,
     saasSegments,
     updateActiveCompany,
     openConfigTab,
     showToast,
     logAudit,
   } = useCrm();
+
+  const canManageAi = activeUser.role !== 'usuario';
 
   const defaultSectorId = activeCompany.sectors[0]?.id || '';
   const [draft, setDraft] = useState<ChatbotConfig>(() => ({
@@ -184,6 +187,13 @@ export const ChatbotScreen: React.FC = () => {
   };
 
   const handleToggleMode = (enableAi: boolean) => {
+    if (!canManageAi) {
+      showToast(
+        'Apenas administradores ou master podem ativar ou pausar o Agente de IA.',
+        'warning'
+      );
+      return;
+    }
     const nextDraft: ChatbotConfig = {
       ...draft,
       aiAgent: {
@@ -496,8 +506,9 @@ export const ChatbotScreen: React.FC = () => {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <button
                 type="button"
+                disabled={!canManageAi}
                 onClick={() => handleToggleMode(true)}
-                className={`text-left p-4 rounded-[12px] border-2 transition-all ${
+                className={`text-left p-4 rounded-[12px] border-2 transition-all disabled:opacity-60 disabled:cursor-not-allowed ${
                   isAiMode
                     ? 'border-[#6D28D9] bg-violet-50/70 shadow-2xs'
                     : 'border-slate-200 hover:border-violet-300 bg-white'
@@ -529,8 +540,9 @@ export const ChatbotScreen: React.FC = () => {
 
               <button
                 type="button"
+                disabled={!canManageAi}
                 onClick={() => handleToggleMode(false)}
-                className={`text-left p-4 rounded-[12px] border-2 transition-all ${
+                className={`text-left p-4 rounded-[12px] border-2 transition-all disabled:opacity-60 disabled:cursor-not-allowed ${
                   !isAiMode
                     ? 'border-sky-600 bg-sky-50/70 shadow-2xs'
                     : 'border-slate-200 hover:border-sky-300 bg-white'
@@ -560,6 +572,11 @@ export const ChatbotScreen: React.FC = () => {
                 </p>
               </button>
             </div>
+            {!canManageAi && (
+              <p className="mt-2.5 text-xs text-slate-500">
+                Apenas usuários Master ou Administrativo podem ativar ou desativar o Agente de IA.
+              </p>
+            )}
           </div>
 
           {/* AI Agent Configuration Card (visible when AI Mode is enabled) */}

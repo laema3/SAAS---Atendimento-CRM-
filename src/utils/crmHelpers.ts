@@ -449,30 +449,55 @@ export function isConversationVisibleToUser(
     status?: string;
     claimedByAssignee?: boolean;
     assigneeId?: string;
+    transfersCount?: number;
+    aiTriageStatus?: string;
   },
   user: { id: string; role: string },
   activeSectorId: string,
   sectors: Array<{ id: string }>
 ): boolean {
-  // 1. Module / sector scope
-  if (activeSectorId && activeSectorId !== 'todos') {
-    const defaultSectorId = sectors[0]?.id;
-    const matchesSector =
-      conv.sectorId === activeSectorId ||
-      (!conv.sectorId && activeSectorId === defaultSectorId);
-    if (!matchesSector) return false;
-  }
+  const isLockedToAssignee =
+    Boolean(conv.claimedByAssignee) ||
+    (Boolean(conv.assigneeId) &&
+      ((conv.transfersCount || 0) > 0 || conv.aiTriageStatus === 'assumido_humano'));
 
-  // 2. Claimed / specifically assigned conversation exclusivity:
-  // Once an attendant claims (or receives direct assignment of) an active conversation,
+  // 1. Claimed / specifically transferred conversation exclusivity:
+  // Once an attendant claims (or receives direct transfer of) an active conversation,
   // only that attendant sees it — unless transferred or viewed by a Master user.
   if (user.role !== 'master' && conv.status !== 'finalizada') {
-    if (
-      (conv.claimedByAssignee || Boolean(conv.assigneeId)) &&
-      conv.assigneeId !== user.id
-    ) {
+    if (isLockedToAssignee && conv.assigneeId !== user.id) {
       return false;
     }
+    if (isLockedToAssignee && conv.assigneeId === user.id) {
+      return true;
+    }
+  }
+
+  // 2. Module / sector scope
+  if (activeSectorId && activeSectorId !== 'todos') {
+    const defaultSectorId = sectors[0]?.id;
+    const matchesExactSector =
+      conv.sectorId === activeSectorId ||
+      (!conv.sectorId && activeSectorId === defaultSectorId);
+
+    if (matchesExactSector) {
+      return true;
+    }
+
+    // For normal users, unclaimed & unrouted conversations sitting in the entry queue
+    // remain visible across modules so attendants can view and claim incoming chats.
+    if (user.role !== 'master') {
+      const isUnroutedEntryQueue =
+        !isLockedToAssignee &&
+        (conv.transfersCount || 0) === 0 &&
+        conv.aiTriageStatus !== 'transferido' &&
+        (!conv.sectorId || conv.sectorId === defaultSectorId);
+      if (isUnroutedEntryQueue || conv.assigneeId === user.id) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   return true;
