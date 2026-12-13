@@ -704,6 +704,10 @@ export const ConfiguracoesScreen: React.FC = () => {
   };
 
   const handleChangeClosingReasonStage = (id: string, targetStageId: string) => {
+    if (!isMaster) {
+      showToast('Apenas o usuário Master pode alterar o destino no Kanban.', 'warning');
+      return;
+    }
     updateActiveCompany((comp) => {
       const existing =
         Array.isArray(comp.closingReasons) && comp.closingReasons.length > 0
@@ -2636,10 +2640,16 @@ export const ConfiguracoesScreen: React.FC = () => {
                       </span>
                       <select
                         value={reason.targetStageId || ''}
+                        disabled={!isMaster}
                         onChange={(e) =>
                           handleChangeClosingReasonStage(reason.id, e.target.value)
                         }
-                        className="flex-1 min-w-0 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
+                        title={
+                          isMaster
+                            ? 'Definir etapa de destino no Kanban ao finalizar com este motivo'
+                            : 'Apenas o usuário Master pode alterar o destino no Kanban'
+                        }
+                        className="flex-1 min-w-0 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 disabled:bg-slate-50 disabled:text-slate-500 disabled:cursor-not-allowed"
                       >
                         <option value="">Padrão (FECHAMENTO / Etapa final)</option>
                         {activeCompany.funnelColumns.map((col) => (

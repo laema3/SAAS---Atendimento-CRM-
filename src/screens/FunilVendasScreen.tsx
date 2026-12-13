@@ -10,6 +10,7 @@ import {
   Edit3,
   GripVertical,
   Hand,
+  Lock,
   Pencil,
   Plus,
   RefreshCw,
@@ -39,7 +40,8 @@ const STAGE_COLOR_PRESETS = [
 ];
 
 export const FunilVendasScreen: React.FC = () => {
-  const { activeCompany, updateActiveCompany, showToast, logAudit } = useCrm();
+  const { activeCompany, activeUser, updateActiveCompany, showToast, logAudit } = useCrm();
+  const isMaster = activeUser.role === 'master';
 
   const funnelDisplayName = getMenuSectionLabel(
     'funil',
@@ -89,6 +91,7 @@ export const FunilVendasScreen: React.FC = () => {
 
   const autoBackfillKeyRef = useRef<string>('');
   useEffect(() => {
+    if (!isMaster) return;
     if (funnelCfg.mode !== 'automatica') return;
     if (!activeCompany.conversations || activeCompany.conversations.length === 0) return;
     const syncKey = `${activeCompany.id}:${activeCompany.conversations.length}`;
@@ -109,6 +112,7 @@ export const FunilVendasScreen: React.FC = () => {
       });
     }
   }, [
+    isMaster,
     activeCompany.id,
     activeCompany.conversations.length,
     activeCompany.deals.length,
@@ -124,7 +128,17 @@ export const FunilVendasScreen: React.FC = () => {
     }
   }, [activeCompany.funnelColumns, stageId]);
 
+  const requireMasterKanban = (): boolean => {
+    if (isMaster) return true;
+    showToast(
+      'Apenas o usuário Master possui autoridade para alterar o Kanban.',
+      'warning'
+    );
+    return false;
+  };
+
   const handleSetFunnelMode = (nextMode: 'automatica' | 'manual') => {
+    if (!requireMasterKanban()) return;
     updateActiveCompany((comp) => ({
       ...comp,
       settings: {
@@ -147,6 +161,7 @@ export const FunilVendasScreen: React.FC = () => {
   };
 
   const handleSyncExistingConversations = () => {
+    if (!requireMasterKanban()) return;
     let created = 0;
     let updated = 0;
     updateActiveCompany((comp) => {
@@ -172,6 +187,7 @@ export const FunilVendasScreen: React.FC = () => {
 
   const handleSaveModuleName = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!requireMasterKanban()) return;
     const trimmed = moduleNameDraft.trim();
     updateActiveCompany((comp) => ({
       ...comp,
@@ -192,6 +208,7 @@ export const FunilVendasScreen: React.FC = () => {
   };
 
   const moveDealToStage = (dealId: string, targetStageId: string) => {
+    if (!requireMasterKanban()) return;
     const nowIso = new Date().toISOString();
     updateActiveCompany((comp) => ({
       ...comp,
@@ -216,6 +233,7 @@ export const FunilVendasScreen: React.FC = () => {
   };
 
   const handleStepDeal = (dealId: string, currentStageId: string, dir: -1 | 1) => {
+    if (!requireMasterKanban()) return;
     const idx = activeCompany.funnelColumns.findIndex((c) => c.id === currentStageId);
     const nextIdx = idx + dir;
     if (nextIdx < 0 || nextIdx >= activeCompany.funnelColumns.length) return;
@@ -223,6 +241,7 @@ export const FunilVendasScreen: React.FC = () => {
   };
 
   const handleDeleteDeal = (dealId: string) => {
+    if (!requireMasterKanban()) return;
     updateActiveCompany((comp) => ({
       ...comp,
       deals: comp.deals.filter((d) => d.id !== dealId),
@@ -231,6 +250,7 @@ export const FunilVendasScreen: React.FC = () => {
   };
 
   const handleOpenAddCol = () => {
+    if (!requireMasterKanban()) return;
     setEditingCol(null);
     setColTitleInput('');
     setColColorInput('#6D28D9');
@@ -240,6 +260,7 @@ export const FunilVendasScreen: React.FC = () => {
   };
 
   const handleOpenEditCol = (col: FunnelColumn) => {
+    if (!requireMasterKanban()) return;
     setEditingCol(col);
     setColTitleInput(col.title);
     setColColorInput(col.color || '#6D28D9');
@@ -250,6 +271,7 @@ export const FunilVendasScreen: React.FC = () => {
 
   const handleSaveColumn = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!requireMasterKanban()) return;
     const trimmed = colTitleInput.trim();
     if (!trimmed) return;
     const parsedKeywords = colKeywordsInput
@@ -296,6 +318,7 @@ export const FunilVendasScreen: React.FC = () => {
   };
 
   const handleCreateDefaultFechamentoCol = () => {
+    if (!requireMasterKanban()) return;
     const existingFech = activeCompany.funnelColumns.find((c) =>
       /fechamento/i.test(c.title)
     );
@@ -323,6 +346,7 @@ export const FunilVendasScreen: React.FC = () => {
   };
 
   const handleMoveColumn = (colIndex: number, direction: -1 | 1) => {
+    if (!requireMasterKanban()) return;
     const targetIndex = colIndex + direction;
     if (targetIndex < 0 || targetIndex >= activeCompany.funnelColumns.length) return;
     updateActiveCompany((comp) => {
@@ -334,6 +358,7 @@ export const FunilVendasScreen: React.FC = () => {
   };
 
   const handleConfirmDeleteColumn = () => {
+    if (!requireMasterKanban()) return;
     if (!deletingCol) return;
     if (activeCompany.funnelColumns.length <= 1) {
       showToast('É necessário manter pelo menos uma aba no quadro.', 'warning');
@@ -363,6 +388,7 @@ export const FunilVendasScreen: React.FC = () => {
   };
 
   const handleOpenNewDealModal = () => {
+    if (!requireMasterKanban()) return;
     setEditingDeal(null);
     setContactId(activeCompany.contacts[0]?.id || '');
     setContactNameDraft('');
@@ -374,6 +400,7 @@ export const FunilVendasScreen: React.FC = () => {
   };
 
   const handleOpenEditDealModal = (deal: FunnelDeal) => {
+    if (!requireMasterKanban()) return;
     setEditingDeal(deal);
     setContactId(deal.contactId);
     setContactNameDraft(deal.contactName);
@@ -388,6 +415,7 @@ export const FunilVendasScreen: React.FC = () => {
 
   const handleSaveDeal = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!requireMasterKanban()) return;
     if (!serviceTitle.trim()) return;
     const nowIso = new Date().toISOString();
 
@@ -485,7 +513,7 @@ export const FunilVendasScreen: React.FC = () => {
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="min-w-0">
-          {renamingModule ? (
+          {isMaster && renamingModule ? (
             <form
               onSubmit={handleSaveModuleName}
               className="flex flex-wrap items-center gap-2"
@@ -521,18 +549,25 @@ export const FunilVendasScreen: React.FC = () => {
               <h2 className="font-display text-xl font-bold text-slate-900">
                 {funnelDisplayName}
               </h2>
-              <button
-                type="button"
-                onClick={() => {
-                  setModuleNameDraft(funnelDisplayName);
-                  setRenamingModule(true);
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-purple-50 hover:border-purple-200 hover:text-[#6D28D9] text-slate-600 text-xs font-medium transition-colors"
-                title="Alterar o nome deste módulo no menu e na tela"
-              >
-                <Pencil className="w-3 h-3" />
-                Renomear módulo
-              </button>
+              {isMaster ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModuleNameDraft(funnelDisplayName);
+                    setRenamingModule(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-purple-50 hover:border-purple-200 hover:text-[#6D28D9] text-slate-600 text-xs font-medium transition-colors"
+                  title="Alterar o nome deste módulo no menu e na tela"
+                >
+                  <Pencil className="w-3 h-3" />
+                  Renomear módulo
+                </button>
+              ) : (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 text-slate-600 text-xs font-medium">
+                  <Lock className="w-3 h-3 text-slate-400" />
+                  Somente visualização · Edição exclusiva do Master
+                </span>
+              )}
             </div>
           )}
           <p className="text-sm text-slate-500 mt-0.5">
@@ -547,33 +582,35 @@ export const FunilVendasScreen: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={handleSyncExistingConversations}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-purple-200 bg-purple-50 text-[#6D28D9] text-xs font-semibold hover:bg-purple-100 whitespace-nowrap"
-            title="Importar conversas abertas da Caixa de Entrada para as etapas"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Sincronizar conversas
-          </button>
-          <button
-            type="button"
-            onClick={handleOpenAddCol}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 whitespace-nowrap"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Nova aba / etapa
-          </button>
-          <button
-            type="button"
-            onClick={handleOpenNewDealModal}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-[10px] bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-medium whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" />
-            Novo card manual
-          </button>
-        </div>
+        {isMaster && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleSyncExistingConversations}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-purple-200 bg-purple-50 text-[#6D28D9] text-xs font-semibold hover:bg-purple-100 whitespace-nowrap"
+              title="Importar conversas abertas da Caixa de Entrada para as etapas"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Sincronizar conversas
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenAddCol}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Nova aba / etapa
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenNewDealModal}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-[10px] bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-medium whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" />
+              Novo card manual
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Dual Mode Selector: Etapa Automática (Preferência) vs Etapa Manual */}
@@ -583,11 +620,12 @@ export const FunilVendasScreen: React.FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 flex-1">
             <button
               type="button"
+              disabled={!isMaster}
               onClick={() => handleSetFunnelMode('automatica')}
-              className={`text-left rounded-[10px] border px-3.5 py-2.5 transition-all flex items-start gap-3 ${
+              className={`text-left rounded-[10px] border px-3.5 py-2.5 transition-all flex items-start gap-3 disabled:cursor-default ${
                 funnelCfg.mode === 'automatica'
                   ? 'border-[#6D28D9] bg-purple-50/70 ring-1 ring-[#6D28D9]/25'
-                  : 'border-slate-200 bg-slate-50/60 hover:bg-slate-50'
+                  : 'border-slate-200 bg-slate-50/60 hover:bg-slate-50 disabled:opacity-60'
               }`}
             >
               <div
@@ -604,9 +642,11 @@ export const FunilVendasScreen: React.FC = () => {
                   <span className="text-xs font-bold text-slate-900">
                     Etapa Automática
                   </span>
-                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
-                    Preferência ativa
-                  </span>
+                  {funnelCfg.mode === 'automatica' && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                      Modo ativo
+                    </span>
+                  )}
                 </div>
                 <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
                   Cria e avança cards sozinho pelo WhatsApp/IA, permitindo editar ou mover manualmente quando precisar.
@@ -616,11 +656,12 @@ export const FunilVendasScreen: React.FC = () => {
 
             <button
               type="button"
+              disabled={!isMaster}
               onClick={() => handleSetFunnelMode('manual')}
-              className={`text-left rounded-[10px] border px-3.5 py-2.5 transition-all flex items-start gap-3 ${
+              className={`text-left rounded-[10px] border px-3.5 py-2.5 transition-all flex items-start gap-3 disabled:cursor-default ${
                 funnelCfg.mode === 'manual'
                   ? 'border-amber-500 bg-amber-50/70 ring-1 ring-amber-400/30'
-                  : 'border-slate-200 bg-slate-50/60 hover:bg-slate-50'
+                  : 'border-slate-200 bg-slate-50/60 hover:bg-slate-50 disabled:opacity-60'
               }`}
             >
               <div
@@ -644,7 +685,7 @@ export const FunilVendasScreen: React.FC = () => {
                   )}
                 </div>
                 <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
-                  Pausa automações em segundo plano: a equipe cria, edita e movimenta todos os cards manualmente.
+                  Pausa automações em segundo plano: o Master cria, edita e movimenta todos os cards manualmente.
                 </p>
               </div>
             </button>
@@ -688,23 +729,25 @@ export const FunilVendasScreen: React.FC = () => {
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setRulesPanelOpen((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors ${
-                rulesPanelOpen
-                  ? 'border-[#6D28D9] bg-purple-50 text-[#6D28D9]'
-                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-              }`}
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              Regras automáticas
-            </button>
+            {isMaster && (
+              <button
+                type="button"
+                onClick={() => setRulesPanelOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors ${
+                  rulesPanelOpen
+                    ? 'border-[#6D28D9] bg-purple-50 text-[#6D28D9]'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                Regras automáticas
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Collapsible Automatic Rules Configuration */}
-        {rulesPanelOpen && (
+        {/* Collapsible Automatic Rules Configuration (Master only) */}
+        {isMaster && rulesPanelOpen && (
           <div className="pt-3 border-t border-slate-100 grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div className="space-y-2">
               <div className="text-xs font-bold text-slate-800">
@@ -869,11 +912,16 @@ export const FunilVendasScreen: React.FC = () => {
             <div
               key={col.id}
               onDragOver={(e) => {
+                if (!isMaster) return;
                 e.preventDefault();
                 setDragOverColId(col.id);
               }}
-              onDragLeave={() => setDragOverColId(null)}
+              onDragLeave={() => {
+                if (!isMaster) return;
+                setDragOverColId(null);
+              }}
               onDrop={(e) => {
+                if (!isMaster) return;
                 e.preventDefault();
                 setDragOverColId(null);
                 if (draggedDealId) {
@@ -904,40 +952,44 @@ export const FunilVendasScreen: React.FC = () => {
                 </div>
 
                 <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    disabled={colIndex === 0}
-                    onClick={() => handleMoveColumn(colIndex, -1)}
-                    className="p-1 text-slate-400 hover:text-slate-700 hover:bg-white rounded disabled:opacity-30 transition-colors"
-                    title="Mover aba para a esquerda"
-                  >
-                    <ArrowLeft className="w-3 h-3" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={colIndex === activeCompany.funnelColumns.length - 1}
-                    onClick={() => handleMoveColumn(colIndex, 1)}
-                    className="p-1 text-slate-400 hover:text-slate-700 hover:bg-white rounded disabled:opacity-30 transition-colors"
-                    title="Mover aba para a direita"
-                  >
-                    <ArrowRight className="w-3 h-3" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleOpenEditCol(col)}
-                    className="p-1 text-slate-400 hover:text-[#6D28D9] hover:bg-white rounded transition-colors"
-                    title="Editar nome e cor da aba"
-                  >
-                    <Edit3 className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDeletingCol(col)}
-                    className="p-1 text-slate-400 hover:text-rose-600 hover:bg-white rounded transition-colors"
-                    title="Excluir aba"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  {isMaster && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={colIndex === 0}
+                        onClick={() => handleMoveColumn(colIndex, -1)}
+                        className="p-1 text-slate-400 hover:text-slate-700 hover:bg-white rounded disabled:opacity-30 transition-colors"
+                        title="Mover aba para a esquerda"
+                      >
+                        <ArrowLeft className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={colIndex === activeCompany.funnelColumns.length - 1}
+                        onClick={() => handleMoveColumn(colIndex, 1)}
+                        className="p-1 text-slate-400 hover:text-slate-700 hover:bg-white rounded disabled:opacity-30 transition-colors"
+                        title="Mover aba para a direita"
+                      >
+                        <ArrowRight className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenEditCol(col)}
+                        className="p-1 text-slate-400 hover:text-[#6D28D9] hover:bg-white rounded transition-colors"
+                        title="Editar nome e cor da aba"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeletingCol(col)}
+                        className="p-1 text-slate-400 hover:text-rose-600 hover:bg-white rounded transition-colors"
+                        title="Excluir aba"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  )}
                   <span className="text-xs font-bold px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-700 tabular-nums ml-0.5">
                     {colDeals.length}
                   </span>
@@ -980,13 +1032,19 @@ export const FunilVendasScreen: React.FC = () => {
                   return (
                     <div
                       key={deal.id}
-                      draggable
-                      onDragStart={() => setDraggedDealId(deal.id)}
+                      draggable={isMaster}
+                      onDragStart={() => {
+                        if (!isMaster) return;
+                        setDraggedDealId(deal.id);
+                      }}
                       onDragEnd={() => {
+                        if (!isMaster) return;
                         setDraggedDealId(null);
                         setDragOverColId(null);
                       }}
-                      className={`bg-white rounded-[10px] p-3.5 cursor-grab active:cursor-grabbing transition-all shadow-2xs group ${
+                      className={`bg-white rounded-[10px] p-3.5 transition-all shadow-2xs group ${
+                        isMaster ? 'cursor-grab active:cursor-grabbing' : ''
+                      } ${
                         isStalled
                           ? 'border-2 border-orange-400'
                           : 'border border-slate-200 hover:border-slate-300'
@@ -996,25 +1054,27 @@ export const FunilVendasScreen: React.FC = () => {
                         <div className="font-semibold text-sm text-slate-900 leading-snug">
                           {deal.contactName}
                         </div>
-                        <div className="flex items-center gap-0.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenEditDealModal(deal)}
-                            className="p-1 text-slate-400 hover:text-[#6D28D9] opacity-70 group-hover:opacity-100 transition-opacity"
-                            title="Editar manualmente / alterar etapa ou modo"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteDeal(deal.id)}
-                            className="p-1 text-slate-300 hover:text-rose-600 opacity-0 group-hover:opacity-100 transition-opacity"
-                            title="Remover card"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                          <GripVertical className="w-4 h-4 text-slate-300 shrink-0" />
-                        </div>
+                        {isMaster && (
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEditDealModal(deal)}
+                              className="p-1 text-slate-400 hover:text-[#6D28D9] opacity-70 group-hover:opacity-100 transition-opacity"
+                              title="Editar manualmente / alterar etapa ou modo"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteDeal(deal.id)}
+                              className="p-1 text-slate-300 hover:text-rose-600 opacity-0 group-hover:opacity-100 transition-opacity"
+                              title="Remover card"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                            <GripVertical className="w-4 h-4 text-slate-300 shrink-0" />
+                          </div>
+                        )}
                       </div>
 
                       <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
@@ -1065,40 +1125,42 @@ export const FunilVendasScreen: React.FC = () => {
                         </span>
                       </div>
 
-                      {/* Accessible Quick Move Controls (Drag, Arrows, or Direct Stage Dropdown) */}
-                      <div className="mt-2.5 flex items-center justify-between gap-1.5">
-                        <button
-                          type="button"
-                          disabled={colIndex === 0}
-                          onClick={() => handleStepDeal(deal.id, col.id, -1)}
-                          className="p-1 rounded border border-slate-200 text-slate-500 hover:bg-slate-50 disabled:opacity-30 shrink-0"
-                          title="Mover manualmente para aba anterior"
-                        >
-                          <ChevronLeft className="w-3.5 h-3.5" />
-                        </button>
-                        <select
-                          value={deal.stageId}
-                          onChange={(e) => moveDealToStage(deal.id, e.target.value)}
-                          onMouseDown={(e) => e.stopPropagation()}
-                          title="Escolher etapa manualmente"
-                          className="flex-1 min-w-0 rounded border border-slate-200 bg-slate-50 hover:bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-700 truncate focus:outline-none focus:border-[#6D28D9]"
-                        >
-                          {activeCompany.funnelColumns.map((targetCol) => (
-                            <option key={targetCol.id} value={targetCol.id}>
-                              {targetCol.title}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          type="button"
-                          disabled={colIndex === activeCompany.funnelColumns.length - 1}
-                          onClick={() => handleStepDeal(deal.id, col.id, 1)}
-                          className="p-1 rounded border border-slate-200 text-slate-500 hover:bg-slate-50 disabled:opacity-30 shrink-0"
-                          title="Avançar manualmente para próxima aba"
-                        >
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                      {/* Accessible Quick Move Controls (Master only) */}
+                      {isMaster && (
+                        <div className="mt-2.5 flex items-center justify-between gap-1.5">
+                          <button
+                            type="button"
+                            disabled={colIndex === 0}
+                            onClick={() => handleStepDeal(deal.id, col.id, -1)}
+                            className="p-1 rounded border border-slate-200 text-slate-500 hover:bg-slate-50 disabled:opacity-30 shrink-0"
+                            title="Mover manualmente para aba anterior"
+                          >
+                            <ChevronLeft className="w-3.5 h-3.5" />
+                          </button>
+                          <select
+                            value={deal.stageId}
+                            onChange={(e) => moveDealToStage(deal.id, e.target.value)}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            title="Escolher etapa manualmente"
+                            className="flex-1 min-w-0 rounded border border-slate-200 bg-slate-50 hover:bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-700 truncate focus:outline-none focus:border-[#6D28D9]"
+                          >
+                            {activeCompany.funnelColumns.map((targetCol) => (
+                              <option key={targetCol.id} value={targetCol.id}>
+                                {targetCol.title}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={colIndex === activeCompany.funnelColumns.length - 1}
+                            onClick={() => handleStepDeal(deal.id, col.id, 1)}
+                            className="p-1 rounded border border-slate-200 text-slate-500 hover:bg-slate-50 disabled:opacity-30 shrink-0"
+                            title="Avançar manualmente para próxima aba"
+                          >
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
                       {isStalled && (
                         <div className="mt-1.5 text-center text-[10px] font-semibold text-orange-700">
                           Parado &gt; {activeCompany.settings.followupStaleDays}d
@@ -1109,7 +1171,9 @@ export const FunilVendasScreen: React.FC = () => {
                 })}
                 {colDeals.length === 0 && (
                   <div className="h-[120px] rounded-[10px] border border-dashed border-slate-300/80 flex items-center justify-center px-3 text-center text-[11px] text-slate-400">
-                    Arraste um card para cá ou use o seletor de etapa
+                    {isMaster
+                      ? 'Arraste um card para cá ou use o seletor de etapa'
+                      : 'Nenhum card nesta etapa'}
                   </div>
                 )}
               </div>
@@ -1119,7 +1183,7 @@ export const FunilVendasScreen: React.FC = () => {
       </div>
 
       {/* Modal: Cadastrar / Editar Aba do Funil */}
-      {colModalOpen && (
+      {isMaster && colModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="bg-white rounded-[12px] border border-slate-200 shadow-xl w-full max-w-md overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
@@ -1219,7 +1283,7 @@ export const FunilVendasScreen: React.FC = () => {
       )}
 
       {/* Modal: Excluir Aba do Funil */}
-      {deletingCol && (
+      {isMaster && deletingCol && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="bg-white rounded-[12px] border border-slate-200 shadow-xl w-full max-w-sm p-6 space-y-4">
             <div className="w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto">
@@ -1254,7 +1318,7 @@ export const FunilVendasScreen: React.FC = () => {
       )}
 
       {/* Modal: Novo card manual / Editar card */}
-      {dealModalOpen && (
+      {isMaster && dealModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="bg-white rounded-[12px] border border-slate-200 shadow-xl w-full max-w-md overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">

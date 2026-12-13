@@ -149,6 +149,7 @@ export const CaixaEntradaScreen: React.FC = () => {
     showToast,
   } = useCrm();
 
+  const isMaster = activeUser.role === 'master';
   const canManageTagsAndAi = activeUser.role !== 'usuario';
 
   const [searchTerm, setSearchTerm] = useState('');
@@ -2233,6 +2234,10 @@ export const CaixaEntradaScreen: React.FC = () => {
   }, [activeCompany.deals, activeConversation, activeContact]);
 
   const handleManualStageSelect = (nextStageId: string) => {
+    if (!isMaster) {
+      showToast('Apenas o usuário Master pode alterar etapas no Kanban.', 'warning');
+      return;
+    }
     if (!activeConversation || !activeContact || !nextStageId) return;
     const col = activeCompany.funnelColumns.find((c) => c.id === nextStageId);
     const nowIso = new Date().toISOString();
@@ -2290,6 +2295,10 @@ export const CaixaEntradaScreen: React.FC = () => {
   };
 
   const handleRestoreDealAutoMode = () => {
+    if (!isMaster) {
+      showToast('Apenas o usuário Master pode alterar o modo no Kanban.', 'warning');
+      return;
+    }
     if (!activeDeal || !activeConversation || !activeContact) return;
     updateActiveCompany((comp) => {
       const unlockedDeals = comp.deals.map((d) =>
@@ -4168,31 +4177,43 @@ export const CaixaEntradaScreen: React.FC = () => {
                 </span>
               )}
             </div>
-            <select
-              value={activeDeal?.stageId || ''}
-              onChange={(e) => handleManualStageSelect(e.target.value)}
-              className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold text-slate-800 focus:outline-none focus:border-[#6D28D9]"
-            >
-              {!activeDeal && (
-                <option value="">Selecionar / enviar para etapa...</option>
-              )}
-              {activeCompany.funnelColumns.map((col) => (
-                <option key={col.id} value={col.id}>
-                  {col.title}
-                </option>
-              ))}
-            </select>
-            {activeDeal &&
-              (activeDeal.manualOverride || activeDeal.mode === 'manual') &&
-              funnelConfig.mode === 'automatica' && (
-                <button
-                  type="button"
-                  onClick={handleRestoreDealAutoMode}
-                  className="mt-1 text-[11px] font-semibold text-[#6D28D9] hover:underline"
+            {isMaster ? (
+              <>
+                <select
+                  value={activeDeal?.stageId || ''}
+                  onChange={(e) => handleManualStageSelect(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold text-slate-800 focus:outline-none focus:border-[#6D28D9]"
                 >
-                  Voltar ao controle automático
-                </button>
-              )}
+                  {!activeDeal && (
+                    <option value="">Selecionar / enviar para etapa...</option>
+                  )}
+                  {activeCompany.funnelColumns.map((col) => (
+                    <option key={col.id} value={col.id}>
+                      {col.title}
+                    </option>
+                  ))}
+                </select>
+                {activeDeal &&
+                  (activeDeal.manualOverride || activeDeal.mode === 'manual') &&
+                  funnelConfig.mode === 'automatica' && (
+                    <button
+                      type="button"
+                      onClick={handleRestoreDealAutoMode}
+                      className="mt-1 text-[11px] font-semibold text-[#6D28D9] hover:underline"
+                    >
+                      Voltar ao controle automático
+                    </button>
+                  )}
+              </>
+            ) : (
+              <div className="w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-semibold text-slate-700 flex items-center justify-between gap-2">
+                <span className="truncate">
+                  {activeCompany.funnelColumns.find((c) => c.id === activeDeal?.stageId)
+                    ?.title || 'Sem etapa definida'}
+                </span>
+                <Lock className="w-3 h-3 text-slate-400 shrink-0" />
+              </div>
+            )}
           </div>
 
           {/* Anotações internas */}
