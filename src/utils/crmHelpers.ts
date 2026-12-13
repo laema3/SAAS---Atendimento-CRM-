@@ -414,3 +414,31 @@ export function sortUsersAlphabetically<T extends { name?: string; email?: strin
     });
   });
 }
+
+export function buildClosingClientMessage(
+  template: string | undefined,
+  params: {
+    contactName?: string;
+    companyName?: string;
+    reasonLabel?: string;
+  }
+): string {
+  const defaultTpl =
+    'Seu atendimento foi finalizado. Caso precise de alguma coisa, pode nos chamar novamente aqui a qualquer momento! Obrigado pelo contato.';
+  const rawTpl = (template || '').trim() || defaultTpl;
+
+  const rawFirstName = (params.contactName || '').trim().split(/\s+/)[0] || '';
+  const hasReadableName =
+    Boolean(rawFirstName) &&
+    !rawFirstName.startsWith('+') &&
+    !/^\d+$/.test(rawFirstName.replace(/\D/g, ''));
+
+  const nomeValue = hasReadableName ? rawFirstName : 'cliente';
+  const empresaValue = (params.companyName || '').trim() || 'nossa equipe';
+  const motivoValue = (params.reasonLabel || '').trim() || 'Atendimento concluído';
+
+  return rawTpl
+    .replace(/\{\{\s*nome\s*\}\}/gi, nomeValue)
+    .replace(/\{\{\s*empresa\s*\}\}/gi, empresaValue)
+    .replace(/\{\{\s*motivo\s*\}\}/gi, motivoValue);
+}

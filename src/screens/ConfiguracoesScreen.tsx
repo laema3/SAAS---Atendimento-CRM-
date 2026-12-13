@@ -32,6 +32,7 @@ import {
   CompanyNiche,
   DEFAULT_ADMIN_SECTIONS,
   DEFAULT_ATENDENTE_SECTIONS,
+  DEFAULT_CLOSING_CLIENT_MESSAGE,
   DEFAULT_CLOSING_REASONS,
   DEFAULT_MASTER_SECTIONS,
   PROTECTED_MENU_SECTIONS,
@@ -2593,6 +2594,92 @@ export const ConfiguracoesScreen: React.FC = () => {
                     </button>
                   </div>
                 ))}
+              </div>
+
+              {/* Automatic Closing Message to Client */}
+              <div className="pt-4 border-t border-slate-200 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h4 className="font-display font-bold text-sm text-slate-900">
+                      Mensagem automática ao finalizar atendimento
+                    </h4>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Enviada para o cliente tanto quando um atendente finaliza a conversa quanto no encerramento automático por inatividade.
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-2 cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={activeCompany.settings.sendClosingMessageToClient !== false}
+                      onChange={(e) => {
+                        const enabled = e.target.checked;
+                        updateActiveCompany((comp) => ({
+                          ...comp,
+                          settings: {
+                            ...comp.settings,
+                            sendClosingMessageToClient: enabled,
+                          },
+                        }));
+                        showToast(
+                          enabled
+                            ? 'Envio de mensagem ao finalizar ativado.'
+                            : 'Envio de mensagem ao finalizar desativado.',
+                          'info'
+                        );
+                      }}
+                      className="rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                    />
+                    <span className="text-xs font-semibold text-slate-800">
+                      Enviar aviso ao cliente
+                    </span>
+                  </label>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-500">
+                      Variáveis disponíveis:{' '}
+                      <code className="px-1 py-0.5 rounded bg-slate-100 text-slate-700">{'{{nome}}'}</code>{' '}
+                      <code className="px-1 py-0.5 rounded bg-slate-100 text-slate-700">{'{{empresa}}'}</code>{' '}
+                      <code className="px-1 py-0.5 rounded bg-slate-100 text-slate-700">{'{{motivo}}'}</code>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateActiveCompany((comp) => ({
+                          ...comp,
+                          settings: {
+                            ...comp.settings,
+                            closingMessageTemplate: DEFAULT_CLOSING_CLIENT_MESSAGE,
+                          },
+                        }));
+                        showToast('Mensagem padrão de finalização restaurada.', 'info');
+                      }}
+                      className="text-[11px] font-semibold text-[#6D28D9] hover:text-[#5B21B6]"
+                    >
+                      Restaurar padrão
+                    </button>
+                  </div>
+                  <textarea
+                    rows={3}
+                    value={
+                      activeCompany.settings.closingMessageTemplate ??
+                      DEFAULT_CLOSING_CLIENT_MESSAGE
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      updateActiveCompany((comp) => ({
+                        ...comp,
+                        settings: {
+                          ...comp.settings,
+                          closingMessageTemplate: val,
+                        },
+                      }));
+                    }}
+                    placeholder={DEFAULT_CLOSING_CLIENT_MESSAGE}
+                    className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/20 focus:border-[#6D28D9]"
+                  />
+                </div>
               </div>
             </div>
           )}

@@ -543,7 +543,12 @@ export interface CompanySettingsData {
   boletoTemplateOverdue: string;
   followupTemplate: string;
   throttledIntervalSec: number;
+  sendClosingMessageToClient?: boolean;
+  closingMessageTemplate?: string;
 }
+
+export const DEFAULT_CLOSING_CLIENT_MESSAGE =
+  'Seu atendimento foi finalizado. Caso precise de alguma coisa, pode nos chamar novamente aqui a qualquer momento! Obrigado pelo contato.';
 
 export interface BusinessDaySchedule {
   dayIndex: number; // 0 = Domingo ... 6 = Sábado

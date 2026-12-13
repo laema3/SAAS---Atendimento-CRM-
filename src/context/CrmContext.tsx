@@ -46,6 +46,7 @@ import {
   TeamUser,
   UserRole,
   ALL_MENU_SECTIONS,
+  DEFAULT_CLOSING_CLIENT_MESSAGE,
   DEFAULT_CLOSING_REASONS,
   DEFAULT_MASTER_SECTIONS,
   DEFAULT_ADMIN_SECTIONS,
@@ -60,6 +61,7 @@ import {
   LS_GUARATO_COMPANY,
 } from '../data/seedData';
 import {
+  buildClosingClientMessage,
   evaluateBusinessHours,
   formatCurrentTime,
   formatDateTimeNow,
@@ -2851,6 +2853,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const seenFollowUpEventsRef = useRef<Set<string>>(new Set());
   const autoReplyCooldownRef = useRef<Map<string, number>>(new Map());
   const aiTriageInFlightRef = useRef<Set<string>>(new Set());
+  const autoCloseTriggeredRef = useRef<Set<string>>(new Set());
   const activeCompanyRef = useRef<CompanyWorkspace>(activeCompany);
   const lastAutoSyncedContactsCountRef = useRef<number>(-1);
 
@@ -2862,6 +2865,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     lastIncomingTsRef.current = 0;
     seenIncomingIdsRef.current.clear();
     aiTriageInFlightRef.current.clear();
+    autoCloseTriggeredRef.current.clear();
     lastAutoSyncedContactsCountRef.current = -1;
   }, [activeCompany.id]);
 
@@ -3163,11 +3167,22 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (duplicateOutbound) continue;
         }
 
-        const wasClaimedByHuman = Boolean(conv.claimedByAssignee);
+        const wasFinished = conv.status === 'finalizada';
+        const wasClaimedByHuman = wasFinished
+          ? false
+          : Boolean(conv.claimedByAssignee);
         msgMap.set(expectedMsgId, conv.messages.length);
         conv.messages.push(chatMsg);
         if (isLiveRealtimeMsg) {
           conv.status = 'aberta';
+          if (wasFinished) {
+            conv.assigneeId = '';
+            conv.claimedByAssignee = false;
+            conv.aiTriageStatus = undefined;
+            conv.aiTriageTurns = 0;
+            conv.aiTransferredSectorName = undefined;
+            conv.aiTransferReason = undefined;
+          }
           conv.unreadCount = (conv.unreadCount || 0) + 1;
           conv.unanswered = true;
           liveMessagesDelta += 1;
@@ -4033,6 +4048,181 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       active = false;
       window.clearInterval(intervalId);
+    };
+  }, [activeCompany.id, isAuthenticated]);
+
+  // Automatic inactivity closing when chatbot.noResponseAction === 'encerrar'
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let active = true;
+    const targetCid = activeCompany.id || 'laema';
+
+    const checkAutoCloseInactive = () => {
+      if (!active) return;
+      const comp = activeCompanyRef.current;
+      if (comp.id !== targetCid) return;
+      if (comp.chatbot.noResponseAction !== 'encerrar') return;
+
+      const waitMins = Math.max(1, Number(comp.chatbot.noResponseMinutes) || 15);
+      const thresholdMs = waitMins * 60_000;
+      const nowMs = Date.now();
+      const maxAgeGuardMs = 12 * 60 * 60 * 1000;
+
+      const toClose: Array<{
+        convId: string;
+        lastMsgId: string;
+        contactPhone: string;
+        contactJid?: string;
+        channel: string;
+        externalRecipientId?: string;
+        closingText: string;
+        shouldSendExternal: boolean;
+      }> = [];
+
+      const shouldNotifyClient =
+        comp.settings.sendClosingMessageToClient !== false;
+
+      for (const conv of comp.conversations) {
+        if (conv.status === 'finalizada') continue;
+        if (conv.claimedByAssignee) continue;
+
+        const contact = comp.contacts.find((ct) => ct.id === conv.contactId);
+        if (!contact) continue;
+        const isGroup = Boolean(
+          contact.phone?.includes('g.us') || contact.whatsappJid?.includes('@g.us')
+        );
+        if (isGroup) continue;
+
+        const nonSystemMsgs = conv.messages.filter((m) => m.sender !== 'system');
+        const lastNonSystem = nonSystemMsgs[nonSystemMsgs.length - 1];
+        if (!lastNonSystem || lastNonSystem.sender !== 'agent') continue;
+
+        const dedupeKey = `${conv.id}:${lastNonSystem.id}`;
+        if (autoCloseTriggeredRef.current.has(dedupeKey)) continue;
+
+        const lastMsgMs =
+          typeof lastNonSystem.timestampMs === 'number' &&
+          lastNonSystem.timestampMs > 946_684_800_000
+            ? lastNonSystem.timestampMs
+            : parseMessageTimestampMs(
+                lastNonSystem.timestamp,
+                lastNonSystem.id,
+                contact.createdAt
+              );
+        const elapsedMs = nowMs - lastMsgMs;
+        if (elapsedMs < thresholdMs || elapsedMs > maxAgeGuardMs) continue;
+
+        autoCloseTriggeredRef.current.add(dedupeKey);
+
+        const closingText = shouldNotifyClient
+          ? buildClosingClientMessage(
+              comp.settings.closingMessageTemplate ||
+                DEFAULT_CLOSING_CLIENT_MESSAGE,
+              {
+                contactName: contact.name,
+                companyName: comp.name,
+                reasonLabel: 'Encerrado automaticamente por inatividade',
+              }
+            )
+          : '';
+
+        toClose.push({
+          convId: conv.id,
+          lastMsgId: lastNonSystem.id,
+          contactPhone: contact.phone,
+          contactJid: contact.whatsappJid,
+          channel: conv.channel || contact.channel || 'whatsapp',
+          externalRecipientId: contact.externalRecipientId,
+          closingText,
+          shouldSendExternal: shouldNotifyClient,
+        });
+      }
+
+      if (toClose.length === 0) return;
+
+      const closedAtTime = formatCurrentTime(nowMs);
+      const closeMap = new Map(toClose.map((item) => [item.convId, item]));
+
+      hasPendingLocalWorkspaceEditRef.current = true;
+      isApplyingRemoteRef.current = false;
+      setActiveCompany((prev) => {
+        if (prev.id !== targetCid) return prev;
+        return {
+          ...prev,
+          conversations: prev.conversations.map((c) => {
+            const item = closeMap.get(c.id);
+            if (!item || c.status === 'finalizada') return c;
+            const sysMsg = {
+              id: `sys-autoclose-${nowMs}-${c.id}`,
+              sender: 'system' as const,
+              type: 'system' as const,
+              text: `Atendimento finalizado automaticamente por inatividade (${waitMins} min sem resposta do cliente).`,
+              timestamp: closedAtTime,
+              timestampMs: nowMs,
+            };
+            const clientClosingMsg = item.shouldSendExternal
+              ? {
+                  id: `msg-autoclose-${nowMs + 1}-${c.id}`,
+                  sender: 'agent' as const,
+                  senderName: 'Atendimento automático',
+                  type: 'text' as const,
+                  text: item.closingText,
+                  timestamp: closedAtTime,
+                  timestampMs: nowMs + 1,
+                  read: true,
+                }
+              : null;
+            return {
+              ...c,
+              status: 'finalizada' as const,
+              unanswered: false,
+              claimedByAssignee: false,
+              aiTriageStatus: undefined,
+              aiTriageTurns: 0,
+              closingReason: 'Encerrado automaticamente por inatividade',
+              closedAt: closedAtTime,
+              closedBy: 'Sistema (Automático)',
+              lastMessage: clientClosingMsg ? item.closingText : c.lastMessage,
+              lastMessageTime: clientClosingMsg
+                ? closedAtTime
+                : c.lastMessageTime,
+              messages: clientClosingMsg
+                ? [...c.messages, sysMsg, clientClosingMsg]
+                : [...c.messages, sysMsg],
+            };
+          }),
+        };
+      });
+
+      for (const item of toClose) {
+        if (!item.shouldSendExternal || !item.closingText) continue;
+        if (
+          (item.channel === 'instagram' || item.channel === 'facebook') &&
+          item.externalRecipientId
+        ) {
+          void sendMetaMessage(
+            item.channel,
+            item.externalRecipientId,
+            item.closingText
+          );
+        } else if (
+          comp.whatsapp.status === 'conectado' &&
+          item.contactPhone
+        ) {
+          void sendWhatsAppMessage(
+            item.contactPhone,
+            item.closingText,
+            item.contactJid,
+            `close-auto-${item.convId}-${item.lastMsgId}`
+          );
+        }
+      }
+    };
+
+    const timerId = window.setInterval(checkAutoCloseInactive, 20_000);
+    return () => {
+      active = false;
+      window.clearInterval(timerId);
     };
   }, [activeCompany.id, isAuthenticated]);
 

@@ -1072,6 +1072,20 @@ export const ChatbotScreen: React.FC = () => {
                 <option value="deixar_fila">Deixar aguardando na fila</option>
               </select>
             </div>
+            {draft.noResponseAction === 'encerrar' && (
+              <div className="mt-3 pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600">
+                <span>
+                  Ao encerrar automaticamente por inatividade, o cliente receberá a mensagem avisando que o atendimento foi finalizado e que ele pode chamar novamente a qualquer momento.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => openConfigTab('motivos')}
+                  className="text-xs font-semibold text-[#6D28D9] hover:text-[#5B21B6] whitespace-nowrap shrink-0"
+                >
+                  Personalizar mensagem →
+                </button>
+              </div>
+            )}
           </div>
         </div>
 

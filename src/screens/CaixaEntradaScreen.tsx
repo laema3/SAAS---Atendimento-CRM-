@@ -41,9 +41,11 @@ import {
   ChannelType,
   ChatMessage,
   Contact,
+  DEFAULT_CLOSING_CLIENT_MESSAGE,
   DEFAULT_CLOSING_REASONS,
 } from '../types/crm';
 import {
+  buildClosingClientMessage,
   computeFollowUpGroup,
   downloadFile,
   ensureMessageTimestampWithDate,
@@ -195,6 +197,7 @@ export const CaixaEntradaScreen: React.FC = () => {
   const [closeModalOpen, setCloseModalOpen] = useState(false);
   const [selectedCloseReasonId, setSelectedCloseReasonId] = useState('');
   const [closeNote, setCloseNote] = useState('');
+  const [sendClosingNotice, setSendClosingNotice] = useState(true);
   const [addingInlineReason, setAddingInlineReason] = useState(false);
   const [inlineReasonLabel, setInlineReasonLabel] = useState('');
   const [inlineReasonColor, setInlineReasonColor] = useState('#6D28D9');
@@ -1737,6 +1740,9 @@ export const CaixaEntradaScreen: React.FC = () => {
     if (!isFinished) {
       setSelectedCloseReasonId('');
       setCloseNote('');
+      setSendClosingNotice(
+        activeCompany.settings.sendClosingMessageToClient !== false
+      );
       setAddingInlineReason(false);
       setInlineReasonLabel('');
       setCloseModalOpen(true);
@@ -1805,15 +1811,47 @@ export const CaixaEntradaScreen: React.FC = () => {
 
     const trimmedNote = closeNote.trim();
     const closedAtTime = formatCurrentTime();
+    const nowMs = Date.now();
     const sysMsg: ChatMessage = {
-      id: `sys-${Date.now()}`,
+      id: `sys-${nowMs}`,
       sender: 'system',
       type: 'system',
       text: `Atendimento finalizado por ${activeUser.name} · Motivo: ${chosen.label}${
         trimmedNote ? ` (${trimmedNote})` : ''
       }.`,
       timestamp: closedAtTime,
+      timestampMs: nowMs,
     };
+
+    const isGroupChat = Boolean(
+      activeContact?.phone?.includes('g.us') ||
+        activeContact?.whatsappJid?.includes('@g.us')
+    );
+    const shouldNotifyClient = Boolean(sendClosingNotice && activeContact && !isGroupChat);
+    const closingTextToClient = shouldNotifyClient
+      ? buildClosingClientMessage(
+          activeCompany.settings.closingMessageTemplate ||
+            DEFAULT_CLOSING_CLIENT_MESSAGE,
+          {
+            contactName: activeContact?.name,
+            companyName: activeCompany.name,
+            reasonLabel: chosen.label,
+          }
+        )
+      : '';
+
+    const clientClosingMsg: ChatMessage | null = shouldNotifyClient
+      ? {
+          id: `msg-close-${nowMs + 1}`,
+          sender: 'agent',
+          senderName: activeUser.name,
+          type: 'text',
+          text: closingTextToClient,
+          timestamp: closedAtTime,
+          timestampMs: nowMs + 1,
+          read: true,
+        }
+      : null;
 
     updateActiveCompany((comp) => ({
       ...comp,
@@ -1824,15 +1862,46 @@ export const CaixaEntradaScreen: React.FC = () => {
               status: 'finalizada',
               unanswered: false,
               claimedByAssignee: false,
+              aiTriageStatus: undefined,
+              aiTriageTurns: 0,
               closingReason: chosen.label,
               closingNote: trimmedNote || undefined,
               closedAt: closedAtTime,
               closedBy: activeUser.name,
-              messages: [...c.messages, sysMsg],
+              lastMessage: clientClosingMsg ? closingTextToClient : c.lastMessage,
+              lastMessageTime: clientClosingMsg ? closedAtTime : c.lastMessageTime,
+              messages: clientClosingMsg
+                ? [...c.messages, sysMsg, clientClosingMsg]
+                : [...c.messages, sysMsg],
             }
           : c
       ),
     }));
+
+    if (shouldNotifyClient && activeContact) {
+      const activeChannel: ChannelType =
+        activeConversation.channel || activeContact.channel || 'whatsapp';
+      if (
+        (activeChannel === 'instagram' || activeChannel === 'facebook') &&
+        activeContact.externalRecipientId
+      ) {
+        void sendMetaMessage(
+          activeChannel,
+          activeContact.externalRecipientId,
+          closingTextToClient
+        );
+      } else if (
+        activeCompany.whatsapp.status === 'conectado' &&
+        activeContact.phone
+      ) {
+        void sendWhatsAppMessage(
+          activeContact.phone,
+          closingTextToClient,
+          activeContact.whatsappJid,
+          `close-manual-${activeConversation.id}-${nowMs}`
+        );
+      }
+    }
 
     if (activeContact) {
       logAudit(
@@ -1844,7 +1913,12 @@ export const CaixaEntradaScreen: React.FC = () => {
     setCloseModalOpen(false);
     setSelectedCloseReasonId('');
     setCloseNote('');
-    showToast(`Atendimento finalizado (${chosen.label}).`, 'success');
+    showToast(
+      shouldNotifyClient
+        ? `Atendimento finalizado (${chosen.label}) e aviso enviado ao cliente.`
+        : `Atendimento finalizado (${chosen.label}).`,
+      'success'
+    );
   };
 
   const handleSaveNotes = () => {
@@ -4390,6 +4464,36 @@ export const CaixaEntradaScreen: React.FC = () => {
                   placeholder="Ex.: Cliente recebeu o documento fiscal e confirmou o recebimento..."
                   className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/20 focus:border-[#6D28D9]"
                 />
+              </div>
+
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-2">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={sendClosingNotice}
+                    onChange={(e) => setSendClosingNotice(e.target.checked)}
+                    className="mt-0.5 rounded border-emerald-300 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span className="text-xs font-semibold text-emerald-950">
+                    Enviar mensagem ao cliente avisando que o atendimento foi finalizado e que ele pode chamar novamente a qualquer momento
+                  </span>
+                </label>
+                {sendClosingNotice && (
+                  <p className="text-[11px] text-emerald-900 bg-white/80 border border-emerald-200/80 rounded-lg px-2.5 py-2 leading-relaxed">
+                    {buildClosingClientMessage(
+                      activeCompany.settings.closingMessageTemplate ||
+                        DEFAULT_CLOSING_CLIENT_MESSAGE,
+                      {
+                        contactName: activeContact.name,
+                        companyName: activeCompany.name,
+                        reasonLabel:
+                          availableClosingReasons.find(
+                            (r) => r.id === selectedCloseReasonId
+                          )?.label || 'Atendimento concluído',
+                      }
+                    )}
+                  </p>
+                )}
               </div>
             </div>
 
