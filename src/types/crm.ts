@@ -10,6 +10,7 @@ export type SectionId =
   | 'relatorios'
   | 'setores'
   | 'whatsapp'
+  | 'canais_sociais'
   | 'redes_sociais'
   | 'configuracoes';
 
@@ -161,6 +162,13 @@ export const ALL_MENU_SECTIONS: MenuSectionDef[] = [
     category: 'sistema',
   },
   {
+    id: 'canais_sociais',
+    label: 'Redes Sociais',
+    description: 'Conexão Instagram Direct e Facebook Messenger',
+    dotColor: '#E1306C',
+    category: 'sistema',
+  },
+  {
     id: 'configuracoes',
     label: 'Configurações',
     description: 'Horários, templates e dados cadastrais',
@@ -188,6 +196,7 @@ export const DEFAULT_MASTER_SECTIONS: SectionId[] = [
   'relatorios',
   'setores',
   'whatsapp',
+  'canais_sociais',
   'configuracoes',
   'redes_sociais',
 ];
@@ -229,21 +238,34 @@ export const getMenuSectionLabel = (
 };
 
 export const isSectionEnabledForCompany = (
-  company?: { id?: string; disabledSections?: SectionId[]; hasScheduling?: boolean } | null,
+  company?: {
+    id?: string;
+    disabledSections?: SectionId[];
+    hasScheduling?: boolean;
+    enabledFeatures?: Partial<CompanyFeatureFlags>;
+  } | null,
   sectionId?: SectionId | null
 ): boolean => {
   if (!sectionId) return false;
   if (sectionId === 'redes_sociais' && company?.id && company.id !== 'laema') {
     return false;
   }
+  if (sectionId === 'canais_sociais') {
+    return resolveCompanyFeatures(company).socialChannels;
+  }
   if (PROTECTED_MENU_SECTIONS.includes(sectionId)) return true;
-  if (sectionId === 'agendamentos' && company?.hasScheduling === false) {
-    return false;
+  if (sectionId === 'agendamentos') {
+    if (typeof company?.enabledFeatures?.scheduling === 'boolean') {
+      return company.enabledFeatures.scheduling;
+    }
+    if (company?.hasScheduling === false) {
+      return false;
+    }
+    if (company?.hasScheduling === true) {
+      return true;
+    }
   }
   if (!company?.disabledSections || !Array.isArray(company.disabledSections)) {
-    return true;
-  }
-  if (sectionId === 'agendamentos' && company?.hasScheduling === true) {
     return true;
   }
   return !company.disabledSections.includes(sectionId);
@@ -475,7 +497,7 @@ export interface FunnelDeal {
   manualOverride?: boolean;
   conversationId?: string;
   sectorId?: string;
-  source?: 'whatsapp' | 'ia' | 'manual';
+  source?: 'whatsapp' | 'instagram' | 'facebook' | 'ia' | 'manual';
   updatedAt?: string;
 }
 
@@ -682,6 +704,7 @@ export interface CompanyWorkspace {
   };
   contactsResetEpoch?: number;
   disabledSections?: SectionId[];
+  enabledFeatures?: Partial<CompanyFeatureFlags>;
   customMenuLabels?: Partial<Record<SectionId, string>>;
   closingReasons?: ClosingReasonItem[];
   // SaaS Multi-Tenant metadata
@@ -698,12 +721,81 @@ export type SaasCompanyStatus = 'ativo' | 'bloqueado';
 
 export type SaasPlanId = 'starter' | 'profissional' | 'enterprise';
 
+export interface CompanyFeatureFlags {
+  /** Agenda por dia e horário */
+  scheduling: boolean;
+  /** Conexão de Instagram Direct e Facebook Messenger */
+  socialChannels: boolean;
+  /** Agente de IA / automação nas mensagens de Instagram e Facebook */
+  socialAiTriage: boolean;
+  /** Criação e atualização automática de leads sociais no Kanban */
+  socialKanbanSync: boolean;
+}
+
+export const DEFAULT_PLAN_FEATURES: Record<
+  SaasPlanId,
+  Omit<CompanyFeatureFlags, 'scheduling'>
+> = {
+  starter: {
+    socialChannels: false,
+    socialAiTriage: false,
+    socialKanbanSync: false,
+  },
+  profissional: {
+    socialChannels: true,
+    socialAiTriage: false,
+    socialKanbanSync: true,
+  },
+  enterprise: {
+    socialChannels: true,
+    socialAiTriage: true,
+    socialKanbanSync: true,
+  },
+};
+
+export function resolveCompanyFeatures(
+  company?: {
+    id?: string;
+    hasScheduling?: boolean;
+    enabledFeatures?: Partial<CompanyFeatureFlags>;
+    disabledSections?: SectionId[];
+  } | null
+): CompanyFeatureFlags {
+  const isLaema = company?.id === 'laema';
+  const raw = company?.enabledFeatures;
+  const scheduling =
+    typeof raw?.scheduling === 'boolean'
+      ? raw.scheduling
+      : typeof company?.hasScheduling === 'boolean'
+      ? company.hasScheduling
+      : !(company?.disabledSections || []).includes('agendamentos');
+
+  const socialChannels =
+    typeof raw?.socialChannels === 'boolean' ? raw.socialChannels : isLaema;
+
+  const socialAiTriage =
+    socialChannels &&
+    (typeof raw?.socialAiTriage === 'boolean' ? raw.socialAiTriage : isLaema);
+
+  const socialKanbanSync =
+    socialChannels &&
+    (typeof raw?.socialKanbanSync === 'boolean' ? raw.socialKanbanSync : isLaema);
+
+  return {
+    scheduling,
+    socialChannels,
+    socialAiTriage,
+    socialKanbanSync,
+  };
+}
+
 export interface SaasCompanySummary {
   id: string;
   name: string;
   cnpj: string;
   niche: CompanyNiche;
   hasScheduling?: boolean;
+  enabledFeatures?: Partial<CompanyFeatureFlags>;
   status: SaasCompanyStatus;
   plan: SaasPlanId;
   monthlyPrice: number;
@@ -717,5 +809,6 @@ export interface SaasCompanySummary {
   expiresAt?: string;
   createdAt: string;
 }
+
 
 

@@ -1,17 +1,12 @@
-export type MetaChannel = 'instagram' | 'facebook';
+import { getActiveWhatsAppCompanyId } from './whatsappApi';
 
 export interface MetaStatusResponse {
-  configured: boolean;
+  companyId?: string;
   oauthConfigured: boolean;
   verifyTokenConfigured: boolean;
+  appUrl: string;
   webhookUrl: string;
   oauthCallbackUrl: string;
-  facebook: {
-    connected: boolean;
-    pageId: string | null;
-    pageName: string | null;
-    messagesToday: number;
-  };
   instagram: {
     connected: boolean;
     accountId: string | null;
@@ -19,108 +14,164 @@ export interface MetaStatusResponse {
     name: string | null;
     messagesToday: number;
   };
-  lastSync: string | null;
+  facebook: {
+    connected: boolean;
+    pageId: string | null;
+    pageName: string | null;
+    messagesToday: number;
+  };
+  connectedAt: string | null;
   lastError: string | null;
 }
 
 export interface IncomingMetaMessage {
   id: string;
-  channel: MetaChannel;
+  companyId?: string;
+  channel: 'instagram' | 'facebook';
   senderId: string;
   senderName: string;
   senderHandle?: string;
   text: string;
-  type?: 'text' | 'image' | 'video' | 'audio' | 'pdf';
+  type: 'text' | 'image' | 'video' | 'audio';
   mediaUrl?: string;
   timestamp: number;
 }
 
-const POST_HEADERS = {
-  'Content-Type': 'application/json',
-  'X-Requested-With': 'LaemaCRM',
-};
+let activeMetaCompanyId: string | null = null;
 
-export async function getMetaStatus(): Promise<MetaStatusResponse> {
-  const res = await fetch('/api/meta/status', {
-    method: 'GET',
-    cache: 'no-store',
-  });
-  if (!res.ok) {
-    throw new Error('Servidor de integração Meta indisponível.');
-  }
-  return (await res.json()) as MetaStatusResponse;
+export function setActiveMetaCompanyId(companyId: string): void {
+  const cleaned = (companyId || 'laema').trim();
+  activeMetaCompanyId = cleaned || 'laema';
 }
 
-export async function getMetaOAuthUrl(): Promise<{
+export function getActiveMetaCompanyId(): string {
+  return activeMetaCompanyId || getActiveWhatsAppCompanyId() || 'laema';
+}
+
+export function isTrustedOAuthOrigin(origin: string): boolean {
+  if (typeof window === 'undefined') return false;
+  return origin === window.location.origin;
+}
+
+function resolveCompanyId(override?: string): string {
+  const raw = (override || getActiveMetaCompanyId()).trim();
+  return raw || 'laema';
+}
+
+function getMetaHeaders(companyId: string, includeJson = false): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'LaemaCRM',
+    'X-Company-Id': companyId,
+  };
+  if (includeJson) {
+    headers['Content-Type'] = 'application/json';
+  }
+  return headers;
+}
+
+export async function getMetaStatus(
+  companyIdOverride?: string
+): Promise<MetaStatusResponse> {
+  const companyId = resolveCompanyId(companyIdOverride);
+  const res = await fetch(
+    `/api/meta/status?companyId=${encodeURIComponent(companyId)}`,
+    {
+      cache: 'no-store',
+      credentials: 'include',
+      headers: getMetaHeaders(companyId),
+    }
+  );
+  if (!res.ok) {
+    throw new Error('Falha ao consultar status do Instagram/Facebook');
+  }
+  return res.json();
+}
+
+export async function getMetaOAuthUrl(
+  companyIdOverride?: string
+): Promise<{
   ok: boolean;
   url?: string;
+  redirectUri?: string;
+  companyId?: string;
   error?: string;
 }> {
-  const res = await fetch('/api/meta/oauth/url', {
-    method: 'GET',
-    cache: 'no-store',
-  });
-  const data = (await res.json().catch(() => ({}))) as {
-    url?: string;
-    error?: string;
-  };
-  if (!res.ok || !data.url) {
-    return {
-      ok: false,
-      error:
-        data.error ||
-        'Configure META_APP_ID e META_APP_SECRET nos Segredos para conectar.',
-    };
-  }
-  return { ok: true, url: data.url };
+  const companyId = resolveCompanyId(companyIdOverride);
+  const res = await fetch(
+    `/api/meta/oauth/url?companyId=${encodeURIComponent(companyId)}`,
+    {
+      cache: 'no-store',
+      credentials: 'include',
+      headers: getMetaHeaders(companyId),
+    }
+  );
+  return res.json();
 }
 
-export async function disconnectMeta(): Promise<MetaStatusResponse> {
-  const res = await fetch('/api/meta/disconnect', {
-    method: 'POST',
-    headers: POST_HEADERS,
-    body: JSON.stringify({}),
-  });
-  if (!res.ok) {
-    throw new Error('Falha ao desconectar contas da Meta.');
-  }
-  return (await res.json()) as MetaStatusResponse;
+export async function disconnectMeta(
+  companyIdOverride?: string
+): Promise<{
+  ok: boolean;
+  status?: MetaStatusResponse;
+  error?: string;
+}> {
+  const companyId = resolveCompanyId(companyIdOverride);
+  const res = await fetch(
+    `/api/meta/disconnect?companyId=${encodeURIComponent(companyId)}`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: getMetaHeaders(companyId, true),
+      body: JSON.stringify({ companyId }),
+    }
+  );
+  return res.json();
 }
 
 export async function getIncomingMetaMessages(
-  since: number
+  since = 0,
+  companyIdOverride?: string
 ): Promise<IncomingMetaMessage[]> {
-  const res = await fetch(`/api/meta/incoming?since=${since}`, {
-    method: 'GET',
-    cache: 'no-store',
-  });
+  const companyId = resolveCompanyId(companyIdOverride);
+  const res = await fetch(
+    `/api/meta/incoming?since=${encodeURIComponent(String(since))}&companyId=${encodeURIComponent(companyId)}`,
+    {
+      cache: 'no-store',
+      credentials: 'include',
+      headers: getMetaHeaders(companyId),
+    }
+  );
   if (!res.ok) return [];
-  const data = (await res.json().catch(() => ({}))) as {
+  const data = (await res.json()) as {
+    ok: boolean;
     messages?: IncomingMetaMessage[];
   };
   return Array.isArray(data.messages) ? data.messages : [];
 }
 
 export async function sendMetaMessage(
-  channel: MetaChannel,
+  channel: 'instagram' | 'facebook',
   recipientId: string,
-  text: string
+  text: string,
+  companyIdOverride?: string
 ): Promise<{ ok: boolean; messageId?: string | null; error?: string }> {
-  const res = await fetch('/api/meta/send', {
-    method: 'POST',
-    headers: POST_HEADERS,
-    body: JSON.stringify({ channel, recipientId, text }),
-  });
-  const data = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    messageId?: string | null;
-    error?: string;
-  };
-  if (!res.ok) {
+  const companyId = resolveCompanyId(companyIdOverride);
+  try {
+    const res = await fetch('/api/meta/send', {
+      method: 'POST',
+      credentials: 'include',
+      headers: getMetaHeaders(companyId, true),
+      body: JSON.stringify({ companyId, channel, recipientId, text }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      return { ok: false, error: data?.error || 'Erro ao enviar mensagem' };
+    }
+    return { ok: true, messageId: data?.messageId || null };
+  } catch (err) {
     return {
       ok: false,
-      error: data.error || 'Erro ao enviar mensagem via Meta.',
+      error: err instanceof Error ? err.message : 'Falha de rede',
     };
   }
-  return { ok: true, messageId: data.messageId ?? null };
 }

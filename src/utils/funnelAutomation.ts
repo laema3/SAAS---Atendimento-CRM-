@@ -208,7 +208,7 @@ export function syncDealForConversationEvent(
     serviceHint?: string;
     extraTextHints?: Array<string | undefined | null>;
     targetStageId?: string;
-    source?: 'whatsapp' | 'ia' | 'manual';
+    source?: 'whatsapp' | 'instagram' | 'facebook' | 'ia' | 'manual';
   }
 ): FunnelDeal[] {
   const deals = Array.isArray(comp.deals) ? comp.deals : [];

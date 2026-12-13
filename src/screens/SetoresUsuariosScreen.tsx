@@ -29,6 +29,7 @@ import {
   UserRole,
   getMenuSectionLabel,
   isSectionAllowedForUser,
+  isSectionEnabledForCompany,
 } from '../types/crm';
 import { getInitials, sortUsersAlphabetically } from '../utils/crmHelpers';
 
@@ -80,9 +81,13 @@ export const SetoresUsuariosScreen: React.FC = () => {
   const [uLinkedCompanyIds, setULinkedCompanyIds] = useState<string[]>([]);
   const [uProtectedSections, setUProtectedSections] = useState<SectionId[]>([]);
 
-  const assignableMenuSections = ALL_MENU_SECTIONS.filter(
-    (s) => s.id !== 'redes_sociais' || isLaemaCompany
-  );
+  const assignableMenuSections = ALL_MENU_SECTIONS.filter((s) => {
+    if (s.id === 'redes_sociais') return isLaemaCompany;
+    if (s.id === 'canais_sociais') {
+      return isSectionEnabledForCompany(activeCompany, 'canais_sociais');
+    }
+    return true;
+  });
   const linkableCompanies = isLaemaCompany
     ? saasCompanies.filter(
         (c) =>

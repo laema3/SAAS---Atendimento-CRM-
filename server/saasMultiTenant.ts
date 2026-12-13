@@ -8,6 +8,7 @@ import {
   LS_GUARATO_COMPANY,
 } from '../src/data/seedData.ts';
 import type {
+  CompanyFeatureFlags,
   CompanyNiche,
   CompanyWorkspace,
   SaasCompanyStatus,
@@ -22,6 +23,7 @@ import {
   DEFAULT_MASTER_SECTIONS,
   DEFAULT_SCHEDULING_CONFIG,
   LAEMA_MASTER_PASS_REV,
+  resolveCompanyFeatures,
 } from '../src/types/crm.ts';
 import {
   hasPostgresConfig,
@@ -726,6 +728,7 @@ export function getSeedWorkspaceForCompanySummary(
     cnpj: summary.cnpj || '',
     niche: summary.niche || 'outro',
     hasScheduling: summary.hasScheduling,
+    enabledFeatures: summary.enabledFeatures,
     status: summary.status || 'ativo',
     plan: summary.plan || 'profissional',
     monthlyPrice: summary.monthlyPrice ?? 297,
@@ -869,6 +872,7 @@ export function buildNewTenantWorkspace(params: {
   cnpj: string;
   niche: CompanyNiche;
   hasScheduling?: boolean;
+  enabledFeatures?: Partial<CompanyFeatureFlags>;
   status: SaasCompanyStatus;
   plan: SaasPlanId;
   monthlyPrice: number;
@@ -880,9 +884,20 @@ export function buildNewTenantWorkspace(params: {
   masterLinkedCompanyIds?: string[];
 }): CompanyWorkspace {
   const effectiveHasScheduling =
-    typeof params.hasScheduling === 'boolean'
+    typeof params.enabledFeatures?.scheduling === 'boolean'
+      ? params.enabledFeatures.scheduling
+      : typeof params.hasScheduling === 'boolean'
       ? params.hasScheduling
       : SCHEDULING_DEFAULT_NICHES.has(params.niche);
+
+  const resolvedFeatures = resolveCompanyFeatures({
+    id: params.id,
+    hasScheduling: effectiveHasScheduling,
+    enabledFeatures: {
+      ...params.enabledFeatures,
+      scheduling: effectiveHasScheduling,
+    },
+  });
 
   const initials =
     params.masterName
@@ -918,7 +933,10 @@ export function buildNewTenantWorkspace(params: {
 
   // Filter out 'redes_sociais' from normal client company master sections so only the SaaS Super Admin sees the global SaaS admin panel by default
   const clientMasterSections = DEFAULT_MASTER_SECTIONS.filter(
-    (s) => s !== 'redes_sociais' && (effectiveHasScheduling || s !== 'agendamentos')
+    (s) =>
+      s !== 'redes_sociais' &&
+      (resolvedFeatures.scheduling || s !== 'agendamentos') &&
+      (resolvedFeatures.socialChannels || s !== 'canais_sociais')
   );
 
   const masterUser: TeamUser = {
@@ -939,9 +957,13 @@ export function buildNewTenantWorkspace(params: {
         : [],
   };
 
-  const disabledSections: SectionId[] = effectiveHasScheduling
-    ? ['redes_sociais']
-    : ['redes_sociais', 'agendamentos'];
+  const disabledSections: SectionId[] = ['redes_sociais'];
+  if (!resolvedFeatures.scheduling) {
+    disabledSections.push('agendamentos');
+  }
+  if (!resolvedFeatures.socialChannels) {
+    disabledSections.push('canais_sociais');
+  }
 
   return {
     ...INITIAL_COMPANY,
@@ -950,10 +972,11 @@ export function buildNewTenantWorkspace(params: {
     cnpj: params.cnpj.trim(),
     logoUrl: undefined,
     niche: params.niche,
-    hasScheduling: effectiveHasScheduling,
+    hasScheduling: resolvedFeatures.scheduling,
+    enabledFeatures: resolvedFeatures,
     schedulingConfig: {
       ...DEFAULT_SCHEDULING_CONFIG,
-      enabled: effectiveHasScheduling,
+      enabled: resolvedFeatures.scheduling,
     },
     appointments: [],
     whatsapp: {
@@ -1203,12 +1226,27 @@ export function registerSaasRoutes(
           }
         }
 
+        const effectiveEnabledFeatures = resolveCompanyFeatures({
+          id: item.id,
+          hasScheduling: effectiveHasScheduling,
+          enabledFeatures:
+            ws?.enabledFeatures || item.enabledFeatures
+              ? {
+                  ...(item.enabledFeatures || {}),
+                  ...(ws?.enabledFeatures || {}),
+                  scheduling: effectiveHasScheduling,
+                }
+              : undefined,
+          disabledSections: ws?.disabledSections,
+        });
+
         enriched.push({
           ...item,
           name: resolvedName,
           cnpj: (ws?.cnpj && String(ws.cnpj).trim()) || item.cnpj,
           niche: effectiveNiche,
-          hasScheduling: effectiveHasScheduling,
+          hasScheduling: effectiveEnabledFeatures.scheduling,
+          enabledFeatures: effectiveEnabledFeatures,
           usersCount: users.length > 0 ? users.length : item.usersCount || 1,
           masterName: master?.name || item.masterName,
           masterEmail: master?.email || item.masterEmail,
@@ -1239,6 +1277,7 @@ export function registerSaasRoutes(
           cnpj?: string;
           niche?: CompanyNiche;
           hasScheduling?: boolean;
+          enabledFeatures?: Partial<CompanyFeatureFlags>;
           status?: SaasCompanyStatus;
           plan?: SaasPlanId;
           monthlyPrice?: number;
@@ -1261,7 +1300,9 @@ export function registerSaasRoutes(
         const currentSegments = await loadSaasSegments();
         const segIdx = currentSegments.findIndex((s) => s.id === niche);
         const hasScheduling: boolean =
-          typeof body?.hasScheduling === 'boolean'
+          typeof body?.enabledFeatures?.scheduling === 'boolean'
+            ? body.enabledFeatures.scheduling
+            : typeof body?.hasScheduling === 'boolean'
             ? body.hasScheduling
             : segIdx >= 0
             ? Boolean(currentSegments[segIdx].hasScheduling)
@@ -1438,24 +1479,44 @@ export function registerSaasRoutes(
               });
             }
 
+            const mergedFeatures = resolveCompanyFeatures({
+              id: companyId,
+              hasScheduling,
+              enabledFeatures: {
+                ...(currentSummary.enabledFeatures || {}),
+                ...(baseWs.enabledFeatures || {}),
+                ...(body.enabledFeatures || {}),
+                scheduling: hasScheduling,
+              },
+              disabledSections: baseWs.disabledSections,
+            });
+
             const prevDisabled = Array.isArray(baseWs.disabledSections)
-              ? baseWs.disabledSections.filter((s) => s !== 'agendamentos')
+              ? baseWs.disabledSections.filter(
+                  (s) => s !== 'agendamentos' && s !== 'canais_sociais'
+                )
               : companyId === DEFAULT_COMPANY_ID
               ? []
               : (['redes_sociais'] as SectionId[]);
-            const nextDisabled: SectionId[] = hasScheduling
-              ? prevDisabled
-              : Array.from(new Set([...prevDisabled, 'agendamentos' as SectionId]));
+            const nextDisabledSet = new Set<SectionId>(prevDisabled);
+            if (!mergedFeatures.scheduling) {
+              nextDisabledSet.add('agendamentos');
+            }
+            if (!mergedFeatures.socialChannels) {
+              nextDisabledSet.add('canais_sociais');
+            }
+            const nextDisabled = Array.from(nextDisabledSet);
 
             updatedWs = {
               ...baseWs,
               name,
               cnpj,
               niche,
-              hasScheduling,
+              hasScheduling: mergedFeatures.scheduling,
+              enabledFeatures: mergedFeatures,
               schedulingConfig: baseWs.schedulingConfig
-                ? { ...baseWs.schedulingConfig, enabled: hasScheduling }
-                : { ...DEFAULT_SCHEDULING_CONFIG, enabled: hasScheduling },
+                ? { ...baseWs.schedulingConfig, enabled: mergedFeatures.scheduling }
+                : { ...DEFAULT_SCHEDULING_CONFIG, enabled: mergedFeatures.scheduling },
               appointments: Array.isArray(baseWs.appointments) ? baseWs.appointments : [],
               disabledSections: nextDisabled,
               users: nextUsers,
@@ -1474,12 +1535,24 @@ export function registerSaasRoutes(
             });
           }
 
+          const finalUpdatedFeatures = resolveCompanyFeatures({
+            id: companyId,
+            hasScheduling,
+            enabledFeatures: {
+              ...(currentSummary.enabledFeatures || {}),
+              ...(updatedWs?.enabledFeatures || {}),
+              ...(body.enabledFeatures || {}),
+              scheduling: hasScheduling,
+            },
+          });
+
           const updatedSummary: SaasCompanySummary = {
             ...currentSummary,
             name,
             cnpj,
             niche,
-            hasScheduling,
+            hasScheduling: finalUpdatedFeatures.scheduling,
+            enabledFeatures: finalUpdatedFeatures,
             status,
             plan,
             monthlyPrice,
@@ -1510,12 +1583,21 @@ export function registerSaasRoutes(
           validRegistryIdsForCreate,
           false
         );
+        const newFeatures = resolveCompanyFeatures({
+          id: companyId,
+          hasScheduling,
+          enabledFeatures: {
+            ...(body?.enabledFeatures || {}),
+            scheduling: hasScheduling,
+          },
+        });
         const newWorkspace = buildNewTenantWorkspace({
           id: companyId,
           name,
           cnpj,
           niche,
-          hasScheduling,
+          hasScheduling: newFeatures.scheduling,
+          enabledFeatures: newFeatures,
           status,
           plan,
           monthlyPrice,
@@ -1538,7 +1620,8 @@ export function registerSaasRoutes(
           name,
           cnpj,
           niche,
-          hasScheduling,
+          hasScheduling: newFeatures.scheduling,
+          enabledFeatures: newFeatures,
           status,
           plan,
           monthlyPrice,

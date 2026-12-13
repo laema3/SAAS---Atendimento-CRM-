@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowUpRight,
   Ban,
+  Bot,
   Building2,
   Calendar,
   Check,
@@ -17,6 +18,7 @@ import {
   EyeOff,
   Facebook,
   Instagram,
+  Kanban,
   KeyRound,
   Link2,
   Loader2,
@@ -42,10 +44,13 @@ import {
   disconnectMeta,
   getMetaOAuthUrl,
   getMetaStatus,
+  isTrustedOAuthOrigin,
   MetaStatusResponse,
 } from '../services/metaApi';
 import {
+  DEFAULT_PLAN_FEATURES,
   NicheType,
+  resolveCompanyFeatures,
   SaasCompanyStatus,
   SaasCompanySummary,
   SaasPlanId,
@@ -110,6 +115,8 @@ export const RedesSociaisScreen: React.FC = () => {
   const [status, setStatus] = useState<MetaStatusResponse | null>(metaStatus);
   const [loading, setLoading] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const metaPopupRef = useRef<Window | null>(null);
+  const metaPollTimerRef = useRef<number | null>(null);
 
   // SaaS Multi-Tenant Panel state
   const [searchTerm, setSearchTerm] = useState('');
@@ -125,6 +132,9 @@ export const RedesSociaisScreen: React.FC = () => {
   const [compCnpj, setCompCnpj] = useState('');
   const [compNiche, setCompNiche] = useState<NicheType>('clinica_estetica');
   const [compHasScheduling, setCompHasScheduling] = useState<boolean>(true);
+  const [compSocialChannels, setCompSocialChannels] = useState<boolean>(false);
+  const [compSocialAiTriage, setCompSocialAiTriage] = useState<boolean>(false);
+  const [compSocialKanbanSync, setCompSocialKanbanSync] = useState<boolean>(false);
   const [compPlan, setCompPlan] = useState<SaasPlanId>('profissional');
   const [compStatus, setCompStatus] = useState<SaasCompanyStatus>('ativo');
   const [compPrice, setCompPrice] = useState<number>(297);
@@ -379,21 +389,28 @@ export const RedesSociaisScreen: React.FC = () => {
     };
     void load();
 
-    const handlePopupMessage = (event: MessageEvent) => {
-      const origin = event.origin || '';
-      if (
-        !origin.endsWith('.run.app') &&
-        !origin.includes('localhost') &&
-        !origin.includes('127.0.0.1')
-      ) {
-        return;
+    const stopMetaPolling = () => {
+      if (metaPollTimerRef.current !== null) {
+        window.clearInterval(metaPollTimerRef.current);
+        metaPollTimerRef.current = null;
       }
+    };
+
+    const handlePopupMessage = (event: MessageEvent) => {
+      if (!isTrustedOAuthOrigin(event.origin)) return;
+      if (!metaPopupRef.current || event.source !== metaPopupRef.current) return;
       if (event.data?.type === 'META_OAUTH_SUCCESS') {
+        stopMetaPolling();
+        metaPopupRef.current = null;
+        setLoading(false);
         showToast('Instagram e Facebook conectados com sucesso!', 'success');
         logAudit('Conectou canais Meta (Instagram/Facebook)', 'Meta Graph API');
         void refreshMetaStatus();
         void load();
       } else if (event.data?.type === 'META_OAUTH_ERROR') {
+        stopMetaPolling();
+        metaPopupRef.current = null;
+        setLoading(false);
         showToast(
           typeof event.data?.error === 'string'
             ? event.data.error
@@ -408,6 +425,7 @@ export const RedesSociaisScreen: React.FC = () => {
     return () => {
       active = false;
       window.removeEventListener('message', handlePopupMessage);
+      stopMetaPolling();
     };
   }, [logAudit, refreshMetaStatus, showToast]);
 
@@ -425,7 +443,11 @@ export const RedesSociaisScreen: React.FC = () => {
     const defaultSeg = segments[0] || { id: 'clinica_estetica', hasScheduling: true };
     setCompNiche(defaultSeg.id);
     setCompHasScheduling(Boolean(defaultSeg.hasScheduling ?? true));
-    setCompPlan('profissional');
+    const defaultPlan: SaasPlanId = 'profissional';
+    setCompPlan(defaultPlan);
+    setCompSocialChannels(DEFAULT_PLAN_FEATURES[defaultPlan].socialChannels);
+    setCompSocialAiTriage(DEFAULT_PLAN_FEATURES[defaultPlan].socialAiTriage);
+    setCompSocialKanbanSync(DEFAULT_PLAN_FEATURES[defaultPlan].socialKanbanSync);
     setCompStatus('ativo');
     setCompPrice(297);
     setCompMaxUsers(15);
@@ -445,11 +467,18 @@ export const RedesSociaisScreen: React.FC = () => {
     const targetNiche = comp.niche || 'outro';
     setCompNiche(targetNiche);
     const seg = segments.find((s) => s.id === targetNiche);
-    setCompHasScheduling(
-      typeof comp.hasScheduling === 'boolean'
-        ? comp.hasScheduling
-        : Boolean(seg?.hasScheduling)
-    );
+    const resolvedFeatures = resolveCompanyFeatures({
+      id: comp.id,
+      hasScheduling:
+        typeof comp.hasScheduling === 'boolean'
+          ? comp.hasScheduling
+          : Boolean(seg?.hasScheduling),
+      enabledFeatures: comp.enabledFeatures,
+    });
+    setCompHasScheduling(resolvedFeatures.scheduling);
+    setCompSocialChannels(resolvedFeatures.socialChannels);
+    setCompSocialAiTriage(resolvedFeatures.socialAiTriage);
+    setCompSocialKanbanSync(resolvedFeatures.socialKanbanSync);
     setCompPlan(comp.plan || 'profissional');
     setCompStatus(comp.status || 'ativo');
     setCompPrice(comp.monthlyPrice ?? PLAN_LABELS[comp.plan || 'profissional'].defaultPrice);
@@ -473,11 +502,19 @@ export const RedesSociaisScreen: React.FC = () => {
     );
   };
 
+  const applyPlanFeatureDefaults = (plan: SaasPlanId) => {
+    const preset = DEFAULT_PLAN_FEATURES[plan];
+    setCompSocialChannels(preset.socialChannels);
+    setCompSocialAiTriage(preset.socialAiTriage);
+    setCompSocialKanbanSync(preset.socialKanbanSync);
+  };
+
   const handlePlanChange = (nextPlan: SaasPlanId) => {
     setCompPlan(nextPlan);
     if (!editingCompanyId) {
       setCompPrice(PLAN_LABELS[nextPlan].defaultPrice);
       setCompMaxUsers(PLAN_LABELS[nextPlan].defaultUsers);
+      applyPlanFeatureDefaults(nextPlan);
     }
   };
 
@@ -507,6 +544,12 @@ export const RedesSociaisScreen: React.FC = () => {
       cnpj: compCnpj.trim(),
       niche: compNiche,
       hasScheduling: compHasScheduling,
+      enabledFeatures: {
+        scheduling: compHasScheduling,
+        socialChannels: compSocialChannels,
+        socialAiTriage: compSocialChannels && compSocialAiTriage,
+        socialKanbanSync: compSocialChannels && compSocialKanbanSync,
+      },
       plan: compPlan,
       status: compStatus,
       monthlyPrice: Number(compPrice) || 0,
@@ -601,39 +644,68 @@ export const RedesSociaisScreen: React.FC = () => {
 
   const handleConnectMeta = async () => {
     setLoading(true);
-    const res = await getMetaOAuthUrl();
-    setLoading(false);
+    try {
+      const res = await getMetaOAuthUrl(activeCompany.id);
+      if (!res.ok || !res.url) {
+        setLoading(false);
+        showToast(
+          res.error ||
+            'Configure META_APP_ID e META_APP_SECRET nos Segredos para iniciar a conexão.',
+          'warning'
+        );
+        return;
+      }
 
-    if (!res.ok || !res.url) {
-      showToast(
-        res.error ||
-          'Configure META_APP_ID e META_APP_SECRET nos Segredos para iniciar a conexão.',
-        'warning'
+      const popup = window.open(
+        res.url,
+        'laema_meta_oauth',
+        'width=620,height=720,noopener=no,noreferrer=no'
       );
-      return;
-    }
+      if (!popup) {
+        setLoading(false);
+        showToast(
+          'Pop-up bloqueado pelo navegador. Libere pop-ups para este site e clique novamente.',
+          'warning'
+        );
+        return;
+      }
 
-    const popup = window.open(
-      res.url,
-      'laema_meta_oauth',
-      'width=620,height=720,noopener=no'
-    );
-    if (!popup) {
-      showToast(
-        'Pop-up bloqueado pelo navegador. Libere pop-ups para este site e clique novamente.',
-        'warning'
-      );
+      metaPopupRef.current = popup;
+      if (metaPollTimerRef.current !== null) {
+        window.clearInterval(metaPollTimerRef.current);
+      }
+      metaPollTimerRef.current = window.setInterval(async () => {
+        if (!popup.closed) return;
+        if (metaPollTimerRef.current !== null) {
+          window.clearInterval(metaPollTimerRef.current);
+          metaPollTimerRef.current = null;
+        }
+        metaPopupRef.current = null;
+        setLoading(false);
+        await refreshMetaStatus();
+        try {
+          const snap = await getMetaStatus(activeCompany.id);
+          setStatus(snap);
+        } catch {}
+      }, 500);
+    } catch {
+      setLoading(false);
+      showToast('Erro ao iniciar conexão OAuth com a Meta.', 'warning');
     }
   };
 
   const handleDisconnect = async () => {
     setLoading(true);
     try {
-      const updated = await disconnectMeta();
-      setStatus(updated);
-      await refreshMetaStatus();
-      logAudit('Desconectou canais Meta (Instagram/Facebook)', 'Meta Graph API');
-      showToast('Instagram e Facebook desconectados.', 'info');
+      const res = await disconnectMeta(activeCompany.id);
+      if (res.ok && res.status) {
+        setStatus(res.status);
+        await refreshMetaStatus();
+        logAudit('Desconectou canais Meta (Instagram/Facebook)', 'Meta Graph API');
+        showToast('Instagram e Facebook desconectados.', 'info');
+      } else {
+        showToast(res.error || 'Erro ao desconectar Meta.', 'warning');
+      }
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : 'Erro ao desconectar Meta.',
@@ -945,7 +1017,28 @@ export const RedesSociaisScreen: React.FC = () => {
                           {(comp.hasScheduling || isSegmentLinkedToScheduling(comp.niche)) && (
                             <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-sky-50 text-sky-700 border border-sky-200">
                               <Calendar className="w-3.5 h-3.5" />
-                              Agendamento Ativo (08:00–18:00)
+                              Agendamento
+                            </span>
+                          )}
+
+                          {resolveCompanyFeatures(comp).socialChannels && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-pink-50 text-[#E1306C] border border-pink-200">
+                              <Instagram className="w-3.5 h-3.5" />
+                              Redes Sociais
+                            </span>
+                          )}
+
+                          {resolveCompanyFeatures(comp).socialAiTriage && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-purple-50 text-[#6D28D9] border border-purple-200">
+                              <Bot className="w-3.5 h-3.5" />
+                              IA Social
+                            </span>
+                          )}
+
+                          {resolveCompanyFeatures(comp).socialKanbanSync && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                              <Kanban className="w-3.5 h-3.5" />
+                              Kanban Social
                             </span>
                           )}
                         </div>
@@ -1694,6 +1787,124 @@ export const RedesSociaisScreen: React.FC = () => {
                       <option value="ativo">Ativo (Liberado)</option>
                       <option value="bloqueado">Bloqueado (Suspenso)</option>
                     </select>
+                  </div>
+                </div>
+
+                {/* Recursos opcionais habilitáveis via checkbox por empresa/plano */}
+                <div className="rounded-xl border border-purple-200/80 bg-purple-50/40 p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-bold text-slate-900">
+                        Recursos habilitados para esta empresa (Checkboxes)
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        Marque ou desmarque livremente quais módulos entram no plano contratado pelo cliente.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => applyPlanFeatureDefaults(compPlan)}
+                      className="text-[11px] font-semibold text-[#6D28D9] hover:underline"
+                    >
+                      Aplicar padrão do plano {PLAN_LABELS[compPlan].label}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-white border border-slate-200 hover:border-purple-300 cursor-pointer transition-colors">
+                      <input
+                        type="checkbox"
+                        checked={compSocialChannels}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setCompSocialChannels(next);
+                          if (!next) {
+                            setCompSocialAiTriage(false);
+                            setCompSocialKanbanSync(false);
+                          }
+                        }}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                          <Instagram className="w-3.5 h-3.5 text-[#E1306C] shrink-0" />
+                          Redes Sociais (Instagram + Facebook)
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                          Libera a conexão isolada do Instagram Direct e Facebook Messenger na Caixa de entrada.
+                        </p>
+                      </div>
+                    </label>
+
+                    <label
+                      className={`flex items-start gap-2.5 p-2.5 rounded-xl border transition-colors ${
+                        compSocialChannels
+                          ? 'bg-white border-slate-200 hover:border-purple-300 cursor-pointer'
+                          : 'bg-slate-50 border-slate-200/70 opacity-60 cursor-not-allowed'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={compSocialChannels && compSocialAiTriage}
+                        disabled={!compSocialChannels}
+                        onChange={(e) => setCompSocialAiTriage(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                          <Bot className="w-3.5 h-3.5 text-[#6D28D9] shrink-0" />
+                          IA nas Redes Sociais
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                          Ativa o Agente de IA, triagem e fora de horário para mensagens do Direct e Messenger.
+                        </p>
+                      </div>
+                    </label>
+
+                    <label
+                      className={`flex items-start gap-2.5 p-2.5 rounded-xl border transition-colors ${
+                        compSocialChannels
+                          ? 'bg-white border-slate-200 hover:border-purple-300 cursor-pointer'
+                          : 'bg-slate-50 border-slate-200/70 opacity-60 cursor-not-allowed'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={compSocialChannels && compSocialKanbanSync}
+                        disabled={!compSocialChannels}
+                        onChange={(e) => setCompSocialKanbanSync(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                          <Kanban className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                          Kanban Automático (Redes Sociais)
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                          Cria e movimenta leads de Instagram e Facebook automaticamente no funil de vendas.
+                        </p>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-white border border-slate-200 hover:border-purple-300 cursor-pointer transition-colors">
+                      <input
+                        type="checkbox"
+                        checked={compHasScheduling}
+                        onChange={(e) =>
+                          void handleToggleCompanySchedulingChoice(e.target.checked)
+                        }
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                          <Calendar className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                          Módulo de Agendamentos
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                          Habilita agenda por dia e horário (08:00 às 18:00 personalizável) para esta empresa.
+                        </p>
+                      </div>
+                    </label>
                   </div>
                 </div>
               </div>

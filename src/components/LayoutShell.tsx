@@ -11,6 +11,7 @@ import {
   Cloud,
   CloudOff,
   CreditCard,
+  Instagram,
   Kanban,
   KeyRound,
   LayoutDashboard,
@@ -124,6 +125,13 @@ export const NAV_ITEMS: NavItemDef[] = [
     label: 'Conexão WhatsApp',
     icon: Smartphone,
     dotColor: '#10B981',
+    masterOnly: true,
+  },
+  {
+    id: 'canais_sociais',
+    label: 'Redes Sociais',
+    icon: Instagram,
+    dotColor: '#E1306C',
     masterOnly: true,
   },
   {

@@ -29,6 +29,8 @@ import {
 } from '../firebase';
 import {
   AuditLogItem,
+  ChatMessage,
+  CompanyFeatureFlags,
   CompanyNiche,
   CompanyWorkspace,
   Contact,
@@ -54,6 +56,7 @@ import {
   DEFAULT_SAAS_SEGMENTS,
   LAEMA_MASTER_PASS_REV,
   isSectionAllowedForUser,
+  resolveCompanyFeatures,
 } from '../types/crm';
 import {
   INITIAL_COMPANY,
@@ -99,6 +102,7 @@ import {
   getMetaStatus,
   MetaStatusResponse,
   sendMetaMessage,
+  setActiveMetaCompanyId,
 } from '../services/metaApi';
 import { requestAiTriageReply } from '../services/aiApi';
 import { syncDealForConversationEvent } from '../utils/funnelAutomation';
@@ -334,6 +338,7 @@ interface CrmContextValue {
     cnpj: string;
     niche: CompanyNiche;
     hasScheduling?: boolean;
+    enabledFeatures?: Partial<CompanyFeatureFlags>;
     status: SaasCompanyStatus;
     plan: SaasPlanId;
     monthlyPrice: number;
@@ -1141,9 +1146,13 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [unlockedProtectedSections, setUnlockedProtectedSections] = useState<SectionId[]>([]);
   const [activeSectorId, setActiveSectorId] = useState<string>('');
 
-  // Keep WhatsApp API client pointed at the currently active company's isolated Baileys instance
+  // Keep WhatsApp and Meta API clients pointed at the currently active company's isolated instances
   useEffect(() => {
-    setActiveWhatsAppCompanyId(activeCompany.id || 'laema');
+    const cid = activeCompany.id || 'laema';
+    setActiveWhatsAppCompanyId(cid);
+    setActiveMetaCompanyId(cid);
+    lastMetaIncomingTsRef.current = 0;
+    seenMetaIdsRef.current.clear();
   }, [activeCompany.id]);
 
   const refreshSaasSegments = async (): Promise<void> => {
@@ -1680,6 +1689,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     cnpj: string;
     niche: CompanyNiche;
     hasScheduling?: boolean;
+    enabledFeatures?: Partial<CompanyFeatureFlags>;
     status: SaasCompanyStatus;
     plan: SaasPlanId;
     monthlyPrice: number;
@@ -1836,6 +1846,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     | 'logoUrl'
     | 'niche'
     | 'hasScheduling'
+    | 'enabledFeatures'
     | 'schedulingConfig'
     | 'businessHours'
     | 'chatbot'
@@ -1864,6 +1875,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       logoUrl: safeLogo,
       niche: comp.niche,
       hasScheduling: comp.hasScheduling,
+      enabledFeatures: comp.enabledFeatures,
       schedulingConfig: comp.schedulingConfig,
       businessHours: comp.businessHours,
       chatbot: comp.chatbot,
@@ -2075,6 +2087,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           remoteConfig.hasScheduling !== undefined
             ? remoteConfig.hasScheduling
             : prev.hasScheduling,
+        enabledFeatures:
+          remoteConfig.enabledFeatures !== undefined
+            ? remoteConfig.enabledFeatures
+            : prev.enabledFeatures,
         schedulingConfig: remoteConfig.schedulingConfig ?? prev.schedulingConfig,
         businessHours: remoteConfig.businessHours ?? prev.businessHours,
         chatbot: remoteConfig.chatbot ?? prev.chatbot,
@@ -4621,15 +4637,26 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [activeCompany.id, isAuthenticated]);
 
-  // Poll Meta (Instagram Direct & Facebook Messenger) status and incoming messages
+  // Poll Meta (Instagram Direct & Facebook Messenger) status and incoming messages per active company
   useEffect(() => {
+    if (!isAuthenticated) return;
     let active = true;
+    const targetCid = activeCompany.id || 'laema';
+    setActiveMetaCompanyId(targetCid);
 
     const syncMeta = async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
+      if (!active || activeCompanyRef.current.id !== targetCid) return;
+
+      const features = resolveCompanyFeatures(activeCompanyRef.current);
+      if (!features.socialChannels) {
+        setMetaStatus(null);
+        return;
+      }
+
       try {
-        const snapshot = await getMetaStatus();
-        if (!active) return;
+        const snapshot = await getMetaStatus(targetCid);
+        if (!active || activeCompanyRef.current.id !== targetCid) return;
         setMetaStatus(snapshot);
 
         if (!snapshot.instagram.connected && !snapshot.facebook.connected) {
@@ -4637,9 +4664,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         const incomingMeta = await getIncomingMetaMessages(
-          lastMetaIncomingTsRef.current
+          lastMetaIncomingTsRef.current,
+          targetCid
         );
-        if (!active || incomingMeta.length === 0) return;
+        if (!active || activeCompanyRef.current.id !== targetCid || incomingMeta.length === 0) {
+          return;
+        }
 
         for (const msg of incomingMeta) {
           if (msg.timestamp > lastMetaIncomingTsRef.current) {
@@ -4652,10 +4682,45 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             msg.channel === 'instagram' ? 'Instagram' : 'Facebook';
           const timeStr = formatCurrentTime();
           const currentComp = activeCompanyRef.current;
+          const currentFeatures = resolveCompanyFeatures(currentComp);
+          if (!currentFeatures.socialChannels) break;
+
+          const existingContactBefore = currentComp.contacts.find(
+            (c) =>
+              c.channel === msg.channel &&
+              c.externalRecipientId === msg.senderId
+          );
+          const contactIdResolved =
+            existingContactBefore?.id || `ct-${msg.channel}-${msg.senderId}`;
+          const existingConvBefore = currentComp.conversations.find(
+            (c) => c.contactId === contactIdResolved
+          );
+          const wasFinishedMeta = existingConvBefore?.status === 'finalizada';
+          const resolvedConvId =
+            existingConvBefore?.id ||
+            `conv-${msg.channel}-${msg.senderId}`;
+
+          if (wasFinishedMeta) {
+            const cooldownKey = `${targetCid}:${msg.channel}:${msg.senderId}`;
+            autoReplyCooldownRef.current.delete(`ooh:${cooldownKey}`);
+            autoReplyCooldownRef.current.delete(`welcome:${cooldownKey}`);
+          }
+
+          const chatMsg: ChatMessage = {
+            id: `meta-in-${msg.id}`,
+            sender: 'client',
+            type: (msg.type || 'text') as ChatMessage['type'],
+            text: msg.text,
+            mediaUrl: msg.mediaUrl,
+            timestamp: timeStr,
+            timestampMs: msg.timestamp || Date.now(),
+            read: false,
+          };
 
           hasPendingLocalWorkspaceEditRef.current = true;
           isApplyingRemoteRef.current = false;
           setActiveCompany((comp) => {
+            if (comp.id !== targetCid) return comp;
             const existingIdx = comp.contacts.findIndex(
               (c) =>
                 c.channel === msg.channel &&
@@ -4678,7 +4743,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               nextContacts[existingIdx] = contact;
             } else {
               contact = {
-                id: `ct-${msg.channel}-${msg.senderId}`,
+                id: contactIdResolved,
                 name: msg.senderName,
                 phone:
                   msg.senderHandle ||
@@ -4703,53 +4768,43 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const existingConv = comp.conversations.find(
               (c) => c.contactId === contact.id
             );
-            const chatMsg = {
-              id: `meta-in-${msg.id}`,
-              sender: 'client' as const,
-              type: (msg.type || 'text') as any,
-              text: msg.text,
-              mediaUrl: msg.mediaUrl,
-              timestamp: timeStr,
-              timestampMs: msg.timestamp || Date.now(),
-              read: false,
-            };
 
             let nextConversations = comp.conversations;
+            let activeConvForDeal: Conversation;
             if (existingConv) {
-              const wasFinishedMeta = existingConv.status === 'finalizada';
-              nextConversations = comp.conversations.map((c) =>
-                c.id === existingConv.id
+              const isReopen = existingConv.status === 'finalizada';
+              activeConvForDeal = {
+                ...existingConv,
+                channel: msg.channel,
+                status: 'aberta' as const,
+                ...(isReopen
                   ? {
-                      ...c,
-                      channel: msg.channel,
-                      status: 'aberta' as const,
-                      ...(wasFinishedMeta
-                        ? {
-                            sectorId: comp.sectors[0]?.id || c.sectorId,
-                            assigneeId: '',
-                            claimedByAssignee: false,
-                            aiTriageStatus: undefined,
-                            aiTriageTurns: 0,
-                            aiTransferredSectorName: undefined,
-                            aiTransferReason: undefined,
-                            closingReason: undefined,
-                            closingNote: undefined,
-                            closedAt: undefined,
-                            closedBy: undefined,
-                            startedAt: timeStr,
-                          }
-                        : {}),
-                      unanswered: true,
-                      unreadCount: c.unreadCount + 1,
-                      lastMessage: msg.text,
-                      lastMessageTime: timeStr,
-                      messages: [...c.messages, chatMsg],
+                      sectorId: comp.sectors[0]?.id || existingConv.sectorId,
+                      assigneeId: '',
+                      claimedByAssignee: false,
+                      aiTriageStatus: undefined,
+                      aiTriageTurns: 0,
+                      aiTransferredSectorName: undefined,
+                      aiTransferReason: undefined,
+                      closingReason: undefined,
+                      closingNote: undefined,
+                      closedAt: undefined,
+                      closedBy: undefined,
+                      startedAt: timeStr,
                     }
-                  : c
+                  : {}),
+                unanswered: true,
+                unreadCount: existingConv.unreadCount + 1,
+                lastMessage: msg.text,
+                lastMessageTime: timeStr,
+                messages: [...existingConv.messages, chatMsg],
+              };
+              nextConversations = comp.conversations.map((c) =>
+                c.id === existingConv.id ? activeConvForDeal : c
               );
             } else {
-              const newConv: Conversation = {
-                id: `conv-${msg.channel}-${Date.now()}`,
+              activeConvForDeal = {
+                id: resolvedConvId,
                 contactId: contact.id,
                 channel: msg.channel,
                 sectorId: comp.sectors[0]?.id || '',
@@ -4765,13 +4820,27 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 transfersCount: 0,
                 messages: [chatMsg],
               };
-              nextConversations = [newConv, ...comp.conversations];
+              nextConversations = [activeConvForDeal, ...comp.conversations];
             }
+
+            const nextDeals = currentFeatures.socialKanbanSync
+              ? syncDealForConversationEvent(comp, {
+                  conversationId: activeConvForDeal.id,
+                  contactId: contact.id,
+                  contactName: contact.name,
+                  sectorId: activeConvForDeal.sectorId,
+                  event: 'incoming',
+                  serviceHint: msg.text,
+                  extraTextHints: [channelLabel],
+                  source: msg.channel,
+                })
+              : comp.deals;
 
             return {
               ...comp,
               contacts: nextContacts,
               conversations: nextConversations,
+              deals: nextDeals,
             };
           });
 
@@ -4790,17 +4859,37 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ].slice(0, 20)
           );
 
-          // Automatic out-of-hours reply on Instagram / Facebook (60m cooldown per sender)
+          // Skip all automatic replies / AI triage if disabled via company checkbox
+          if (!currentFeatures.socialAiTriage) {
+            continue;
+          }
+
+          // Only automate for live recent messages (within 5 min) so stale history doesn't spam
+          const isRecentLiveMsg =
+            !msg.timestamp || Date.now() - msg.timestamp < 5 * 60 * 1000;
+          if (!isRecentLiveMsg) {
+            continue;
+          }
+
+          const wasClaimedByHuman =
+            !wasFinishedMeta &&
+            Boolean(
+              existingConvBefore?.claimedByAssignee &&
+                existingConvBefore?.assigneeId
+            );
+          const cooldownKey = `${targetCid}:${msg.channel}:${msg.senderId}`;
+
+          // 1) Automatic out-of-hours reply on Instagram / Facebook (60m cooldown per sender)
           const hoursEval = evaluateBusinessHours(currentComp.businessHours);
           if (
             !hoursEval.isOpen &&
             currentComp.businessHours.outOfHoursEnabled
           ) {
-            const cooldownKey = `${msg.channel}:${msg.senderId}`;
+            const oohCooldownKey = `ooh:${cooldownKey}`;
             const lastSentAt =
-              autoReplyCooldownRef.current.get(cooldownKey) || 0;
+              autoReplyCooldownRef.current.get(oohCooldownKey) || 0;
             if (Date.now() - lastSentAt > 60 * 60 * 1000) {
-              autoReplyCooldownRef.current.set(cooldownKey, Date.now());
+              autoReplyCooldownRef.current.set(oohCooldownKey, Date.now());
               const absenceText = interpolateTemplate(
                 currentComp.businessHours.outOfHoursMessage,
                 {
@@ -4815,30 +4904,336 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 type: 'text' as const,
                 text: absenceText,
                 timestamp: timeStr,
+                timestampMs: Date.now(),
                 read: true,
               };
               hasPendingLocalWorkspaceEditRef.current = true;
               isApplyingRemoteRef.current = false;
-              setActiveCompany((comp) => ({
-                ...comp,
-                conversations: comp.conversations.map((c) => {
-                  const ct = comp.contacts.find((x) => x.id === c.contactId);
-                  if (
-                    ct?.channel === msg.channel &&
-                    ct?.externalRecipientId === msg.senderId
-                  ) {
-                    const already = c.messages.some((m) => m.id === autoMetaMsg.id);
+              setActiveCompany((comp) => {
+                if (comp.id !== targetCid) return comp;
+                return {
+                  ...comp,
+                  conversations: comp.conversations.map((c) => {
+                    if (c.id !== resolvedConvId) return c;
+                    const already = c.messages.some(
+                      (m) => m.id === autoMetaMsg.id
+                    );
                     return {
                       ...c,
                       lastMessage: absenceText,
                       lastMessageTime: timeStr,
                       messages: already ? c.messages : [...c.messages, autoMetaMsg],
                     };
+                  }),
+                };
+              });
+              void sendMetaMessage(msg.channel, msg.senderId, absenceText, targetCid);
+            }
+            continue;
+          }
+
+          // 2) Live AI Agent First-Contact Triage & Automatic Sector Transfer on Social Channels
+          const aiAgentCfg = currentComp.chatbot?.aiAgent;
+          const aiAlreadyFinishedOrPaused =
+            !wasFinishedMeta &&
+            (existingConvBefore?.aiTriageStatus === 'transferido' ||
+              existingConvBefore?.aiTriageStatus === 'assumido_humano' ||
+              existingConvBefore?.aiTriageStatus === 'pausado');
+
+          if (
+            aiAgentCfg?.enabled &&
+            !wasClaimedByHuman &&
+            !aiAlreadyFinishedOrPaused
+          ) {
+            const lockKey = `${targetCid}:${resolvedConvId}`;
+            if (!aiTriageInFlightRef.current.has(lockKey)) {
+              aiTriageInFlightRef.current.add(lockKey);
+              const contactDisplayName =
+                existingContactBefore?.name || msg.senderName;
+              const nicheSeg = saasSegments.find(
+                (s) => s.id === currentComp.niche
+              );
+              const baseMsgs = wasFinishedMeta
+                ? [chatMsg]
+                : [...(existingConvBefore?.messages || []), chatMsg];
+              const triageMessages = sliceMessagesSinceLastClosure(baseMsgs)
+                .slice(-16)
+                .map((m) => ({
+                  sender: m.sender,
+                  senderName: m.senderName,
+                  type: m.type,
+                  text: m.text,
+                  timestamp: m.timestamp,
+                  audioTranscription: m.audioTranscription,
+                }));
+              const currentTurns = wasFinishedMeta
+                ? 0
+                : existingConvBefore?.aiTriageTurns || 0;
+
+              void (async () => {
+                try {
+                  const aiRes = await requestAiTriageReply({
+                    companyId: targetCid,
+                    companyName: currentComp.name,
+                    nicheLabel: nicheSeg?.label || currentComp.niche,
+                    contactName: contactDisplayName,
+                    agentName: aiAgentCfg.agentName || 'Assistente Virtual IA',
+                    tone: aiAgentCfg.tone || 'cordial',
+                    instructions: aiAgentCfg.instructions || '',
+                    transferMessageTemplate:
+                      aiAgentCfg.transferMessageTemplate || '',
+                    collectNameBeforeTransfer: Boolean(
+                      aiAgentCfg.collectNameBeforeTransfer
+                    ),
+                    aiTurnsUsed: currentTurns,
+                    maxTurnsBeforeTransfer:
+                      aiAgentCfg.maxTurnsBeforeTransfer || 4,
+                    fallbackSectorId: aiAgentCfg.fallbackSectorId || '',
+                    sectors: currentComp.sectors.map((sec) => ({
+                      id: sec.id,
+                      name: sec.name,
+                      description: sec.description,
+                      aiRule: aiAgentCfg.sectorRules?.[sec.id] || '',
+                    })),
+                    messages: triageMessages,
+                  });
+
+                  if (!active || activeCompanyRef.current.id !== targetCid) {
+                    return;
                   }
-                  return c;
-                }),
-              }));
-              void sendMetaMessage(msg.channel, msg.senderId, absenceText);
+
+                  const latestConv = activeCompanyRef.current.conversations.find(
+                    (c) => c.id === resolvedConvId
+                  );
+                  if (
+                    latestConv &&
+                    (latestConv.claimedByAssignee ||
+                      latestConv.aiTriageStatus === 'assumido_humano' ||
+                      latestConv.aiTriageStatus === 'pausado' ||
+                      latestConv.status === 'finalizada')
+                  ) {
+                    return;
+                  }
+
+                  if (aiRes.ok && aiRes.reply) {
+                    const nowTime = formatCurrentTime();
+                    const replyText = aiRes.reply;
+                    const agentLabel =
+                      aiAgentCfg.agentName || 'Assistente Virtual IA';
+                    const aiChatMsg = {
+                      id: `meta-ai-${msg.id}`,
+                      sender: 'agent' as const,
+                      senderName: agentLabel,
+                      type: 'text' as const,
+                      text: replyText,
+                      timestamp: nowTime,
+                      timestampMs: Date.now(),
+                      read: true,
+                    };
+                    const didTransfer =
+                      aiRes.action === 'transfer' &&
+                      Boolean(aiRes.targetSectorId);
+                    const transferSysMsg = didTransfer
+                      ? {
+                          id: `sys-meta-ai-tr-${msg.id}`,
+                          sender: 'system' as const,
+                          type: 'system' as const,
+                          text: `${agentLabel} transferiu automaticamente para o setor ${aiRes.targetSectorName || 'Atendimento'}${aiRes.reason ? ` · Motivo: ${aiRes.reason}` : ''}.`,
+                          timestamp: nowTime,
+                          timestampMs: Date.now() + 1,
+                        }
+                      : null;
+
+                    hasPendingLocalWorkspaceEditRef.current = true;
+                    isApplyingRemoteRef.current = false;
+                    setActiveCompany((comp) => {
+                      if (comp.id !== targetCid) return comp;
+                      const nextConversations = comp.conversations.map((c) => {
+                        if (c.id !== resolvedConvId) return c;
+                        const alreadyLogged = c.messages.some(
+                          (m) => m.id === aiChatMsg.id
+                        );
+                        const nextMsgs = alreadyLogged
+                          ? c.messages
+                          : transferSysMsg
+                          ? [...c.messages, aiChatMsg, transferSysMsg]
+                          : [...c.messages, aiChatMsg];
+                        return {
+                          ...c,
+                          sectorId:
+                            didTransfer && aiRes.targetSectorId
+                              ? aiRes.targetSectorId
+                              : c.sectorId,
+                          assigneeId: didTransfer ? '' : c.assigneeId,
+                          claimedByAssignee: didTransfer
+                            ? false
+                            : c.claimedByAssignee,
+                          aiTriageStatus: didTransfer
+                            ? ('transferido' as const)
+                            : ('ativo' as const),
+                          aiTriageTurns: (c.aiTriageTurns || 0) + 1,
+                          aiTransferredSectorName: didTransfer
+                            ? aiRes.targetSectorName || ''
+                            : c.aiTransferredSectorName,
+                          aiTransferReason:
+                            aiRes.reason || c.aiTransferReason,
+                          transfersCount: didTransfer
+                            ? (c.transfersCount || 0) + 1
+                            : c.transfersCount,
+                          unanswered: didTransfer ? true : false,
+                          lastMessage: replyText,
+                          lastMessageTime: nowTime,
+                          messages: nextMsgs,
+                        };
+                      });
+
+                      const targetConvForDeal = nextConversations.find(
+                        (c) => c.id === resolvedConvId
+                      );
+                      const nextDeals =
+                        didTransfer &&
+                        targetConvForDeal &&
+                        resolveCompanyFeatures(comp).socialKanbanSync
+                          ? syncDealForConversationEvent(comp, {
+                              conversationId: targetConvForDeal.id,
+                              contactId: targetConvForDeal.contactId,
+                              contactName: contactDisplayName,
+                              sectorId: aiRes.targetSectorId,
+                              event: 'ai_transfer',
+                              serviceHint: aiRes.reason || msg.text,
+                              extraTextHints: [
+                                channelLabel,
+                                aiRes.targetSectorName,
+                                ...targetConvForDeal.messages
+                                  .filter((m) => m.sender === 'client')
+                                  .slice(-5)
+                                  .map((m) => m.text),
+                              ],
+                              source: msg.channel,
+                            })
+                          : comp.deals;
+
+                      return {
+                        ...comp,
+                        conversations: nextConversations,
+                        deals: nextDeals,
+                      };
+                    });
+
+                    void sendMetaMessage(
+                      msg.channel,
+                      msg.senderId,
+                      replyText,
+                      targetCid
+                    );
+                  }
+                } catch {
+                  // Ignore transient AI triage error
+                } finally {
+                  aiTriageInFlightRef.current.delete(lockKey);
+                }
+              })();
+            }
+          } else if (
+            currentComp.chatbot &&
+            (currentComp.chatbot.trigger === 'sempre' ||
+              (currentComp.chatbot.trigger === 'sem_atendente' &&
+                !wasClaimedByHuman) ||
+              (currentComp.chatbot.trigger === 'fora_horario' &&
+                !hoursEval.isOpen)) &&
+            !wasClaimedByHuman &&
+            (Boolean(currentComp.chatbot.welcomeMessage?.trim()) ||
+              currentComp.chatbot.options.length > 0)
+          ) {
+            // 3) Classic numbered menu & welcome auto-reply on Social Channels
+            const trimmed = (msg.text || '').trim();
+            const matchedOpt = currentComp.chatbot.options.find(
+              (o) => String(o.number) === trimmed
+            );
+            let replyText: string | null = null;
+            let autoRouteSectorId: string | undefined;
+
+            if (matchedOpt) {
+              replyText = matchedOpt.replyText;
+              if (
+                matchedOpt.action === 'enviar_setor' &&
+                matchedOpt.targetSectorId
+              ) {
+                autoRouteSectorId = matchedOpt.targetSectorId;
+              }
+            } else {
+              const welcomeCooldownKey = `welcome:${cooldownKey}`;
+              const lastWelcome =
+                autoReplyCooldownRef.current.get(welcomeCooldownKey) || 0;
+              if (Date.now() - lastWelcome > 60 * 60 * 1000) {
+                autoReplyCooldownRef.current.set(welcomeCooldownKey, Date.now());
+                const menuLines = currentComp.chatbot.options
+                  .map((o) => `*${o.number}* - ${o.label}`)
+                  .join('\n');
+                replyText = menuLines
+                  ? `${currentComp.chatbot.welcomeMessage}\n\n${menuLines}`
+                  : currentComp.chatbot.welcomeMessage;
+              }
+            }
+
+            if (replyText) {
+              const finalReply = replyText;
+              const botMsg = {
+                id: `meta-bot-${msg.id}`,
+                sender: 'agent' as const,
+                senderName: 'Atendimento automático',
+                type: 'text' as const,
+                text: finalReply,
+                timestamp: timeStr,
+                timestampMs: Date.now(),
+                read: true,
+              };
+              hasPendingLocalWorkspaceEditRef.current = true;
+              isApplyingRemoteRef.current = false;
+              setActiveCompany((comp) => {
+                if (comp.id !== targetCid) return comp;
+                const nextConversations = comp.conversations.map((c) => {
+                  if (c.id !== resolvedConvId) return c;
+                  const already = c.messages.some((m) => m.id === botMsg.id);
+                  return {
+                    ...c,
+                    sectorId: autoRouteSectorId || c.sectorId,
+                    lastMessage: finalReply,
+                    lastMessageTime: timeStr,
+                    messages: already ? c.messages : [...c.messages, botMsg],
+                  };
+                });
+                const routedConv = nextConversations.find(
+                  (c) => c.id === resolvedConvId
+                );
+                const nextDeals =
+                  autoRouteSectorId &&
+                  routedConv &&
+                  resolveCompanyFeatures(comp).socialKanbanSync
+                    ? syncDealForConversationEvent(comp, {
+                        conversationId: routedConv.id,
+                        contactId: routedConv.contactId,
+                        contactName:
+                          existingContactBefore?.name || msg.senderName,
+                        sectorId: autoRouteSectorId,
+                        event: 'menu_transfer',
+                        serviceHint: matchedOpt?.label || msg.text,
+                        extraTextHints: [channelLabel],
+                        source: msg.channel,
+                      })
+                    : comp.deals;
+                return {
+                  ...comp,
+                  conversations: nextConversations,
+                  deals: nextDeals,
+                };
+              });
+              void sendMetaMessage(
+                msg.channel,
+                msg.senderId,
+                finalReply,
+                targetCid
+              );
             }
           }
         }
@@ -4855,7 +5250,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       active = false;
       window.clearInterval(metaInterval);
     };
-  }, []);
+  }, [activeCompany.id, isAuthenticated]);
 
   // Subscribe to Firebase Auth
   useEffect(() => {
@@ -5559,8 +5954,13 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const refreshMetaStatus = async (): Promise<void> => {
+    const comp = activeCompanyRef.current;
+    if (!resolveCompanyFeatures(comp).socialChannels) {
+      setMetaStatus(null);
+      return;
+    }
     try {
-      const snapshot = await getMetaStatus();
+      const snapshot = await getMetaStatus(comp.id || 'laema');
       setMetaStatus(snapshot);
     } catch {
       // Ignore transient refresh failure

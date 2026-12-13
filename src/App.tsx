@@ -4,6 +4,7 @@ import { LayoutShell } from './components/LayoutShell';
 import { CrmProvider, useCrm } from './context/CrmContext';
 import { AgendamentosScreen } from './screens/AgendamentosScreen';
 import { CaixaEntradaScreen } from './screens/CaixaEntradaScreen';
+import { CanaisSociaisScreen } from './screens/CanaisSociaisScreen';
 import { ChatbotScreen } from './screens/ChatbotScreen';
 import { CobrancasScreen } from './screens/CobrancasScreen';
 import { ConexaoWhatsAppScreen } from './screens/ConexaoWhatsAppScreen';
@@ -16,6 +17,7 @@ import { PainelScreen } from './screens/PainelScreen';
 import { RedesSociaisScreen } from './screens/RedesSociaisScreen';
 import { RelatoriosScreen } from './screens/RelatoriosScreen';
 import { SetoresUsuariosScreen } from './screens/SetoresUsuariosScreen';
+import { isSectionEnabledForCompany } from './types/crm';
 
 const ActiveScreenRouter: React.FC = () => {
   const { activeSection, activeCompany, isSuperAdmin } = useCrm();
@@ -43,6 +45,12 @@ const ActiveScreenRouter: React.FC = () => {
       return <SetoresUsuariosScreen />;
     case 'whatsapp':
       return <ConexaoWhatsAppScreen />;
+    case 'canais_sociais':
+      return isSectionEnabledForCompany(activeCompany, 'canais_sociais') ? (
+        <CanaisSociaisScreen />
+      ) : (
+        <PainelScreen />
+      );
     case 'redes_sociais':
       return activeCompany.id === 'laema' && isSuperAdmin ? (
         <RedesSociaisScreen />
