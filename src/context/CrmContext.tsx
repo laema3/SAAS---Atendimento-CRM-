@@ -78,6 +78,7 @@ import {
   cancelAutoFollowUp,
   clearAndResyncWhatsAppContacts,
   getIncomingWhatsAppMessages,
+  getIncomingWhatsAppMessagesBatch,
   getScheduledFollowUps,
   getWhatsAppContacts,
   getWhatsAppStatus,
@@ -198,6 +199,38 @@ function mergeWhatsAppContactsIntoList(
 
 const STORAGE_KEY = 'laema_crm_individual_v1';
 const CONFIG_BACKUP_STORAGE_KEY = 'laema_crm_config_backup_v1';
+const COMPANY_CACHE_STORAGE_PREFIX = 'laema_crm_company_cache_v1_';
+
+function getCompanyCacheStorageKey(companyId: string): string {
+  return `${COMPANY_CACHE_STORAGE_PREFIX}${(companyId || 'laema').trim() || 'laema'}`;
+}
+
+function loadCachedCompanyFromBrowser(companyId: string): Partial<CompanyWorkspace> | null {
+  const cleanId = (companyId || 'laema').trim() || 'laema';
+  try {
+    const rawPerComp = localStorage.getItem(getCompanyCacheStorageKey(cleanId));
+    if (rawPerComp) {
+      const parsed = JSON.parse(rawPerComp) as {
+        company?: Partial<CompanyWorkspace>;
+      };
+      if (parsed?.company && parsed.company.id === cleanId) {
+        return parsed.company;
+      }
+    }
+  } catch {}
+  try {
+    const rawMain = localStorage.getItem(STORAGE_KEY);
+    if (rawMain) {
+      const parsed = JSON.parse(rawMain) as {
+        company?: Partial<CompanyWorkspace>;
+      };
+      if (parsed?.company && parsed.company.id === cleanId) {
+        return parsed.company;
+      }
+    }
+  } catch {}
+  return null;
+}
 
 interface ToastMessage {
   id: string;
@@ -1155,7 +1188,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const loadedRaw = (data.workspace || data.config) as Partial<CompanyWorkspace> | null;
       const summary = saasCompanies.find((c) => c.id === cleanId);
 
-      const nextComp = upgradeToLSGuaratoWorkspace(
+      const baseComp = upgradeToLSGuaratoWorkspace(
         loadedRaw && typeof loadedRaw === 'object'
           ? { ...loadedRaw, id: cleanId }
           : {
@@ -1185,6 +1218,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
       );
 
+      const { workspace: nextComp, restoredFromLocal } =
+        mergeServerWorkspaceWithLocalBackup(
+          baseComp,
+          activeCompanyRef.current.id === cleanId
+            ? activeCompanyRef.current
+            : loadCachedCompanyFromBrowser(cleanId)
+        );
+
       const masterUser =
         nextComp.users.find((u) => u.role === 'master') || nextComp.users[0];
 
@@ -1193,10 +1234,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       lastAppliedServerTsRef.current = nowTs;
       lastAppliedConfigTsRef.current = Number(data.configUpdatedAt) || nowTs;
       lastSavedConfigJsonRef.current = JSON.stringify(extractCompanyConfig(nextComp));
-      lastSavedOperationalJsonRef.current = extractOperationalFingerprint(nextComp);
+      lastSavedOperationalJsonRef.current = extractOperationalFingerprint(baseComp);
       hasPendingLocalConfigEditRef.current = false;
-      hasPendingLocalWorkspaceEditRef.current = false;
-      isApplyingRemoteRef.current = true;
+      hasPendingLocalWorkspaceEditRef.current = restoredFromLocal;
+      isApplyingRemoteRef.current = !restoredFromLocal;
       lastIncomingTsRef.current = 0;
       seenIncomingIdsRef.current.clear();
       lastAutoSyncedContactsCountRef.current = -1;
@@ -1263,7 +1304,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setActiveWhatsAppCompanyId(resolvedId);
 
       const rawWs = (data.workspace || data.config) as Partial<CompanyWorkspace> | null;
-      const targetWorkspace: CompanyWorkspace =
+      const baseTargetWorkspace: CompanyWorkspace =
         rawWs && typeof rawWs === 'object'
           ? upgradeToLSGuaratoWorkspace({ ...rawWs, id: resolvedId })
           : upgradeToLSGuaratoWorkspace({
@@ -1276,6 +1317,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               conversations: [],
             });
 
+      const { workspace: targetWorkspace, restoredFromLocal } =
+        mergeServerWorkspaceWithLocalBackup(
+          baseTargetWorkspace,
+          activeCompanyRef.current.id === resolvedId
+            ? activeCompanyRef.current
+            : loadCachedCompanyFromBrowser(resolvedId)
+        );
+
       const nowTs = Number(data.updatedAt) || Date.now();
       lastRemoteUpdatedAtRef.current = nowTs;
       lastAppliedServerTsRef.current = nowTs;
@@ -1284,10 +1333,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         extractCompanyConfig(targetWorkspace)
       );
       lastSavedOperationalJsonRef.current =
-        extractOperationalFingerprint(targetWorkspace);
+        extractOperationalFingerprint(baseTargetWorkspace);
       hasPendingLocalConfigEditRef.current = false;
-      hasPendingLocalWorkspaceEditRef.current = false;
-      isApplyingRemoteRef.current = true;
+      hasPendingLocalWorkspaceEditRef.current = restoredFromLocal;
+      isApplyingRemoteRef.current = !restoredFromLocal;
       lastIncomingTsRef.current = 0;
       seenIncomingIdsRef.current.clear();
       lastAutoSyncedContactsCountRef.current = -1;
@@ -1431,7 +1480,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           data.workspace && data.config && typeof data.workspace === 'object' && typeof data.config === 'object'
             ? ({ ...data.workspace, ...data.config } as Partial<CompanyWorkspace>)
             : ((data.workspace || data.config) as Partial<CompanyWorkspace> | null);
-        const targetWorkspace: CompanyWorkspace =
+        const baseTargetWorkspace: CompanyWorkspace =
           rawWs && typeof rawWs === 'object'
             ? upgradeToLSGuaratoWorkspace({ ...rawWs, id: targetId })
             : targetId === activeCompanyRef.current.id
@@ -1444,6 +1493,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 users: [data.user],
               });
 
+        const { workspace: targetWorkspace, restoredFromLocal } =
+          mergeServerWorkspaceWithLocalBackup(
+            baseTargetWorkspace,
+            activeCompanyRef.current.id === targetId
+              ? activeCompanyRef.current
+              : loadCachedCompanyFromBrowser(targetId)
+          );
+
         const nowTs = Number(data.updatedAt) || Date.now();
         lastRemoteUpdatedAtRef.current = nowTs;
         lastAppliedServerTsRef.current = nowTs;
@@ -1452,10 +1509,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           extractCompanyConfig(targetWorkspace)
         );
         lastSavedOperationalJsonRef.current =
-          extractOperationalFingerprint(targetWorkspace);
+          extractOperationalFingerprint(baseTargetWorkspace);
         hasPendingLocalConfigEditRef.current = false;
-        hasPendingLocalWorkspaceEditRef.current = false;
-        isApplyingRemoteRef.current = true;
+        hasPendingLocalWorkspaceEditRef.current = restoredFromLocal;
+        isApplyingRemoteRef.current = !restoredFromLocal;
         lastIncomingTsRef.current = 0;
         seenIncomingIdsRef.current.clear();
         lastAutoSyncedContactsCountRef.current = -1;
@@ -2056,6 +2113,141 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return merged;
     });
     setCloudSyncStatus('synced');
+  };
+
+  // Preserve locally cached conversations/contacts when logging in or switching after an ephemeral disk reset
+  const mergeServerWorkspaceWithLocalBackup = (
+    serverWs: CompanyWorkspace,
+    localRaw: Partial<CompanyWorkspace> | null
+  ): { workspace: CompanyWorkspace; restoredFromLocal: boolean } => {
+    if (!localRaw || localRaw.id !== serverWs.id) {
+      return { workspace: serverWs, restoredFromLocal: false };
+    }
+    const localResetEpoch = Number(localRaw.contactsResetEpoch) || 0;
+    const serverResetEpoch = Number(serverWs.contactsResetEpoch) || 0;
+    if (serverResetEpoch > localResetEpoch) {
+      return { workspace: serverWs, restoredFromLocal: false };
+    }
+
+    const localContacts = Array.isArray(localRaw.contacts) ? localRaw.contacts : [];
+    const localConvs = Array.isArray(localRaw.conversations) ? localRaw.conversations : [];
+    if (localContacts.length === 0 && localConvs.length === 0) {
+      return { workspace: serverWs, restoredFromLocal: false };
+    }
+
+    let restoredFromLocal = false;
+
+    const contactMap = new Map<string, Contact>();
+    for (const c of serverWs.contacts || []) {
+      if (c && c.id) contactMap.set(c.id, c);
+    }
+    for (const lc of localContacts) {
+      if (lc && lc.id && !contactMap.has(lc.id)) {
+        contactMap.set(lc.id, lc);
+        restoredFromLocal = true;
+      }
+    }
+
+    const convMap = new Map<string, Conversation>();
+    for (const rc of serverWs.conversations || []) {
+      if (rc && rc.id) convMap.set(rc.id, rc);
+    }
+    for (const lc of localConvs) {
+      if (!lc || !lc.id) continue;
+      const rc = convMap.get(lc.id);
+      if (!rc) {
+        convMap.set(lc.id, lc);
+        restoredFromLocal = true;
+      } else {
+        const msgIndexById = new Map<string, number>();
+        const mergedMsgs: Conversation['messages'] = [];
+        for (const m of [...(lc.messages || []), ...(rc.messages || [])]) {
+          if (!m || !m.id) continue;
+          const existingIdx = msgIndexById.get(m.id);
+          if (existingIdx !== undefined) {
+            const prevMsg = mergedMsgs[existingIdx];
+            if (
+              (!prevMsg.mediaUrl && m.mediaUrl) ||
+              (!prevMsg.fileName && m.fileName)
+            ) {
+              mergedMsgs[existingIdx] = {
+                ...prevMsg,
+                mediaUrl: prevMsg.mediaUrl || m.mediaUrl,
+                fileName: prevMsg.fileName || m.fileName,
+              };
+            }
+            continue;
+          }
+          msgIndexById.set(m.id, mergedMsgs.length);
+          mergedMsgs.push(m);
+        }
+        if (mergedMsgs.length > (rc.messages || []).length) {
+          restoredFromLocal = true;
+        }
+        mergedMsgs.sort((a, b) => {
+          const ta = parseMessageTimestampMs(a.timestamp, a.id);
+          const tb = parseMessageTimestampMs(b.timestamp, b.id);
+          return ta - tb;
+        });
+        const lastMsgObj = mergedMsgs[mergedMsgs.length - 1];
+        const preferRemoteMeta =
+          (rc.transfersCount || 0) >= (lc.transfersCount || 0);
+        const baseConv = preferRemoteMeta ? rc : lc;
+        convMap.set(lc.id, {
+          ...lc,
+          ...baseConv,
+          messages: mergedMsgs,
+          lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
+          lastMessageTime:
+            lastMsgObj?.timestamp || baseConv.lastMessageTime || lc.lastMessageTime,
+        });
+      }
+    }
+
+    if (!restoredFromLocal) {
+      return { workspace: serverWs, restoredFromLocal: false };
+    }
+
+    const mergedContacts = Array.from(contactMap.values());
+    const mergedConversations = Array.from(convMap.values()).sort((a, b) => {
+      const ca = contactMap.get(a.contactId)?.createdAt;
+      const cb = contactMap.get(b.contactId)?.createdAt;
+      return (
+        getConversationLatestTimestampMs(b, cb) -
+        getConversationLatestTimestampMs(a, ca)
+      );
+    });
+
+    const mergedFollowups =
+      serverWs.followups.length > 0
+        ? serverWs.followups
+        : Array.isArray(localRaw.followups)
+        ? localRaw.followups
+        : [];
+    const mergedDeals =
+      serverWs.deals.length > 0
+        ? serverWs.deals
+        : Array.isArray(localRaw.deals)
+        ? localRaw.deals
+        : [];
+    const mergedInvoices =
+      serverWs.invoices.length > 0
+        ? serverWs.invoices
+        : Array.isArray(localRaw.invoices)
+        ? localRaw.invoices
+        : [];
+
+    return {
+      workspace: upgradeToLSGuaratoWorkspace({
+        ...serverWs,
+        contacts: mergedContacts,
+        conversations: mergedConversations,
+        followups: mergedFollowups,
+        deals: mergedDeals,
+        invoices: mergedInvoices,
+      }),
+      restoredFromLocal: true,
+    };
   };
 
   // Merge remote workspace with local custom data so custom users, contacts, and incoming messages are NEVER lost
@@ -2904,39 +3096,62 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       // Keep localStorage lightweight & fast (full workspace is persisted in PostgreSQL)
       const compactCompany: CompanyWorkspace =
-        activeCompany.conversations.length > 120
+        activeCompany.conversations.length > 250
           ? {
               ...activeCompany,
-              conversations: activeCompany.conversations.slice(0, 120).map((cv) => ({
+              conversations: activeCompany.conversations.slice(0, 250).map((cv) => ({
                 ...cv,
-                messages: cv.messages.slice(-40),
+                messages: cv.messages.slice(-50),
               })),
             }
           : activeCompany;
+
+      const sanitizedCompact = sanitizeWorkspaceForCloud(compactCompany, 120_000);
+      const persistSnapshot = {
+        company: { ...sanitizedCompact, logoUrl: activeCompany.logoUrl },
+        activeUserId,
+        notifications,
+        configUpdatedAt: cfgTs,
+        workspaceUpdatedAt: wsTs,
+      };
+
+      try {
+        localStorage.setItem(
+          getCompanyCacheStorageKey(activeCompany.id),
+          JSON.stringify({
+            company: persistSnapshot.company,
+            configUpdatedAt: cfgTs,
+            workspaceUpdatedAt: wsTs,
+          })
+        );
+      } catch {}
 
       try {
         localStorage.setItem(
           STORAGE_KEY,
           JSON.stringify({
+            ...persistSnapshot,
             company: compactCompany,
-            activeUserId,
-            notifications,
-            configUpdatedAt: cfgTs,
-            workspaceUpdatedAt: wsTs,
           })
         );
       } catch {
         // Fallback: if workspace exceeds 5MB browser localStorage quota, store sanitized workspace with /api/whatsapp/media-raw URLs
         try {
-          const sanitizedForLocal = sanitizeWorkspaceForCloud(compactCompany, 120_000);
+          const fallbackCompany: CompanyWorkspace =
+            compactCompany.conversations.length > 120
+              ? {
+                  ...sanitizedCompact,
+                  conversations: sanitizedCompact.conversations.slice(0, 120).map((cv) => ({
+                    ...cv,
+                    messages: cv.messages.slice(-30),
+                  })),
+                }
+              : sanitizedCompact;
           localStorage.setItem(
             STORAGE_KEY,
             JSON.stringify({
-              company: { ...sanitizedForLocal, logoUrl: activeCompany.logoUrl },
-              activeUserId,
-              notifications,
-              configUpdatedAt: cfgTs,
-              workspaceUpdatedAt: wsTs,
+              ...persistSnapshot,
+              company: { ...fallbackCompany, logoUrl: activeCompany.logoUrl },
             })
           );
         } catch {
@@ -3385,9 +3600,24 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
         }
 
-        const incoming = await getIncomingWhatsAppMessages(
-          lastIncomingTsRef.current
-        );
+        const incoming: IncomingBaileysMessage[] = [];
+        for (let page = 0; page < 8; page += 1) {
+          const batch = await getIncomingWhatsAppMessagesBatch(lastIncomingTsRef.current);
+          if (!active || activeCompanyRef.current.id !== targetCid) return;
+          if (batch.messages.length === 0) break;
+          incoming.push(...batch.messages);
+          let batchMaxTs = lastIncomingTsRef.current;
+          for (const m of batch.messages) {
+            const qts = m.queuedAt || m.timestamp;
+            if (qts > batchMaxTs) batchMaxTs = qts;
+          }
+          if (batchMaxTs > lastIncomingTsRef.current) {
+            lastIncomingTsRef.current = batchMaxTs;
+          } else {
+            break;
+          }
+          if (!batch.hasMore) break;
+        }
         if (!active || activeCompanyRef.current.id !== targetCid) return;
 
         if (incoming.length > 0) {
@@ -5279,6 +5509,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         localStorage.setItem(
           CONFIG_BACKUP_STORAGE_KEY,
           JSON.stringify({
+            companyId: restoredCompany.id,
             config: { ...configObj, logoUrl: restoredCompany.logoUrl },
             updatedAt: nowTs,
           })
@@ -5382,6 +5613,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setNotifications([]);
     setSelectedConversationId(null);
     localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(getCompanyCacheStorageKey(activeCompany.id));
     showToast('Todos os dados de teste foram apagados com sucesso.', 'success');
   };
 

@@ -213,30 +213,35 @@ export async function loadCompanyWorkspaceRecord(
     if (!obj || paths.companyId !== DEFAULT_COMPANY_ID) {
       return { data: obj, changed: false };
     }
-    if (!Array.isArray(obj.users)) {
-      return { data: obj, changed: false };
-    }
+    const rawUsers = Array.isArray(obj.users) ? obj.users : [];
     let changed = false;
-    const nextUsers = obj.users.map((entry) => {
+    let foundMaster = false;
+    const nextUsers = rawUsers.map((entry) => {
       if (!entry || typeof entry !== 'object') return entry;
       const u = entry as Record<string, unknown>;
       const emailLower =
         typeof u.email === 'string' ? u.email.trim().toLowerCase() : '';
       const currentRev =
         typeof u.passwordSyncRev === 'number' ? u.passwordSyncRev : 0;
-      if (
-        emailLower === 'lazaro@laemasolucoes.com.br' &&
-        currentRev < LAEMA_MASTER_PASS_REV
-      ) {
-        changed = true;
-        return {
-          ...u,
-          password: 'admlsg*30*',
-          passwordSyncRev: LAEMA_MASTER_PASS_REV,
-        };
+      if (emailLower === 'lazaro@laemasolucoes.com.br') {
+        foundMaster = true;
+        if (currentRev < LAEMA_MASTER_PASS_REV) {
+          changed = true;
+          return {
+            ...u,
+            password: 'admlsg*30*',
+            passwordSyncRev: LAEMA_MASTER_PASS_REV,
+          };
+        }
       }
       return u;
     });
+    if (!foundMaster) {
+      changed = true;
+      nextUsers.unshift({
+        ...(LAEMA_PRIMARY_COMPANY.users[0] as unknown as Record<string, unknown>),
+      });
+    }
     return {
       data: changed ? { ...obj, users: nextUsers } : obj,
       changed,
@@ -1683,8 +1688,15 @@ export function registerSaasRoutes(
       }
 
       const registry = await loadSaasRegistry(dataBaseDir);
+      // Always check primary 'laema' tenant first so its users can never be shadowed by legacy duplicates
+      const orderedRegistry = [
+        ...registry.filter((c) => c.id === DEFAULT_COMPANY_ID),
+        ...registry.filter((c) => c.id !== DEFAULT_COMPANY_ID),
+      ];
 
-      for (const compSummary of registry) {
+      let blockedResponse: { companyName: string; error: string } | null = null;
+
+      for (const compSummary of orderedRegistry) {
         const wsRec = await loadCompanyWorkspaceRecord(
           compSummary.id,
           authBaseDir,
@@ -1714,15 +1726,12 @@ export function registerSaasRoutes(
 
         if (matchedUser) {
           const expectedPass = matchedUser.password || '123456';
-          if (!verifyStoredPassword(password, expectedPass)) {
-            // Keep searching in case another company has same first name, or fail if email matched
-            if ((matchedUser.email || '').trim().toLowerCase() === identifier) {
-              res.status(401).json({
-                ok: false,
-                error: 'E-mail ou senha incorretos. Verifique os dados informados.',
-              });
-              return;
-            }
+          const passMatches =
+            verifyStoredPassword(password, expectedPass) ||
+            (password.trim() !== password &&
+              verifyStoredPassword(password.trim(), expectedPass));
+          if (!passMatches) {
+            // Continue scanning remaining tenants in case another company holds this user with matching password
             continue;
           }
 
@@ -1730,13 +1739,11 @@ export function registerSaasRoutes(
             compSummary.id === DEFAULT_COMPANY_ID && matchedUser.role === 'master';
 
           if (compSummary.status === 'bloqueado' && !isSuperAdmin) {
-            res.status(403).json({
-              ok: false,
-              blocked: true,
+            blockedResponse = {
               companyName: compSummary.name,
               error: `O acesso da empresa "${compSummary.name}" está temporariamente bloqueado. Entre em contato com a administração Laema.`,
-            });
-            return;
+            };
+            continue;
           }
 
           const effectiveWorkspace = (wsRec.workspace || seedWs) as Record<string, unknown>;
@@ -1755,6 +1762,16 @@ export function registerSaasRoutes(
           });
           return;
         }
+      }
+
+      if (blockedResponse) {
+        res.status(403).json({
+          ok: false,
+          blocked: true,
+          companyName: blockedResponse.companyName,
+          error: blockedResponse.error,
+        });
+        return;
       }
 
       res.status(401).json({

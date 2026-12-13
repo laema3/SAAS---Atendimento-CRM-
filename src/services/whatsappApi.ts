@@ -244,17 +244,30 @@ export async function sendWhatsAppMessage(
   };
 }
 
-export async function getIncomingWhatsAppMessages(
+export async function getIncomingWhatsAppMessagesBatch(
   since: number
-): Promise<IncomingBaileysMessage[]> {
+): Promise<{ messages: IncomingBaileysMessage[]; hasMore: boolean }> {
   const res = await fetch(withCompanyQuery(`/api/whatsapp/incoming?since=${since}`), {
     method: 'GET',
     headers: getHeaders(false),
     cache: 'no-store',
   });
-  if (!res.ok) return [];
-  const data = (await res.json()) as { messages?: IncomingBaileysMessage[] };
-  return Array.isArray(data.messages) ? data.messages : [];
+  if (!res.ok) return { messages: [], hasMore: false };
+  const data = (await res.json()) as {
+    messages?: IncomingBaileysMessage[];
+    hasMore?: boolean;
+  };
+  return {
+    messages: Array.isArray(data.messages) ? data.messages : [],
+    hasMore: Boolean(data.hasMore),
+  };
+}
+
+export async function getIncomingWhatsAppMessages(
+  since: number
+): Promise<IncomingBaileysMessage[]> {
+  const batch = await getIncomingWhatsAppMessagesBatch(since);
+  return batch.messages;
 }
 
 export async function getWhatsAppContacts(

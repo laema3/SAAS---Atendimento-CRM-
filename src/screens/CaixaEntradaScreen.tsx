@@ -2175,6 +2175,16 @@ export const CaixaEntradaScreen: React.FC = () => {
                     ? 'Todos os módulos'
                     : activeModuleObj?.name || userSectors[0]?.name}
                 </span>
+                {activeSectorId &&
+                  activeSectorId !== 'todos' &&
+                  activeCompany.conversations.length > permittedConversations.length && (
+                    <span
+                      className="text-[10px] font-semibold text-slate-500 whitespace-nowrap shrink-0 tabular-nums"
+                      title={`Exibindo apenas conversas do módulo selecionado (${permittedConversations.length} de ${activeCompany.conversations.length} conversas da empresa)`}
+                    >
+                      ({permittedConversations.length}/{activeCompany.conversations.length})
+                    </span>
+                  )}
               </div>
               {userSectors.length > 1 && (
                 <button

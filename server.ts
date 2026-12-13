@@ -317,6 +317,13 @@ function formatBrFromMs(ms: number): string {
   return `${d}, ${hh}:${mm}`;
 }
 
+let lastMonotonicQueuedAt = 0;
+function getNextQueuedAt(): number {
+  const now = Date.now();
+  lastMonotonicQueuedAt = now > lastMonotonicQueuedAt ? now : lastMonotonicQueuedAt + 1;
+  return lastMonotonicQueuedAt;
+}
+
 async function loadMetaCloud(): Promise<void> {
   metaCloudConfig = await loadMetaCloudConfig(paths.companyId, DATA_DIR);
 }
@@ -433,7 +440,7 @@ async function enqueueIncomingMetaMessage(
     fileName: parsed.fileName,
     fromMe: false,
     timestamp: parsed.timestampMs,
-    queuedAt: Date.now(),
+    queuedAt: getNextQueuedAt(),
   });
   if (incomingQueue.length > MAX_INCOMING_QUEUE) {
     incomingQueue.splice(0, incomingQueue.length - MAX_INCOMING_QUEUE);
@@ -616,7 +623,7 @@ function applyParsedContactsPayload(parsed: {
         if (!existing) {
           incomingQueue.push({
             ...msg,
-            queuedAt: msg.queuedAt || msg.timestamp || Date.now(),
+            queuedAt: getNextQueuedAt(),
           });
         } else if (!existing.mediaUrl && msg.mediaUrl) {
           existing.mediaUrl = msg.mediaUrl;
@@ -2077,13 +2084,6 @@ async function saveMessageMedia(
       console.error('[Baileys] Failed to persist media to PostgreSQL:', err);
     }
   })();
-}
-
-let lastMonotonicQueuedAt = 0;
-function getNextQueuedAt(): number {
-  const now = Date.now();
-  lastMonotonicQueuedAt = now > lastMonotonicQueuedAt ? now : lastMonotonicQueuedAt + 1;
-  return lastMonotonicQueuedAt;
 }
 
 const inFlightMediaDownloads = new Map<
@@ -3869,16 +3869,16 @@ async function runLaemaMasterPasswordSyncMigration(): Promise<void> {
   const MIGRATION_KEY = 'laema_master_pass_sync_v1';
   const markerFile = path.join(DATA_DIR, `${MIGRATION_KEY}.json`);
   try {
-    if (isPostgresReady()) {
-      const pgMarker = await pgGetRecord<{ done?: boolean }>(MIGRATION_KEY);
-      if (pgMarker?.payload?.done) return;
-    } else if (fs.existsSync(markerFile)) {
-      return;
+    // Always verify on boot that LAEMA workspace record exists and lazaro@laemasolucoes.com.br
+    // is at LAEMA_MASTER_PASS_REV (never skip solely due to a marker file if disk reverted).
+    const rec = await loadCompanyWorkspaceRecord(DEFAULT_COMPANY_ID, BASE_AUTH_DIR, DATA_DIR);
+    if (!rec.workspace && !rec.config) {
+      await saveCompanyWorkspaceRecord(DEFAULT_COMPANY_ID, BASE_AUTH_DIR, DATA_DIR, {
+        workspace: LAEMA_PRIMARY_COMPANY as unknown as Record<string, unknown>,
+        config: LAEMA_PRIMARY_COMPANY as unknown as Record<string, unknown>,
+        updatedAt: Date.now(),
+      });
     }
-
-    // Loading LAEMA workspace record automatically migrates lazaro@laemasolucoes.com.br
-    // when passwordSyncRev < LAEMA_MASTER_PASS_REV and persists the updated record.
-    await loadCompanyWorkspaceRecord(DEFAULT_COMPANY_ID, BASE_AUTH_DIR, DATA_DIR);
 
     const nowTs = Date.now();
     if (isPostgresReady()) {
@@ -5022,11 +5022,12 @@ async function bootstrap(): Promise<void> {
       typeof sinceRaw === 'string' && /^\d+$/.test(sinceRaw)
         ? Number(sinceRaw)
         : 0;
-    const messages = tenant.incomingQueue
+    const matching = tenant.incomingQueue
       .filter((m) => (m.queuedAt || m.timestamp) > since)
-      .sort((a, b) => (a.queuedAt || a.timestamp) - (b.queuedAt || b.timestamp))
-      .slice(0, 200);
-    res.json({ messages });
+      .sort((a, b) => (a.queuedAt || a.timestamp) - (b.queuedAt || b.timestamp));
+    const batchSize = 500;
+    const messages = matching.slice(0, batchSize);
+    res.json({ messages, hasMore: matching.length > batchSize });
   });
 
   app.post(

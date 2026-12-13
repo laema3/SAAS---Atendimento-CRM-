@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   ArrowRight,
   Building2,
+  Eye,
+  EyeOff,
   Loader2,
   Lock,
   Mail,
@@ -11,18 +13,21 @@ import {
 import { useCrm } from '../context/CrmContext';
 
 export const LoginScreen: React.FC = () => {
-  const { smartLogin, showToast } = useCrm();
+  const { smartLogin } = useCrm();
   const [email, setEmail] = useState('lazaro@laemasolucoes.com.br');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [blockedError, setBlockedError] = useState<string | null>(null);
+  const [loginError, setLoginError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBlockedError(null);
+    setLoginError(null);
 
     if (!email.trim() || !password) {
-      showToast('Preencha o e-mail e a senha para entrar.', 'warning');
+      setLoginError('Preencha o e-mail e a senha para entrar.');
       return;
     }
 
@@ -36,9 +41,8 @@ export const LoginScreen: React.FC = () => {
               'O acesso desta empresa está temporariamente bloqueado. Entre em contato com o suporte.'
           );
         } else {
-          showToast(
-            res.error || 'E-mail ou senha incorretos. Verifique os dados informados.',
-            'warning'
+          setLoginError(
+            res.error || 'E-mail ou senha incorretos. Verifique os dados informados.'
           );
         }
       }
@@ -78,6 +82,16 @@ export const LoginScreen: React.FC = () => {
           </div>
         )}
 
+        {loginError && !blockedError && (
+          <div
+            role="alert"
+            className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 flex items-start gap-2.5 text-xs text-amber-900"
+          >
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div className="font-medium leading-relaxed">{loginError}</div>
+          </div>
+        )}
+
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -91,7 +105,10 @@ export const LoginScreen: React.FC = () => {
                 type="email"
                 required
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (loginError) setLoginError(null);
+                }}
                 placeholder="seu.email@empresa.com.br"
                 className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9] focus:border-transparent bg-slate-50/50"
               />
@@ -107,13 +124,24 @@ export const LoginScreen: React.FC = () => {
                 <Lock className="w-4 h-4" />
               </span>
               <input
-                type="password"
+                type={showPassword ? 'text' : 'password'}
                 required
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  if (loginError) setLoginError(null);
+                }}
                 placeholder="••••••"
-                className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9] focus:border-transparent bg-slate-50/50"
+                className="w-full pl-9 pr-10 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9] focus:border-transparent bg-slate-50/50"
               />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-600"
+                aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
             </div>
           </div>
 
