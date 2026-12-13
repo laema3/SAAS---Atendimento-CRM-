@@ -16,6 +16,7 @@ import makeWASocket, {
 import type { Contact as BaileysContact, MediaType, WASocket } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
+import { registerAiRoutes } from './server/aiAssistant.ts';
 import { registerMetaRoutes } from './server/metaIntegration.ts';
 import {
   type MetaCloudPublicStatus,
@@ -4102,6 +4103,21 @@ async function bootstrap(): Promise<void> {
 
   // --- Meta (Instagram Direct & Facebook Messenger) routes ---
   registerMetaRoutes(app, requireSameOriginClient, DATA_DIR);
+
+  // --- AI Assistant routes (Audio Transcription + Conversation Summary via Gemini) ---
+  registerAiRoutes(
+    app,
+    requireSameOriginClient,
+    extractCompanyIdFromReq,
+    async ({ companyId, msgId, remoteJid, phone, timestamp }) => {
+      const tenant = await getOrInitWaTenant(companyId);
+      return tenant.getOrDownloadMessageMedia(msgId, {
+        remoteJid,
+        phone,
+        timestamp,
+      });
+    }
+  );
 
   // --- Isolated Multi-Tenant WhatsApp (Baileys + Meta Cloud API) routes (per companyId) ---
   app.get('/api/whatsapp/status', async (req: Request, res: Response) => {

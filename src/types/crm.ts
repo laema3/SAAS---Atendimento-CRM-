@@ -315,6 +315,17 @@ export interface Contact {
 
 export type MessageType = 'text' | 'image' | 'video' | 'audio' | 'pdf' | 'system';
 
+export interface ConversationAiSummary {
+  summary: string;
+  sentiment: 'positivo' | 'neutro' | 'negativo' | 'urgente';
+  intent: string;
+  keyPoints: string[];
+  pendingActions: string[];
+  suggestedReply: string;
+  generatedAt: string;
+  messageCount: number;
+}
+
 export interface ChatMessage {
   id: string;
   sender: 'client' | 'agent' | 'system';
@@ -328,6 +339,8 @@ export interface ChatMessage {
   fileName?: string;
   fileSize?: string;
   read?: boolean;
+  audioTranscription?: string;
+  audioTranscribedAt?: string;
 }
 
 export interface Conversation {
@@ -350,6 +363,7 @@ export interface Conversation {
   closingNote?: string;
   closedAt?: string;
   closedBy?: string;
+  aiSummary?: ConversationAiSummary;
   messages: ChatMessage[];
 }
 

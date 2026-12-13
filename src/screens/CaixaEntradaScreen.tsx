@@ -6,6 +6,7 @@ import {
   Check,
   CheckCheck,
   CheckCircle2,
+  Copy,
   Download,
   ExternalLink,
   FileText,
@@ -23,8 +24,10 @@ import {
   Play,
   Phone,
   Plus,
+  RefreshCw,
   Search,
   Send,
+  Sparkles,
   Tag,
   User,
   UserCheck,
@@ -58,6 +61,10 @@ import {
   storeMessageMediaOnServer,
 } from '../services/whatsappApi';
 import { sendMetaMessage } from '../services/metaApi';
+import {
+  summarizeConversationWithAi,
+  transcribeAudioMessage,
+} from '../services/aiApi';
 
 const CHANNEL_BADGE_META: Record<
   ChannelType,
@@ -157,6 +164,15 @@ export const CaixaEntradaScreen: React.FC = () => {
   const [newQuickTagName, setNewQuickTagName] = useState('');
   const [newQuickTagColor, setNewQuickTagColor] = useState('#6D28D9');
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+
+  // Audio Transcription & AI Conversation Summary state
+  const [transcribingMessageIds, setTranscribingMessageIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [aiSummaryPanelOpen, setAiSummaryPanelOpen] = useState(false);
+  const [aiSummaryLoading, setAiSummaryLoading] = useState(false);
+  const [aiSummaryError, setAiSummaryError] = useState<string | null>(null);
+  const [transcribingAllAudios, setTranscribingAllAudios] = useState(false);
   const [showContactDetails, setShowContactDetails] = useState<boolean>(() => {
     try {
       return localStorage.getItem('laema_inbox_show_contact_details') === 'true';
@@ -914,6 +930,210 @@ export const CaixaEntradaScreen: React.FC = () => {
       setNotesDraft(activeContact.notes || '');
     }
   }, [activeContact?.id]);
+
+  useEffect(() => {
+    setAiSummaryPanelOpen(false);
+    setAiSummaryError(null);
+  }, [activeConversation?.id]);
+
+  const untranscribedAudioMessages = useMemo(() => {
+    return orderedActiveMessages.filter((m) => {
+      const isAud =
+        m.type === 'audio' ||
+        m.text?.startsWith('[Áudio recebido]') ||
+        m.text?.startsWith('[Áudio enviado]') ||
+        m.text?.startsWith('[Áudio]');
+      return isAud && !m.audioTranscription?.trim();
+    });
+  }, [orderedActiveMessages]);
+
+  const handleTranscribeAudio = async (
+    msg: ChatMessage,
+    silent = false
+  ): Promise<string | null> => {
+    if (!activeConversation) return null;
+    if (transcribingMessageIds[msg.id]) return null;
+
+    setTranscribingMessageIds((prev) => ({ ...prev, [msg.id]: true }));
+    try {
+      const tsMatch = msg.id.match(/^m-(\d{13})/);
+      const timestamp =
+        typeof msg.timestampMs === 'number' && msg.timestampMs > 0
+          ? msg.timestampMs
+          : tsMatch
+          ? Number(tsMatch[1])
+          : undefined;
+
+      const res = await transcribeAudioMessage({
+        companyId: activeCompany.id || 'laema',
+        msgId: msg.id,
+        remoteJid: activeContact?.whatsappJid,
+        phone: activeContact?.phone,
+        timestamp,
+        audioDataUrl:
+          msg.mediaUrl && msg.mediaUrl.startsWith('data:')
+            ? msg.mediaUrl
+            : undefined,
+      });
+
+      if (!res.ok || !res.transcription) {
+        if (!silent) {
+          showToast(
+            res.error || 'Não foi possível transcrever este áudio.',
+            'warning'
+          );
+        }
+        return null;
+      }
+
+      const transcribedText = res.transcription;
+      const transcribedAt = res.transcribedAt || formatCurrentTime();
+      const targetConvId = activeConversation.id;
+
+      updateActiveCompany((comp) => ({
+        ...comp,
+        conversations: comp.conversations.map((c) =>
+          c.id === targetConvId
+            ? {
+                ...c,
+                messages: c.messages.map((m) =>
+                  m.id === msg.id
+                    ? {
+                        ...m,
+                        audioTranscription: transcribedText,
+                        audioTranscribedAt: transcribedAt,
+                      }
+                    : m
+                ),
+              }
+            : c
+        ),
+      }));
+
+      if (!silent) {
+        showToast('Áudio transcrito com sucesso!', 'success');
+      }
+      return transcribedText;
+    } finally {
+      setTranscribingMessageIds((prev) => {
+        if (!prev[msg.id]) return prev;
+        const next = { ...prev };
+        delete next[msg.id];
+        return next;
+      });
+    }
+  };
+
+  const handleGenerateAiSummary = async (options?: {
+    transcribePendingAudios?: boolean;
+  }) => {
+    if (!activeConversation || !activeContact) return;
+    if (orderedActiveMessages.length === 0) {
+      showToast('Não há mensagens nesta conversa para resumir.', 'warning');
+      return;
+    }
+
+    setAiSummaryPanelOpen(true);
+    setHeaderTagsOpen(false);
+    setTransferOpen(false);
+    setAiSummaryError(null);
+    setAiSummaryLoading(true);
+
+    try {
+      const freshTranscriptions = new Map<string, string>();
+      if (
+        options?.transcribePendingAudios &&
+        untranscribedAudioMessages.length > 0
+      ) {
+        setTranscribingAllAudios(true);
+        const toTranscribe = untranscribedAudioMessages.slice(-5);
+        for (const audioMsg of toTranscribe) {
+          const text = await handleTranscribeAudio(audioMsg, true);
+          if (text) {
+            freshTranscriptions.set(audioMsg.id, text);
+          }
+        }
+        setTranscribingAllAudios(false);
+      }
+
+      const convSectorName =
+        activeCompany.sectors.find((s) => s.id === activeConversation.sectorId)
+          ?.name || 'Atendimento';
+
+      const payloadMessages = orderedActiveMessages.map((m) => ({
+        sender: m.sender,
+        senderName: m.senderName,
+        type: m.type,
+        text: m.text,
+        timestamp: m.timestamp,
+        audioTranscription:
+          freshTranscriptions.get(m.id) || m.audioTranscription,
+      }));
+
+      const res = await summarizeConversationWithAi({
+        companyId: activeCompany.id || 'laema',
+        contactName: activeContact.name,
+        sectorName: convSectorName,
+        companyName: activeCompany.name,
+        nicheLabel: nicheMeta.label,
+        messages: payloadMessages,
+      });
+
+      if (!res.ok || !res.summary) {
+        const errText =
+          res.error || 'Não foi possível gerar o resumo com IA.';
+        setAiSummaryError(errText);
+        showToast(errText, 'warning');
+        return;
+      }
+
+      const generatedSummary = res.summary;
+      const targetConvId = activeConversation.id;
+      updateActiveCompany((comp) => ({
+        ...comp,
+        conversations: comp.conversations.map((c) =>
+          c.id === targetConvId ? { ...c, aiSummary: generatedSummary } : c
+        ),
+      }));
+      logAudit('Gerou resumo com IA', activeContact.name);
+      showToast('Resumo com IA gerado com sucesso!', 'success');
+    } finally {
+      setTranscribingAllAudios(false);
+      setAiSummaryLoading(false);
+    }
+  };
+
+  const handleCopyAiSummary = async () => {
+    const s = activeConversation?.aiSummary;
+    if (!s || !activeContact) return;
+    const lines = [
+      `Resumo do atendimento — ${activeContact.name}`,
+      `Intenção: ${s.intent} | Sentimento: ${s.sentiment}`,
+      '',
+      s.summary,
+      ...(s.keyPoints.length > 0
+        ? ['', 'Pontos principais:', ...s.keyPoints.map((p) => `- ${p}`)]
+        : []),
+      ...(s.pendingActions.length > 0
+        ? ['', 'Próximos passos:', ...s.pendingActions.map((p) => `- ${p}`)]
+        : []),
+    ];
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      showToast('Resumo copiado para a área de transferência.', 'success');
+    } catch {
+      showToast('Não foi possível copiar o resumo automaticamente.', 'warning');
+    }
+  };
+
+  const handleCopyTranscription = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('Transcrição copiada!', 'success');
+    } catch {
+      showToast('Não foi possível copiar a transcrição.', 'warning');
+    }
+  };
 
   const handleCreateCall = (e: React.FormEvent) => {
     e.preventDefault();
@@ -2164,8 +2384,40 @@ export const CaixaEntradaScreen: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => {
+                        if (aiSummaryPanelOpen) {
+                          setAiSummaryPanelOpen(false);
+                        } else if (activeConversation.aiSummary) {
+                          setAiSummaryPanelOpen(true);
+                          setHeaderTagsOpen(false);
+                          setTransferOpen(false);
+                        } else {
+                          void handleGenerateAiSummary();
+                        }
+                      }}
+                      disabled={aiSummaryLoading}
+                      className={`border px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                        aiSummaryPanelOpen || activeConversation.aiSummary
+                          ? 'border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900'
+                          : 'border-slate-200 bg-white hover:bg-indigo-50 hover:border-indigo-200 text-slate-700'
+                      }`}
+                      title="Gerar ou visualizar resumo inteligente desta conversa com IA"
+                    >
+                      {aiSummaryLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 text-indigo-600 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                      )}
+                      Resumo IA
+                      {activeConversation.aiSummary && !aiSummaryLoading && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-indigo-600" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
                         setHeaderTagsOpen((v) => !v);
                         setTransferOpen(false);
+                        setAiSummaryPanelOpen(false);
                       }}
                       className={`border px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
                         headerTagsOpen || activeContact.tags.length > 0
@@ -2187,6 +2439,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                     onClick={() => {
                       setTransferOpen((v) => !v);
                       setHeaderTagsOpen(false);
+                      setAiSummaryPanelOpen(false);
                     }}
                     className="border border-amber-300 bg-[#FFFBEB] hover:bg-amber-100/70 text-amber-900 px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap"
                   >
@@ -2229,6 +2482,201 @@ export const CaixaEntradaScreen: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+            {/* AI Conversation Summary Panel */}
+            {aiSummaryPanelOpen && (
+              <div className="bg-gradient-to-br from-indigo-50/90 via-white to-purple-50/70 border-b border-indigo-200 px-4 py-3.5 space-y-3 shrink-0 max-h-[48vh] overflow-y-auto">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-950">
+                      <Sparkles className="w-4 h-4 text-indigo-600" />
+                      Resumo com IA
+                    </span>
+                    {activeConversation.aiSummary && !aiSummaryLoading && (
+                      <>
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wide border ${
+                            activeConversation.aiSummary.sentiment === 'positivo'
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : activeConversation.aiSummary.sentiment === 'urgente'
+                              ? 'bg-red-50 text-red-800 border-red-200'
+                              : activeConversation.aiSummary.sentiment === 'negativo'
+                              ? 'bg-amber-50 text-amber-900 border-amber-200'
+                              : 'bg-slate-100 text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          {activeConversation.aiSummary.sentiment === 'positivo'
+                            ? 'Sentimento positivo'
+                            : activeConversation.aiSummary.sentiment === 'urgente'
+                            ? 'Urgente'
+                            : activeConversation.aiSummary.sentiment === 'negativo'
+                            ? 'Atenção / Negativo'
+                            : 'Neutro'}
+                        </span>
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-semibold bg-indigo-100/80 text-indigo-900 border border-indigo-200">
+                          {activeConversation.aiSummary.intent}
+                        </span>
+                        <span className="text-[10px] text-slate-500">
+                          Atualizado em {activeConversation.aiSummary.generatedAt}
+                        </span>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {activeConversation.aiSummary && !aiSummaryLoading && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyAiSummary()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-semibold"
+                        title="Copiar resumo completo"
+                      >
+                        <Copy className="w-3 h-3" />
+                        Copiar
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={aiSummaryLoading}
+                      onClick={() => void handleGenerateAiSummary()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-[11px] font-semibold"
+                    >
+                      {aiSummaryLoading ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3 h-3" />
+                      )}
+                      {activeConversation.aiSummary ? 'Atualizar resumo' : 'Gerar resumo'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAiSummaryPanelOpen(false)}
+                      className="p-1 text-slate-400 hover:text-slate-700"
+                      aria-label="Fechar resumo com IA"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {untranscribedAudioMessages.length > 0 && !aiSummaryLoading && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-purple-200 bg-purple-50/70 px-3 py-2 text-[11px] text-purple-950">
+                    <span className="flex items-center gap-1.5">
+                      <Mic className="w-3.5 h-3.5 text-[#6D28D9] shrink-0" />
+                      Há <strong>{untranscribedAudioMessages.length}</strong> áudio
+                      {untranscribedAudioMessages.length > 1 ? 's' : ''} ainda não transcrito
+                      {untranscribedAudioMessages.length > 1 ? 's' : ''} nesta conversa.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleGenerateAiSummary({ transcribePendingAudios: true })
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-[11px] font-semibold"
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      Transcrever áudios e resumir
+                    </button>
+                  </div>
+                )}
+
+                {aiSummaryLoading ? (
+                  <div className="flex items-center gap-2.5 py-4 text-xs text-indigo-900">
+                    <Loader2 className="w-4 h-4 text-indigo-600 animate-spin shrink-0" />
+                    <span>
+                      {transcribingAllAudios
+                        ? 'Transcrevendo os áudios pendentes da conversa antes de gerar o resumo...'
+                        : 'Analisando o histórico da conversa e gerando resumo com IA...'}
+                    </span>
+                  </div>
+                ) : aiSummaryError ? (
+                  <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800">
+                    {aiSummaryError}
+                  </div>
+                ) : activeConversation.aiSummary ? (
+                  <div className="space-y-3">
+                    {orderedActiveMessages.length >
+                      activeConversation.aiSummary.messageCount && (
+                      <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                        Chegaram{' '}
+                        <strong>
+                          {orderedActiveMessages.length -
+                            activeConversation.aiSummary.messageCount}
+                        </strong>{' '}
+                        nova(s) mensagem(ns) após este resumo. Clique em{' '}
+                        <strong>Atualizar resumo</strong> para incluir as mais recentes.
+                      </div>
+                    )}
+
+                    <p className="text-xs text-slate-800 leading-relaxed bg-white/90 border border-indigo-100 rounded-xl p-3 shadow-2xs">
+                      {activeConversation.aiSummary.summary}
+                    </p>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      {activeConversation.aiSummary.keyPoints.length > 0 && (
+                        <div className="bg-white/90 border border-slate-200/80 rounded-xl p-3 space-y-1.5">
+                          <div className="text-[11px] font-bold text-slate-900">
+                            Pontos principais
+                          </div>
+                          <ul className="space-y-1 text-xs text-slate-700 list-disc pl-4">
+                            {activeConversation.aiSummary.keyPoints.map((pt, i) => (
+                              <li key={i} className="leading-snug">
+                                {pt}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {activeConversation.aiSummary.pendingActions.length > 0 && (
+                        <div className="bg-white/90 border border-slate-200/80 rounded-xl p-3 space-y-1.5">
+                          <div className="text-[11px] font-bold text-slate-900">
+                            Próximos passos sugeridos
+                          </div>
+                          <ul className="space-y-1 text-xs text-slate-700">
+                            {activeConversation.aiSummary.pendingActions.map((act, i) => (
+                              <li key={i} className="flex items-start gap-1.5 leading-snug">
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                                <span>{act}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+
+                    {activeConversation.aiSummary.suggestedReply && (
+                      <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <div className="min-w-0">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 mb-0.5">
+                            Sugestão de resposta
+                          </div>
+                          <p className="text-xs text-slate-800 leading-relaxed">
+                            {activeConversation.aiSummary.suggestedReply}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMessageInput(
+                              activeConversation.aiSummary?.suggestedReply || ''
+                            );
+                            showToast(
+                              'Sugestão inserida no campo de mensagem. Revise e envie.',
+                              'info'
+                            );
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shrink-0 self-start sm:self-center"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          Usar resposta
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            )}
 
             {/* Quick Etiquetas Banner */}
             {headerTagsOpen && (
@@ -2692,7 +3140,7 @@ export const CaixaEntradaScreen: React.FC = () => {
 
                         {/* AUDIO MESSAGE */}
                         {isAudio && (
-                          <div className="py-1 space-y-1.5 min-w-[230px]">
+                          <div className="py-1 space-y-2 min-w-[240px]">
                             {!isMediaFailed ? (
                               <>
                                 <audio
@@ -2702,49 +3150,119 @@ export const CaixaEntradaScreen: React.FC = () => {
                                   onError={() => markMediaFailed(msg.id)}
                                   className="h-9 w-64 max-w-full"
                                 />
-                                <div className="flex items-center justify-between text-[10px] text-slate-500">
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
                                   <span>{msg.duration || '0:15'} · Mensagem de áudio</span>
-                                  <a
-                                    href={
-                                      msg.mediaUrl && !msg.mediaUrl.startsWith('data:')
-                                        ? msg.mediaUrl
-                                        : rawMediaEndpointUrl
-                                    }
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    onClick={(e) => {
-                                      if (msg.mediaUrl && msg.mediaUrl.startsWith('data:')) {
-                                        const bUrl = createBlobUrlFromDataUrl(
-                                          msg.mediaUrl,
-                                          'audio/ogg'
-                                        );
-                                        if (bUrl) e.currentTarget.href = bUrl;
+                                  <div className="flex items-center gap-2.5">
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(transcribingMessageIds[msg.id])}
+                                      onClick={() => void handleTranscribeAudio(msg)}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-800 font-semibold transition-colors disabled:opacity-60"
+                                      title="Transcrever áudio em texto com IA"
+                                    >
+                                      {transcribingMessageIds[msg.id] ? (
+                                        <>
+                                          <Loader2 className="w-3 h-3 animate-spin" />
+                                          Transcrevendo...
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Sparkles className="w-3 h-3" />
+                                          {msg.audioTranscription
+                                            ? 'Retranscrever'
+                                            : 'Transcrever áudio'}
+                                        </>
+                                      )}
+                                    </button>
+                                    <a
+                                      href={
+                                        msg.mediaUrl && !msg.mediaUrl.startsWith('data:')
+                                          ? msg.mediaUrl
+                                          : rawMediaEndpointUrl
                                       }
-                                    }}
-                                    className="inline-flex items-center gap-1 text-emerald-700 hover:underline font-semibold"
-                                  >
-                                    <ExternalLink className="w-3 h-3" />
-                                    Abrir áudio
-                                  </a>
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      onClick={(e) => {
+                                        if (msg.mediaUrl && msg.mediaUrl.startsWith('data:')) {
+                                          const bUrl = createBlobUrlFromDataUrl(
+                                            msg.mediaUrl,
+                                            'audio/ogg'
+                                          );
+                                          if (bUrl) e.currentTarget.href = bUrl;
+                                        }
+                                      }}
+                                      className="inline-flex items-center gap-1 text-emerald-700 hover:underline font-semibold"
+                                    >
+                                      <ExternalLink className="w-3 h-3" />
+                                      Abrir áudio
+                                    </a>
+                                  </div>
                                 </div>
                               </>
                             ) : (
-                              <div className="flex items-center gap-2.5">
-                                <button
-                                  type="button"
-                                  onClick={() => void recoverMediaForMessage(msg, 'audio')}
-                                  className="w-9 h-9 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0 hover:bg-emerald-700 shadow-2xs"
-                                >
-                                  <Play className="w-4 h-4 ml-0.5 fill-white" />
-                                </button>
-                                <div className="text-xs text-slate-700">
-                                  <div className="font-semibold">Mensagem de áudio</div>
-                                  <div className="text-[10px] text-emerald-700">
-                                    {recoveringMediaId === msg.id
-                                      ? 'Buscando no servidor / WhatsApp...'
-                                      : 'Clique para baixar / recarregar'}
+                              <div className="flex items-center justify-between gap-2.5">
+                                <div className="flex items-center gap-2.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => void recoverMediaForMessage(msg, 'audio')}
+                                    className="w-9 h-9 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0 hover:bg-emerald-700 shadow-2xs"
+                                  >
+                                    <Play className="w-4 h-4 ml-0.5 fill-white" />
+                                  </button>
+                                  <div className="text-xs text-slate-700">
+                                    <div className="font-semibold">Mensagem de áudio</div>
+                                    <div className="text-[10px] text-emerald-700">
+                                      {recoveringMediaId === msg.id
+                                        ? 'Buscando no servidor / WhatsApp...'
+                                        : 'Clique para baixar / recarregar'}
+                                    </div>
                                   </div>
                                 </div>
+                                <button
+                                  type="button"
+                                  disabled={Boolean(transcribingMessageIds[msg.id])}
+                                  onClick={() => void handleTranscribeAudio(msg)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-800 text-[10px] font-semibold shrink-0 disabled:opacity-60"
+                                >
+                                  {transcribingMessageIds[msg.id] ? (
+                                    <>
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                      Transcrevendo...
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Sparkles className="w-3 h-3" />
+                                      Transcrever
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            )}
+
+                            {/* Saved Audio Transcription Box */}
+                            {msg.audioTranscription && (
+                              <div className="rounded-xl border border-indigo-200/80 bg-white/85 p-2.5 space-y-1 shadow-2xs">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-indigo-700">
+                                    <Sparkles className="w-3 h-3" />
+                                    Transcrição do áudio
+                                    {msg.audioTranscribedAt ? ` · ${msg.audioTranscribedAt}` : ''}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleCopyTranscription(msg.audioTranscription || '')
+                                    }
+                                    className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-500 hover:text-indigo-700"
+                                    title="Copiar transcrição"
+                                  >
+                                    <Copy className="w-3 h-3" />
+                                    Copiar
+                                  </button>
+                                </div>
+                                <p className="text-xs text-slate-800 leading-relaxed whitespace-pre-wrap">
+                                  {msg.audioTranscription}
+                                </p>
                               </div>
                             )}
                           </div>
