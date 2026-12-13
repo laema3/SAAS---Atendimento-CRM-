@@ -52,6 +52,7 @@ import {
   DEFAULT_ADMIN_SECTIONS,
   DEFAULT_ATENDENTE_SECTIONS,
   DEFAULT_SAAS_SEGMENTS,
+  LAEMA_MASTER_PASS_REV,
   isSectionAllowedForUser,
 } from '../types/crm';
 import {
@@ -488,14 +489,16 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
         ? u.sectorIds.filter((sid) => validLaemaSectorIds.has(sid))
         : [];
       const emailLower = (u.email || '').trim().toLowerCase();
-      const nextPassword =
+      const currentRev = typeof u.passwordSyncRev === 'number' ? u.passwordSyncRev : 0;
+      const shouldResetLaemaMasterPass =
         emailLower === 'lazaro@laemasolucoes.com.br' &&
-        u.password === 'laz.ls2028'
-          ? 'admlsg*30*'
-          : u.password;
+        currentRev < LAEMA_MASTER_PASS_REV;
       return {
         ...u,
-        password: nextPassword,
+        password: shouldResetLaemaMasterPass ? 'admlsg*30*' : u.password,
+        passwordSyncRev: shouldResetLaemaMasterPass
+          ? LAEMA_MASTER_PASS_REV
+          : u.passwordSyncRev,
         sectorIds:
           u.role === 'master'
             ? laemaSectors.map((s) => s.id)
@@ -1404,6 +1407,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const res = await fetch('/api/saas/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
         body: JSON.stringify({ emailOrName: trimmed, password: pass }),
       });
       const data = await res.json().catch(() => null);
@@ -1423,7 +1427,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const targetId = String(data.companyId);
         setActiveWhatsAppCompanyId(targetId);
 
-        const rawWs = (data.workspace || data.config) as Partial<CompanyWorkspace> | null;
+        const rawWs =
+          data.workspace && data.config && typeof data.workspace === 'object' && typeof data.config === 'object'
+            ? ({ ...data.workspace, ...data.config } as Partial<CompanyWorkspace>)
+            : ((data.workspace || data.config) as Partial<CompanyWorkspace> | null);
         const targetWorkspace: CompanyWorkspace =
           rawWs && typeof rawWs === 'object'
             ? upgradeToLSGuaratoWorkspace({ ...rawWs, id: targetId })

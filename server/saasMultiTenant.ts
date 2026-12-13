@@ -21,6 +21,7 @@ import {
   DEFAULT_CLOSING_REASONS,
   DEFAULT_MASTER_SECTIONS,
   DEFAULT_SCHEDULING_CONFIG,
+  LAEMA_MASTER_PASS_REV,
 } from '../src/types/crm.ts';
 import {
   hasPostgresConfig,
@@ -208,25 +209,38 @@ export async function loadCompanyWorkspaceRecord(
 
   const migrateLaemaMasterPassword = (
     obj: Record<string, unknown> | null
-  ): Record<string, unknown> | null => {
-    if (!obj || paths.companyId !== DEFAULT_COMPANY_ID) return obj;
-    if (!Array.isArray(obj.users)) return obj;
+  ): { data: Record<string, unknown> | null; changed: boolean } => {
+    if (!obj || paths.companyId !== DEFAULT_COMPANY_ID) {
+      return { data: obj, changed: false };
+    }
+    if (!Array.isArray(obj.users)) {
+      return { data: obj, changed: false };
+    }
     let changed = false;
     const nextUsers = obj.users.map((entry) => {
       if (!entry || typeof entry !== 'object') return entry;
       const u = entry as Record<string, unknown>;
       const emailLower =
         typeof u.email === 'string' ? u.email.trim().toLowerCase() : '';
+      const currentRev =
+        typeof u.passwordSyncRev === 'number' ? u.passwordSyncRev : 0;
       if (
         emailLower === 'lazaro@laemasolucoes.com.br' &&
-        u.password === 'laz.ls2028'
+        currentRev < LAEMA_MASTER_PASS_REV
       ) {
         changed = true;
-        return { ...u, password: 'admlsg*30*' };
+        return {
+          ...u,
+          password: 'admlsg*30*',
+          passwordSyncRev: LAEMA_MASTER_PASS_REV,
+        };
       }
       return u;
     });
-    return changed ? { ...obj, users: nextUsers } : obj;
+    return {
+      data: changed ? { ...obj, users: nextUsers } : obj,
+      changed,
+    };
   };
 
   if (isPostgresReady()) {
@@ -236,22 +250,52 @@ export async function loadCompanyWorkspaceRecord(
     ]);
 
     if (wsRec?.payload || cfgRec?.payload) {
-      const mergedWorkspace = wsRec?.payload
+      const cfgOverlay =
+        cfgRec?.payload &&
+        Array.isArray(cfgRec.payload.users) &&
+        cfgRec.payload.users.length === 0 &&
+        Array.isArray(wsRec?.payload?.users) &&
+        wsRec!.payload!.users.length > 0
+          ? { ...cfgRec.payload, users: wsRec!.payload!.users }
+          : cfgRec?.payload || {};
+
+      const wsMig = wsRec?.payload
         ? migrateLaemaMasterPassword({
             ...wsRec.payload,
-            ...(cfgRec?.payload || {}),
+            ...cfgOverlay,
             id: paths.companyId,
           })
         : cfgRec?.payload
-        ? migrateLaemaMasterPassword({ ...cfgRec.payload, id: paths.companyId })
-        : null;
-      const migratedConfig = migrateLaemaMasterPassword(cfgRec?.payload || null);
+        ? migrateLaemaMasterPassword({ ...cfgOverlay, id: paths.companyId })
+        : { data: null, changed: false };
+      const cfgMig = migrateLaemaMasterPassword(cfgRec?.payload || null);
       const updatedAt = Math.max(wsRec?.updatedAt || 0, cfgRec?.updatedAt || 0);
       const configUpdatedAt = cfgRec?.updatedAt || updatedAt;
+
+      if (wsMig.changed || cfgMig.changed) {
+        const nextTs = Math.max(updatedAt + 1, Date.now());
+        if (wsMig.data) {
+          await pgSetRecord(paths.pgWorkspaceKey, wsMig.data, nextTs);
+        }
+        if (cfgMig.data) {
+          await pgSetRecord(paths.pgConfigKey, cfgMig.data, nextTs);
+        }
+        workspaceTimestampCache.set(paths.companyId, {
+          updatedAt: nextTs,
+          configUpdatedAt: nextTs,
+        });
+        return {
+          workspace: wsMig.data,
+          config: cfgMig.data,
+          updatedAt: nextTs,
+          configUpdatedAt: nextTs,
+        };
+      }
+
       workspaceTimestampCache.set(paths.companyId, { updatedAt, configUpdatedAt });
       return {
-        workspace: mergedWorkspace,
-        config: migratedConfig,
+        workspace: wsMig.data,
+        config: cfgMig.data,
         updatedAt,
         configUpdatedAt,
       };
@@ -267,20 +311,50 @@ export async function loadCompanyWorkspaceRecord(
         updatedAt?: number;
         configUpdatedAt?: number;
       };
-      const ws = parsed.workspace
+      const cfgOverlay =
+        parsed.config &&
+        Array.isArray(parsed.config.users) &&
+        parsed.config.users.length === 0 &&
+        Array.isArray(parsed.workspace?.users) &&
+        parsed.workspace!.users.length > 0
+          ? { ...parsed.config, users: parsed.workspace!.users }
+          : parsed.config || {};
+
+      const wsMig = parsed.workspace
         ? migrateLaemaMasterPassword({
             ...parsed.workspace,
-            ...(parsed.config || {}),
+            ...cfgOverlay,
             id: paths.companyId,
           })
-        : null;
-      const cfg = migrateLaemaMasterPassword(parsed.config || null);
-      const updatedAt = Number(parsed.updatedAt) || 0;
-      const configUpdatedAt = Number(parsed.configUpdatedAt) || updatedAt;
+        : parsed.config
+        ? migrateLaemaMasterPassword({ ...cfgOverlay, id: paths.companyId })
+        : { data: null, changed: false };
+      const cfgMig = migrateLaemaMasterPassword(parsed.config || null);
+      let updatedAt = Number(parsed.updatedAt) || 0;
+      let configUpdatedAt = Number(parsed.configUpdatedAt) || updatedAt;
+
+      if (wsMig.changed || cfgMig.changed) {
+        const nextTs = Math.max(updatedAt + 1, Date.now());
+        updatedAt = nextTs;
+        configUpdatedAt = nextTs;
+        try {
+          fs.writeFileSync(
+            paths.workspaceFile,
+            JSON.stringify({
+              workspace: wsMig.data,
+              config: cfgMig.data,
+              updatedAt: nextTs,
+              configUpdatedAt: nextTs,
+            }),
+            'utf8'
+          );
+        } catch {}
+      }
+
       workspaceTimestampCache.set(paths.companyId, { updatedAt, configUpdatedAt });
       return {
-        workspace: ws,
-        config: cfg,
+        workspace: wsMig.data,
+        config: cfgMig.data,
         updatedAt,
         configUpdatedAt,
       };
@@ -413,11 +487,101 @@ export async function saveCompanyWorkspaceRecord(
   }
   const updatedAt = typeof body.updatedAt === 'number' ? body.updatedAt : Date.now();
 
+  let existingDisk: {
+    workspace?: Record<string, unknown> | null;
+    config?: Record<string, unknown> | null;
+    updatedAt?: number;
+    configUpdatedAt?: number;
+  } = {};
+  if (fs.existsSync(paths.workspaceFile)) {
+    try {
+      existingDisk = JSON.parse(fs.readFileSync(paths.workspaceFile, 'utf8'));
+    } catch {}
+  }
+
+  // Collect existing server-side users with passwordSyncRev so stale browser tabs/caches
+  // can never overwrite a higher-revision password (including LAEMA master password reset).
+  const existingUsersByKey = new Map<string, { password?: string; passwordSyncRev: number }>();
+  const registerExistingUsers = (src: unknown) => {
+    if (!Array.isArray(src)) return;
+    for (const entry of src) {
+      if (!entry || typeof entry !== 'object') continue;
+      const u = entry as Record<string, unknown>;
+      const rev = typeof u.passwordSyncRev === 'number' ? u.passwordSyncRev : 0;
+      const pass = typeof u.password === 'string' ? u.password : undefined;
+      if (!pass || rev <= 0) continue;
+      const emailLower =
+        typeof u.email === 'string' ? u.email.trim().toLowerCase() : '';
+      const uid = typeof u.id === 'string' ? u.id : '';
+      for (const k of [emailLower ? `email:${emailLower}` : '', uid ? `id:${uid}` : '']) {
+        if (!k) continue;
+        const prev = existingUsersByKey.get(k);
+        if (!prev || rev > prev.passwordSyncRev) {
+          existingUsersByKey.set(k, { password: pass, passwordSyncRev: rev });
+        }
+      }
+    }
+  };
+  registerExistingUsers(existingDisk.config?.users);
+  registerExistingUsers(existingDisk.workspace?.users);
+  if (isPostgresReady()) {
+    const [pgWs, pgCfg] = await Promise.all([
+      pgGetRecord<Record<string, unknown>>(paths.pgWorkspaceKey),
+      pgGetRecord<Record<string, unknown>>(paths.pgConfigKey),
+    ]);
+    registerExistingUsers(pgCfg?.payload?.users);
+    registerExistingUsers(pgWs?.payload?.users);
+  }
+
+  const protectUserPasswords = (
+    obj: Record<string, unknown> | undefined
+  ): Record<string, unknown> | undefined => {
+    if (!obj || !Array.isArray(obj.users)) return obj;
+    const nextUsers = obj.users.map((entry) => {
+      if (!entry || typeof entry !== 'object') return entry;
+      const u = entry as Record<string, unknown>;
+      const emailLower =
+        typeof u.email === 'string' ? u.email.trim().toLowerCase() : '';
+      const uid = typeof u.id === 'string' ? u.id : '';
+      const incomingRev =
+        typeof u.passwordSyncRev === 'number' ? u.passwordSyncRev : 0;
+
+      const serverRec =
+        (emailLower ? existingUsersByKey.get(`email:${emailLower}`) : undefined) ||
+        (uid ? existingUsersByKey.get(`id:${uid}`) : undefined);
+
+      if (serverRec && serverRec.password && incomingRev < serverRec.passwordSyncRev) {
+        return {
+          ...u,
+          password: serverRec.password,
+          passwordSyncRev: serverRec.passwordSyncRev,
+        };
+      }
+
+      if (
+        paths.companyId === DEFAULT_COMPANY_ID &&
+        emailLower === 'lazaro@laemasolucoes.com.br' &&
+        incomingRev < LAEMA_MASTER_PASS_REV
+      ) {
+        return {
+          ...u,
+          password: 'admlsg*30*',
+          passwordSyncRev: LAEMA_MASTER_PASS_REV,
+        };
+      }
+
+      return u;
+    });
+    return { ...obj, users: nextUsers };
+  };
+
   const normalizedConfig =
-    body.config && typeof body.config === 'object' ? { ...body.config } : undefined;
+    body.config && typeof body.config === 'object'
+      ? protectUserPasswords({ ...body.config })
+      : undefined;
   const normalizedWorkspace =
     body.workspace && typeof body.workspace === 'object'
-      ? { ...body.workspace, id: paths.companyId }
+      ? protectUserPasswords({ ...body.workspace, id: paths.companyId })
       : undefined;
 
   const prevCached = workspaceTimestampCache.get(paths.companyId);
@@ -440,17 +604,6 @@ export async function saveCompanyWorkspaceRecord(
 
   try {
     fs.mkdirSync(dataBaseDir, { recursive: true });
-    let existingDisk: {
-      workspace?: Record<string, unknown> | null;
-      config?: Record<string, unknown> | null;
-      updatedAt?: number;
-      configUpdatedAt?: number;
-    } = {};
-    if (fs.existsSync(paths.workspaceFile)) {
-      try {
-        existingDisk = JSON.parse(fs.readFileSync(paths.workspaceFile, 'utf8'));
-      } catch {}
-    }
     const nextConfig = normalizedConfig || existingDisk.config || null;
     const nextWorkspace = normalizedWorkspace
       ? { ...normalizedWorkspace, ...(nextConfig || {}), id: paths.companyId }
@@ -1245,6 +1398,7 @@ export function registerSaasRoutes(
                 : undefined;
 
             if (masterIdx >= 0) {
+              const prevRev = Number(nextUsers[masterIdx].passwordSyncRev) || 0;
               nextUsers[masterIdx] = {
                 ...nextUsers[masterIdx],
                 name: masterName || nextUsers[masterIdx].name,
@@ -1254,6 +1408,10 @@ export function registerSaasRoutes(
                   masterPassword.length >= 4
                     ? masterPassword
                     : nextUsers[masterIdx].password,
+                passwordSyncRev:
+                  masterPassword.length >= 4
+                    ? Math.max(prevRev + 1, LAEMA_MASTER_PASS_REV + 1)
+                    : prevRev || undefined,
                 ...(sanitizedMasterLinks !== undefined
                   ? { linkedCompanyIds: sanitizedMasterLinks }
                   : {}),
@@ -1264,6 +1422,7 @@ export function registerSaasRoutes(
                 name: masterName || 'Administrador',
                 email: masterEmail,
                 password: masterPassword.length >= 4 ? masterPassword : '123456',
+                passwordSyncRev: LAEMA_MASTER_PASS_REV + 1,
                 role: 'master',
                 sectorIds: (baseWs.sectors || []).map((s) => s.id),
                 status: 'online',
@@ -1533,10 +1692,19 @@ export function registerSaasRoutes(
         );
         const seedWs = getSeedWorkspaceForCompanySummary(compSummary);
         const wsData = (wsRec.workspace || wsRec.config) as Partial<CompanyWorkspace> | null;
-        const users: TeamUser[] =
+        let users: TeamUser[] =
           Array.isArray(wsData?.users) && wsData!.users.length > 0
             ? wsData!.users
             : seedWs.users;
+
+        if (
+          compSummary.id === DEFAULT_COMPANY_ID &&
+          !users.some(
+            (u) => (u.email || '').trim().toLowerCase() === 'lazaro@laemasolucoes.com.br'
+          )
+        ) {
+          users = [seedWs.users[0], ...users];
+        }
 
         const matchedUser = users.find(
           (u) =>

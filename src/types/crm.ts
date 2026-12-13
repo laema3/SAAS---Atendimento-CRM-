@@ -58,6 +58,8 @@ export interface TeamUser {
   name: string;
   email: string;
   password?: string;
+  /** Revisão monotônica da senha para evitar que caches antigos sobrescrevam redefinições. */
+  passwordSyncRev?: number;
   role: UserRole;
   sectorIds: string[];
   status: 'online' | 'ausente';
@@ -69,6 +71,8 @@ export interface TeamUser {
   /** Módulos do menu lateral vinculados que exigem confirmação de senha ao abrir (Administrativo ou Master). */
   passwordProtectedSections?: SectionId[];
 }
+
+export const LAEMA_MASTER_PASS_REV = 1;
 
 export interface MenuSectionDef {
   id: SectionId;

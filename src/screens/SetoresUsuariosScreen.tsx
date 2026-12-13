@@ -351,6 +351,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
           ? {
               ...u,
               password: trimmed,
+              passwordSyncRev: Math.max((u.passwordSyncRev || 0) + 1, 2),
             }
           : u
       ),
@@ -422,6 +423,10 @@ export const SetoresUsuariosScreen: React.FC = () => {
                     name: uName.trim(),
                     email: uEmail.trim(),
                     password: uPassword.trim() || u.password || '123456',
+                    passwordSyncRev:
+                      uPassword.trim() && uPassword.trim() !== (u.password || '')
+                        ? Math.max((u.passwordSyncRev || 0) + 1, 2)
+                        : u.passwordSyncRev,
                     role: uRole,
                     allowedSections: sanitizedAllowed,
                     linkedCompanyIds: isLaemaCompany
@@ -451,6 +456,10 @@ export const SetoresUsuariosScreen: React.FC = () => {
                     name: uName.trim(),
                     email: uEmail.trim(),
                     password: uPassword.trim() || u.password || '123456',
+                    passwordSyncRev:
+                      uPassword.trim() && uPassword.trim() !== (u.password || '')
+                        ? Math.max((u.passwordSyncRev || 0) + 1, 2)
+                        : u.passwordSyncRev,
                     initials: getInitials(uName.trim()),
                   }
               : u
@@ -469,6 +478,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
             name: uName.trim(),
             email: uEmail.trim(),
             password: uPassword.trim() || '123456',
+            passwordSyncRev: 2,
             role: uRole,
             allowedSections: sanitizedAllowed,
             linkedCompanyIds: sanitizedLinkedCompanies,

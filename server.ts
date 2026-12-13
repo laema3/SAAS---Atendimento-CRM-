@@ -3865,10 +3865,39 @@ async function runLaemaUsersAndConfigIsolationMigration(): Promise<void> {
   }
 }
 
+async function runLaemaMasterPasswordSyncMigration(): Promise<void> {
+  const MIGRATION_KEY = 'laema_master_pass_sync_v1';
+  const markerFile = path.join(DATA_DIR, `${MIGRATION_KEY}.json`);
+  try {
+    if (isPostgresReady()) {
+      const pgMarker = await pgGetRecord<{ done?: boolean }>(MIGRATION_KEY);
+      if (pgMarker?.payload?.done) return;
+    } else if (fs.existsSync(markerFile)) {
+      return;
+    }
+
+    // Loading LAEMA workspace record automatically migrates lazaro@laemasolucoes.com.br
+    // when passwordSyncRev < LAEMA_MASTER_PASS_REV and persists the updated record.
+    await loadCompanyWorkspaceRecord(DEFAULT_COMPANY_ID, BASE_AUTH_DIR, DATA_DIR);
+
+    const nowTs = Date.now();
+    if (isPostgresReady()) {
+      await pgSetRecord(MIGRATION_KEY, { done: true, migratedAt: nowTs }, nowTs);
+    }
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.writeFileSync(markerFile, JSON.stringify({ done: true, migratedAt: nowTs }), 'utf8');
+    } catch {}
+  } catch (err) {
+    console.error('[SaaS Auth] LAEMA master password sync warning:', err);
+  }
+}
+
 async function bootstrap(): Promise<void> {
   await initPostgresStore();
   await runLaemaTenantIsolationMigration();
   await runLaemaUsersAndConfigIsolationMigration();
+  await runLaemaMasterPasswordSyncMigration();
   // Initialize default primary company tenant
   await getOrInitWaTenant(DEFAULT_COMPANY_ID);
 
