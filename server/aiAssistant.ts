@@ -525,4 +525,308 @@ export function registerAiRoutes(
       }
     }
   );
+
+  // 3. First-Contact AI Triage & Automatic Sector Routing ('gemini-4-hydrogen')
+  app.post(
+    '/api/ai/triage-reply',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const companyId = extractCompanyIdFromReq(req);
+      const clientKey = `${req.ip || 'local'}:${companyId}:triage`;
+      if (!checkAiRateLimit(clientKey)) {
+        res.status(429).json({
+          ok: false,
+          error: 'Limite temporário do Agente de IA atingido. Aguarde alguns segundos.',
+        });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          ok: false,
+          error:
+            'A chave GEMINI_API_KEY não está configurada no servidor. Configure-a em Settings > Secrets ou nas variáveis do Railway.',
+        });
+        return;
+      }
+
+      try {
+        const body = req.body as
+          | {
+              companyName?: unknown;
+              nicheLabel?: unknown;
+              contactName?: unknown;
+              agentName?: unknown;
+              tone?: unknown;
+              instructions?: unknown;
+              transferMessageTemplate?: unknown;
+              collectNameBeforeTransfer?: unknown;
+              aiTurnsUsed?: unknown;
+              maxTurnsBeforeTransfer?: unknown;
+              fallbackSectorId?: unknown;
+              sectors?: unknown;
+              messages?: unknown;
+            }
+          | undefined;
+
+        const companyName =
+          typeof body?.companyName === 'string' && body.companyName.trim()
+            ? body.companyName.trim().slice(0, 120)
+            : 'Empresa';
+        const nicheLabel =
+          typeof body?.nicheLabel === 'string' && body.nicheLabel.trim()
+            ? body.nicheLabel.trim().slice(0, 80)
+            : '';
+        const contactName =
+          typeof body?.contactName === 'string' && body.contactName.trim()
+            ? body.contactName.trim().slice(0, 120)
+            : 'Cliente';
+        const agentName =
+          typeof body?.agentName === 'string' && body.agentName.trim()
+            ? body.agentName.trim().slice(0, 60)
+            : 'Assistente Virtual IA';
+        const rawTone = typeof body?.tone === 'string' ? body.tone.trim().toLowerCase() : 'cordial';
+        const tone: 'cordial' | 'profissional' | 'objetivo' =
+          rawTone === 'profissional' || rawTone === 'objetivo' ? rawTone : 'cordial';
+        const instructions =
+          typeof body?.instructions === 'string'
+            ? body.instructions.trim().slice(0, 3000)
+            : '';
+        const transferMessageTemplate =
+          typeof body?.transferMessageTemplate === 'string'
+            ? body.transferMessageTemplate.trim().slice(0, 600)
+            : '';
+        const collectNameBeforeTransfer = Boolean(body?.collectNameBeforeTransfer);
+        const aiTurnsUsed =
+          typeof body?.aiTurnsUsed === 'number' && Number.isFinite(body.aiTurnsUsed)
+            ? Math.max(0, Math.min(50, Math.floor(body.aiTurnsUsed)))
+            : 0;
+        const maxTurnsBeforeTransfer =
+          typeof body?.maxTurnsBeforeTransfer === 'number' &&
+          Number.isFinite(body.maxTurnsBeforeTransfer)
+            ? Math.max(1, Math.min(12, Math.floor(body.maxTurnsBeforeTransfer)))
+            : 4;
+        const fallbackSectorId =
+          typeof body?.fallbackSectorId === 'string'
+            ? body.fallbackSectorId.trim().slice(0, 80)
+            : '';
+
+        const rawSectors = Array.isArray(body?.sectors) ? body.sectors : [];
+        const sectors: Array<{ id: string; name: string; description: string; aiRule: string }> = [];
+        for (const item of rawSectors.slice(0, 25)) {
+          if (!item || typeof item !== 'object') continue;
+          const s = item as Record<string, unknown>;
+          const id = typeof s.id === 'string' ? s.id.trim().slice(0, 80) : '';
+          const name = typeof s.name === 'string' ? s.name.trim().slice(0, 80) : '';
+          if (!id || !name) continue;
+          const description =
+            typeof s.description === 'string' ? s.description.trim().slice(0, 240) : '';
+          const aiRule = typeof s.aiRule === 'string' ? s.aiRule.trim().slice(0, 400) : '';
+          sectors.push({ id, name, description, aiRule });
+        }
+
+        const sectorById = new Map(sectors.map((s) => [s.id, s]));
+
+        const rawMessages = Array.isArray(body?.messages) ? body.messages : [];
+        const sliced = rawMessages.slice(-20);
+        const transcriptLines: string[] = [];
+        for (const item of sliced) {
+          if (!item || typeof item !== 'object') continue;
+          const m = item as Record<string, unknown>;
+          const sender =
+            m.sender === 'agent'
+              ? `Assistente (${typeof m.senderName === 'string' && m.senderName.trim() ? m.senderName.trim().slice(0, 40) : agentName})`
+              : m.sender === 'system'
+              ? 'Sistema'
+              : `Cliente (${contactName})`;
+          const type = typeof m.type === 'string' ? m.type : 'text';
+          const text =
+            typeof m.text === 'string' ? m.text.trim().slice(0, 1200) : '';
+          const audioTranscription =
+            typeof m.audioTranscription === 'string'
+              ? m.audioTranscription.trim().slice(0, 1200)
+              : '';
+          let content = text;
+          if (type === 'audio' && audioTranscription) {
+            content = `[Áudio transcrito]: ${audioTranscription}`;
+          } else if (type === 'audio' && !content) {
+            content = '[Cliente enviou um áudio]';
+          } else if (!content) {
+            content = `[Mídia: ${type}]`;
+          }
+          transcriptLines.push(`${sender}: ${content}`);
+        }
+
+        if (transcriptLines.length === 0) {
+          res.status(400).json({
+            ok: false,
+            error: 'Envie ao menos uma mensagem do cliente para executar a triagem.',
+          });
+          return;
+        }
+
+        const toneGuide =
+          tone === 'objetivo'
+            ? 'Seja direto, educado e objetivo, sem rodeios.'
+            : tone === 'profissional'
+            ? 'Mantenha postura corporativa, clara, educada e formal na medida certa.'
+            : 'Seja acolhedor, simpático, natural e humano (como um bom recepcionista no WhatsApp).';
+
+        const isFinalTurn = aiTurnsUsed + 1 >= maxTurnsBeforeTransfer;
+        const sectorsBlock =
+          sectors.length > 0
+            ? sectors
+                .map(
+                  (s) =>
+                    `- ID: "${s.id}" | Nome: "${s.name}"${s.description ? ` | Descrição: ${s.description}` : ''}${s.aiRule ? ` | Quando encaminhar: ${s.aiRule}` : ''}`
+                )
+                .join('\n')
+            : '(Nenhum setor cadastrado ainda)';
+
+        const fallbackSector =
+          (fallbackSectorId && sectorById.get(fallbackSectorId)) || sectors[0] || null;
+
+        const systemInstruction = [
+          `Você é ${agentName}, agente de IA de primeiro atendimento e triagem no WhatsApp da empresa "${companyName}"${nicheLabel ? ` (segmento: ${nicheLabel})` : ''}.`,
+          toneGuide,
+          'Seu papel é fazer o PRIMEIRO ATENDIMENTO antes de um atendente humano assumir: cumprimentar brevemente (se for o início), entender a necessidade do cliente e transferir para o setor mais adequado assim que o assunto estiver claro.',
+          'REGRAS IMPORTANTES:',
+          '1. Escreva sempre em português do Brasil, em formato natural de WhatsApp (1 a 3 frases curtas, sem textão).',
+          '2. Nunca invente preços, prazos, estoque, status de pedido, boletos ou promessas que não estejam explicitamente nas instruções da empresa.',
+          '3. Se o cliente já deixou claro o que precisa (ex: pediu boleto/nota fiscal, quer fazer um pedido, quer suporte, entrega, etc.) e isso corresponde a um dos setores disponíveis, defina action="transfer" e escolha o targetSectorId exato do setor.',
+          '4. Se o cliente pedir explicitamente para falar com um atendente humano, defina action="transfer" usando o setor mais coerente com o contexto ou o setor padrão.',
+          '5. Se o cliente apenas cumprimentou ("oi", "bom dia", "olá") ou a mensagem estiver vaga entre setores, defina action="continue", deixe targetSectorId vazio e faça UMA pergunta breve e simpática para identificar o assunto.',
+          collectNameBeforeTransfer
+            ? '6. Antes de transferir, se o cliente ainda não informou o nome ou se o nome atual parecer apenas um número de telefone, peça educadamente o nome dele junto com o motivo do contato.'
+            : '6. Não faça perguntas desnecessárias se o setor já estiver óbvio.',
+          isFinalTurn && fallbackSector
+            ? `7. ATENÇÃO: Esta é a interação limite (${aiTurnsUsed + 1}/${maxTurnsBeforeTransfer}). Você DEVE obrigatoriamente definir action="transfer" agora e escolher o setor mais provável (ou o setor padrão "${fallbackSector.name}" ID "${fallbackSector.id}").`
+            : `7. Interação atual da IA: ${aiTurnsUsed + 1} de no máximo ${maxTurnsBeforeTransfer}.`,
+          transferMessageTemplate
+            ? `8. Quando decidir transferir (action="transfer"), inspire sua resposta no seguinte modelo de aviso de transferência (substituindo {{setor}} pelo nome do setor escolhido): "${transferMessageTemplate}"`
+            : '8. Quando decidir transferir (action="transfer"), avise educadamente o cliente para qual setor está transferindo e que um atendente continuará em instantes.',
+          instructions ? `\nINSTRUÇÕES DA EMPRESA:\n${instructions}` : '',
+          `\nSETORES DISPONÍVEIS PARA TRANSFERÊNCIA:\n${sectorsBlock}`,
+          fallbackSector
+            ? `\nSETOR PADRÃO DE CONTINGÊNCIA: ID "${fallbackSector.id}" (${fallbackSector.name})`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const prompt = [
+          `Nome registrado do cliente: ${contactName}`,
+          '',
+          'Histórico recente da conversa:',
+          transcriptLines.join('\n'),
+          '',
+          'Gere a próxima resposta do Agente de IA e decida se deve continuar a triagem (continue) ou transferir agora para um setor (transfer).',
+        ].join('\n');
+
+        const response = await withTransientRetry(() =>
+          ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: prompt,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  reply: {
+                    type: Type.STRING,
+                    description:
+                      'Mensagem cordial e objetiva que será enviada ao cliente no WhatsApp.',
+                  },
+                  action: {
+                    type: Type.STRING,
+                    enum: ['continue', 'transfer'],
+                    description:
+                      'Use "transfer" quando já souber o setor adequado (ou cliente pedir humano/atingir limite). Use "continue" para fazer uma pergunta rápida de triagem.',
+                  },
+                  targetSectorId: {
+                    type: Type.STRING,
+                    description:
+                      'ID exato de um dos setores fornecidos quando action="transfer". Deixe string vazia "" quando action="continue".',
+                  },
+                  reason: {
+                    type: Type.STRING,
+                    description:
+                      'Motivo interno curto para a equipe humana (ex.: "Cliente precisa de 2ª via de boleto" ou "Aguardando cliente detalhar assunto").',
+                  },
+                },
+                required: ['reply', 'action', 'targetSectorId', 'reason'],
+              },
+            },
+          })
+        );
+
+        const rawJson = (response.text || '').trim();
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(rawJson) as Record<string, unknown>;
+        } catch {
+          res.status(502).json({
+            ok: false,
+            error: 'O Agente de IA retornou um formato inesperado. Tente novamente.',
+          });
+          return;
+        }
+
+        let action: 'continue' | 'transfer' =
+          String(parsed.action || '').toLowerCase() === 'transfer' ? 'transfer' : 'continue';
+        let targetSectorId = String(parsed.targetSectorId || '').trim();
+        let reply = String(parsed.reply || '').trim();
+        const reason =
+          String(parsed.reason || '').trim().slice(0, 180) ||
+          (action === 'transfer'
+            ? 'Encaminhado automaticamente pela triagem de IA'
+            : 'Em triagem inicial pela IA');
+
+        // Enforce server-side routing safety & max turns limit
+        if (isFinalTurn && sectors.length > 0 && action !== 'transfer') {
+          action = 'transfer';
+        }
+
+        let resolvedSector = targetSectorId ? sectorById.get(targetSectorId) || null : null;
+        if (action === 'transfer') {
+          if (!resolvedSector && fallbackSector) {
+            resolvedSector = fallbackSector;
+          }
+          if (!resolvedSector) {
+            action = 'continue';
+            targetSectorId = '';
+          } else {
+            targetSectorId = resolvedSector.id;
+            if (!reply) {
+              const tpl =
+                transferMessageTemplate ||
+                'Perfeito! Estou transferindo seu atendimento para o setor *{{setor}}*. Um atendente continuará com você em instantes.';
+              reply = tpl.replace(/\{\{setor\}\}/gi, resolvedSector.name);
+            }
+          }
+        } else {
+          targetSectorId = '';
+          if (!reply) {
+            reply = `Olá! Sou ${agentName} da ${companyName}. Como posso te ajudar hoje?`;
+          }
+        }
+
+        res.json({
+          ok: true,
+          reply,
+          action,
+          targetSectorId,
+          targetSectorName: resolvedSector?.name || '',
+          reason,
+        });
+      } catch (err) {
+        console.error('[AI] triage-reply error:', err);
+        const mapped = formatGeminiError(err);
+        res.status(mapped.status).json({ ok: false, error: mapped.message });
+      }
+    }
+  );
 }

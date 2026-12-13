@@ -93,6 +93,7 @@ import {
   MetaStatusResponse,
   sendMetaMessage,
 } from '../services/metaApi';
+import { requestAiTriageReply } from '../services/aiApi';
 
 function phoneMatchKey(rawPhone: string): string {
   const digits = rawPhone.replace(/\D/g, '');
@@ -2849,6 +2850,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const seenMetaIdsRef = useRef<Set<string>>(new Set());
   const seenFollowUpEventsRef = useRef<Set<string>>(new Set());
   const autoReplyCooldownRef = useRef<Map<string, number>>(new Map());
+  const aiTriageInFlightRef = useRef<Set<string>>(new Set());
   const activeCompanyRef = useRef<CompanyWorkspace>(activeCompany);
   const lastAutoSyncedContactsCountRef = useRef<number>(-1);
 
@@ -2859,6 +2861,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     lastIncomingTsRef.current = 0;
     seenIncomingIdsRef.current.clear();
+    aiTriageInFlightRef.current.clear();
     lastAutoSyncedContactsCountRef.current = -1;
   }, [activeCompany.id]);
 
@@ -3426,15 +3429,42 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               for (const ev of liveEvents) {
                 const { msg, convId, replyJid, timeStr, normalizedIncomingKey, deterministicKey, wasClaimedByHuman } = ev;
                 const trimmedIncoming = (msg.text || '').trim();
+                const isGroupMessage = Boolean(
+                  replyJid?.includes('@g.us') || msg.phone?.includes('g.us')
+                );
+                if (isGroupMessage) continue;
 
                 let autoReplyText: string | null = null;
                 let autoReplySenderName = 'Atendimento automático';
                 let autoReplyDedupeKey = '';
                 let autoRouteSectorId: string | undefined;
 
+                const aiAgentCfg = currentComp.chatbot.aiAgent;
+                const isAiAgentEnabled = Boolean(aiAgentCfg?.enabled);
+                const hasOnlineAgent = currentComp.users.some(
+                  (u) => u.status === 'online'
+                );
+                const triggerAllowsBot =
+                  currentComp.chatbot.trigger === 'sempre' ||
+                  (currentComp.chatbot.trigger === 'sem_atendente' &&
+                    !hasOnlineAgent) ||
+                  (currentComp.chatbot.trigger === 'fora_horario' &&
+                    !hoursEval.isOpen);
+
+                const mergedConv = preview.nextConversations.find(
+                  (c) =>
+                    c.id === convId ||
+                    c.id === `conv-wa-${deterministicKey}`
+                );
+                const aiAlreadyFinishedOrPaused =
+                  mergedConv?.aiTriageStatus === 'assumido_humano' ||
+                  mergedConv?.aiTriageStatus === 'transferido' ||
+                  mergedConv?.aiTriageStatus === 'pausado';
+
                 if (
                   !hoursEval.isOpen &&
-                  currentComp.businessHours.outOfHoursEnabled
+                  currentComp.businessHours.outOfHoursEnabled &&
+                  currentComp.chatbot.trigger !== 'fora_horario'
                 ) {
                   const oohCooldownKey = `ooh:${normalizedIncomingKey}`;
                   const lastSentAt =
@@ -3455,7 +3485,269 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     autoReplySenderName = 'Atendimento automático (Fora de horário)';
                     autoReplyDedupeKey = `auto-ooh-${msg.id}`;
                   }
-                } else if (!wasClaimedByHuman) {
+                } else if (
+                  isAiAgentEnabled &&
+                  aiAgentCfg &&
+                  triggerAllowsBot &&
+                  !wasClaimedByHuman &&
+                  !aiAlreadyFinishedOrPaused &&
+                  mergedConv &&
+                  mergedConv.status !== 'finalizada'
+                ) {
+                  // Live AI First-Contact Triage & Automatic Sector Transfer
+                  const lockKey = mergedConv.id;
+                  if (!aiTriageInFlightRef.current.has(lockKey)) {
+                    aiTriageInFlightRef.current.add(lockKey);
+                    const matchedContact = preview.nextContacts.find(
+                      (ct) => ct.id === mergedConv.contactId
+                    );
+                    const contactDisplayName =
+                      matchedContact?.name || msg.pushName || msg.phone;
+                    const nicheSeg = saasSegments.find(
+                      (s) => s.id === currentComp.niche
+                    );
+                    const triageMessages = mergedConv.messages
+                      .slice(-16)
+                      .map((m) => ({
+                        sender: m.sender,
+                        senderName: m.senderName,
+                        type: m.type,
+                        text: m.text,
+                        timestamp: m.timestamp,
+                        audioTranscription: m.audioTranscription,
+                      }));
+                    const currentTurns = mergedConv.aiTriageTurns || 0;
+
+                    void (async () => {
+                      try {
+                        const aiRes = await requestAiTriageReply({
+                          companyId: targetCid,
+                          companyName: currentComp.name,
+                          nicheLabel: nicheSeg?.label || currentComp.niche,
+                          contactName: contactDisplayName,
+                          agentName: aiAgentCfg.agentName || 'Assistente Virtual IA',
+                          tone: aiAgentCfg.tone || 'cordial',
+                          instructions: aiAgentCfg.instructions || '',
+                          transferMessageTemplate:
+                            aiAgentCfg.transferMessageTemplate || '',
+                          collectNameBeforeTransfer: Boolean(
+                            aiAgentCfg.collectNameBeforeTransfer
+                          ),
+                          aiTurnsUsed: currentTurns,
+                          maxTurnsBeforeTransfer:
+                            aiAgentCfg.maxTurnsBeforeTransfer || 4,
+                          fallbackSectorId: aiAgentCfg.fallbackSectorId || '',
+                          sectors: currentComp.sectors.map((sec) => ({
+                            id: sec.id,
+                            name: sec.name,
+                            description: sec.description,
+                            aiRule: aiAgentCfg.sectorRules?.[sec.id] || '',
+                          })),
+                          messages: triageMessages,
+                        });
+
+                        if (!active || activeCompanyRef.current.id !== targetCid) {
+                          return;
+                        }
+
+                        // Abort if a human agent claimed/paused while AI was generating
+                        const latestConv = activeCompanyRef.current.conversations.find(
+                          (c) =>
+                            c.id === convId ||
+                            c.id === `conv-wa-${deterministicKey}`
+                        );
+                        if (
+                          latestConv &&
+                          (latestConv.claimedByAssignee ||
+                            latestConv.aiTriageStatus === 'assumido_humano' ||
+                            latestConv.aiTriageStatus === 'pausado' ||
+                            latestConv.status === 'finalizada')
+                        ) {
+                          return;
+                        }
+
+                        if (aiRes.ok && aiRes.reply) {
+                          const nowTime = formatCurrentTime();
+                          const replyText = aiRes.reply;
+                          const agentLabel =
+                            aiAgentCfg.agentName || 'Assistente Virtual IA';
+                          const aiChatMsg = {
+                            id: `wa-ai-${msg.id}`,
+                            sender: 'agent' as const,
+                            senderName: agentLabel,
+                            type: 'text' as const,
+                            text: replyText,
+                            timestamp: nowTime,
+                            timestampMs: Date.now(),
+                            read: true,
+                          };
+                          const didTransfer =
+                            aiRes.action === 'transfer' &&
+                            Boolean(aiRes.targetSectorId);
+                          const transferSysMsg = didTransfer
+                            ? {
+                                id: `sys-ai-tr-${msg.id}`,
+                                sender: 'system' as const,
+                                type: 'system' as const,
+                                text: `${agentLabel} transferiu automaticamente para o setor ${aiRes.targetSectorName || 'Atendimento'}${aiRes.reason ? ` · Motivo: ${aiRes.reason}` : ''}.`,
+                                timestamp: nowTime,
+                                timestampMs: Date.now() + 1,
+                              }
+                            : null;
+
+                          hasPendingLocalWorkspaceEditRef.current = true;
+                          isApplyingRemoteRef.current = false;
+                          setActiveCompany((comp) => {
+                            if (comp.id !== targetCid) return comp;
+                            return {
+                              ...comp,
+                              conversations: comp.conversations.map((c) => {
+                                const isTarget =
+                                  c.id === convId ||
+                                  c.id === `conv-wa-${deterministicKey}`;
+                                if (!isTarget) return c;
+                                const alreadyLogged = c.messages.some(
+                                  (m) => m.id === aiChatMsg.id
+                                );
+                                const nextMsgs = alreadyLogged
+                                  ? c.messages
+                                  : transferSysMsg
+                                  ? [...c.messages, aiChatMsg, transferSysMsg]
+                                  : [...c.messages, aiChatMsg];
+                                return {
+                                  ...c,
+                                  sectorId:
+                                    didTransfer && aiRes.targetSectorId
+                                      ? aiRes.targetSectorId
+                                      : c.sectorId,
+                                  assigneeId: didTransfer ? '' : c.assigneeId,
+                                  claimedByAssignee: didTransfer
+                                    ? false
+                                    : c.claimedByAssignee,
+                                  aiTriageStatus: didTransfer
+                                    ? 'transferido'
+                                    : 'ativo',
+                                  aiTriageTurns: (c.aiTriageTurns || 0) + 1,
+                                  aiTransferredSectorName: didTransfer
+                                    ? aiRes.targetSectorName || ''
+                                    : c.aiTransferredSectorName,
+                                  aiTransferReason:
+                                    aiRes.reason || c.aiTransferReason,
+                                  transfersCount: didTransfer
+                                    ? (c.transfersCount || 0) + 1
+                                    : c.transfersCount,
+                                  unanswered: didTransfer ? true : false,
+                                  lastMessage: replyText,
+                                  lastMessageTime: nowTime,
+                                  messages: nextMsgs,
+                                };
+                              }),
+                              whatsapp: {
+                                ...comp.whatsapp,
+                                messagesToday: comp.whatsapp.messagesToday + 1,
+                              },
+                            };
+                          });
+
+                          if (didTransfer) {
+                            setNotifications((prev) =>
+                              [
+                                {
+                                  id: `notif-ai-tr-${msg.id}`,
+                                  type: 'transferencia' as const,
+                                  title: `IA transferiu para ${aiRes.targetSectorName || 'Setor'}`,
+                                  description: `${contactDisplayName}: ${(aiRes.reason || replyText).slice(0, 85)}`,
+                                  time: nowTime,
+                                  read: false,
+                                  targetSection: 'caixa' as const,
+                                  targetId: convId,
+                                },
+                                ...prev,
+                              ].slice(0, 20)
+                            );
+                          }
+
+                          void sendWhatsAppMessage(
+                            msg.phone,
+                            replyText,
+                            replyJid,
+                            `auto-ai-${msg.id}`
+                          );
+                        } else if (
+                          aiAgentCfg.fallbackToMenuOnError &&
+                          currentComp.chatbot.welcomeMessage?.trim()
+                        ) {
+                          // Graceful fallback to numbered menu when AI is unavailable
+                          const welcomeCooldownKey = `welcome:${normalizedIncomingKey}`;
+                          const lastWelcomeAt =
+                            autoReplyCooldownRef.current.get(
+                              welcomeCooldownKey
+                            ) || 0;
+                          if (Date.now() - lastWelcomeAt > 60 * 60 * 1000) {
+                            autoReplyCooldownRef.current.set(
+                              welcomeCooldownKey,
+                              Date.now()
+                            );
+                            const welcomeText = interpolateTemplate(
+                              currentComp.chatbot.welcomeMessage,
+                              {
+                                empresa: currentComp.name,
+                                horario_retorno: hoursEval.nextOpeningLabel,
+                              }
+                            );
+                            const fallbackText = menuLines
+                              ? `${welcomeText}\n\n${menuLines}`
+                              : welcomeText;
+                            const nowTime = formatCurrentTime();
+                            const fallbackMsg = {
+                              id: `wa-auto-fb-${msg.id}`,
+                              sender: 'agent' as const,
+                              senderName:
+                                'Atendimento automático (Contingência)',
+                              type: 'text' as const,
+                              text: fallbackText,
+                              timestamp: nowTime,
+                              timestampMs: Date.now(),
+                              read: true,
+                            };
+                            hasPendingLocalWorkspaceEditRef.current = true;
+                            isApplyingRemoteRef.current = false;
+                            setActiveCompany((comp) => {
+                              if (comp.id !== targetCid) return comp;
+                              return {
+                                ...comp,
+                                conversations: comp.conversations.map((c) => {
+                                  const isTarget =
+                                    c.id === convId ||
+                                    c.id === `conv-wa-${deterministicKey}`;
+                                  if (!isTarget) return c;
+                                  return {
+                                    ...c,
+                                    lastMessage: fallbackText,
+                                    lastMessageTime: nowTime,
+                                    messages: c.messages.some(
+                                      (m) => m.id === fallbackMsg.id
+                                    )
+                                      ? c.messages
+                                      : [...c.messages, fallbackMsg],
+                                  };
+                                }),
+                              };
+                            });
+                            void sendWhatsAppMessage(
+                              msg.phone,
+                              fallbackText,
+                              replyJid,
+                              `auto-fb-${msg.id}`
+                            );
+                          }
+                        }
+                      } finally {
+                        aiTriageInFlightRef.current.delete(lockKey);
+                      }
+                    })();
+                  }
+                } else if (!wasClaimedByHuman && !isAiAgentEnabled) {
                   const matchedOption = currentComp.chatbot.options.find(
                     (o) => String(o.number) === trimmedIncoming
                   );
@@ -3470,9 +3762,6 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       autoRouteSectorId = matchedOption.targetSectorId;
                     }
                   } else {
-                    const hasOnlineAgent = currentComp.users.some(
-                      (u) => u.status === 'online'
-                    );
                     const shouldSendWelcome =
                       currentComp.chatbot.trigger === 'sempre' ||
                       (currentComp.chatbot.trigger === 'sem_atendente' &&

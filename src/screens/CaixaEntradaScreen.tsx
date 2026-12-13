@@ -826,10 +826,13 @@ export const CaixaEntradaScreen: React.FC = () => {
           return false;
         }
       } else if (filterTab === 'ia') {
-        // I.A: conversations handled by automated agent or tagged AI
+        // I.A: conversations handled by AI triage agent or tagged AI
         if (conv.status === 'finalizada') return false;
+        const isAiManaged =
+          conv.aiTriageStatus === 'ativo' ||
+          conv.aiTriageStatus === 'transferido';
         const hasAiTag = contact.tags?.some((t) => t.toLowerCase().includes('ia') || t.toLowerCase().includes('bot'));
-        if (!hasAiTag && !conv.lastMessage.toLowerCase().includes('bot')) return false;
+        if (!isAiManaged && !hasAiTag && !conv.lastMessage.toLowerCase().includes('bot')) return false;
       } else if (filterTab === 'chatbot') {
         // Chatbot interactions
         if (conv.status === 'finalizada') return false;
@@ -1682,6 +1685,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                 sectorId: resolvedSectorId,
                 assigneeId: transferAssigneeId,
                 claimedByAssignee: false,
+                aiTriageStatus: 'assumido_humano',
                 transfersCount: c.transfersCount + 1,
                 lastMessage: clientNoticeText,
                 lastMessageTime: formatCurrentTime(),
@@ -1905,6 +1909,7 @@ export const CaixaEntradaScreen: React.FC = () => {
               status: 'aberta',
               assigneeId: activeUser.id,
               claimedByAssignee: true,
+              aiTriageStatus: 'assumido_humano',
               unanswered: false,
               unreadCount: 0,
               lastMessage: clientClaimNoticeText,
@@ -2252,15 +2257,29 @@ export const CaixaEntradaScreen: React.FC = () => {
                     <div className="text-xs text-slate-600 truncate mt-1 leading-normal">
                       {displayLastMessage}
                     </div>
-                    {primaryTag && (
-                      <span
-                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-full inline-block mt-1.5 ${getScreenshotTagBadgeClass(
-                          primaryTag
-                        )}`}
-                      >
-                        {primaryTag}
-                      </span>
-                    )}
+                    <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                      {conv.aiTriageStatus === 'ativo' && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-violet-100 text-violet-800 border border-violet-200">
+                          <Sparkles className="w-2.5 h-2.5" />
+                          IA em triagem
+                        </span>
+                      )}
+                      {conv.aiTriageStatus === 'transferido' && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          <Sparkles className="w-2.5 h-2.5" />
+                          Transferido pela IA
+                        </span>
+                      )}
+                      {primaryTag && (
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-full inline-block ${getScreenshotTagBadgeClass(
+                            primaryTag
+                          )}`}
+                        >
+                          {primaryTag}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </button>
               );
@@ -2332,6 +2351,29 @@ export const CaixaEntradaScreen: React.FC = () => {
                     </h2>
                     <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
                       <span>Setor {activeSector?.name || 'Comercial'}</span>
+                      {activeConversation.aiTriageStatus === 'ativo' && (
+                        <span
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-violet-100 text-violet-800 border border-violet-200"
+                          title="O Agente de IA está realizando a triagem inicial desta conversa"
+                        >
+                          <Sparkles className="w-2.5 h-2.5" />
+                          IA atendendo ({activeConversation.aiTriageTurns || 0}/{activeCompany.chatbot.aiAgent?.maxTurnsBeforeTransfer || 4})
+                        </span>
+                      )}
+                      {activeConversation.aiTriageStatus === 'transferido' && (
+                        <span
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"
+                          title={activeConversation.aiTransferReason || 'Transferido automaticamente pelo Agente de IA'}
+                        >
+                          <Sparkles className="w-2.5 h-2.5" />
+                          IA → {activeConversation.aiTransferredSectorName || activeSector?.name || 'Setor'}
+                        </span>
+                      )}
+                      {activeConversation.aiTriageStatus === 'pausado' && activeCompany.chatbot.aiAgent?.enabled && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                          IA pausada
+                        </span>
+                      )}
                       {activeContact.tags.map((tag) => {
                         const tagDef = activeCompany.tags.find((t) => t.name === tag);
                         return (
@@ -2359,6 +2401,63 @@ export const CaixaEntradaScreen: React.FC = () => {
                 </div>
 
                 <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+                    {activeCompany.chatbot.aiAgent?.enabled && activeConversation.status !== 'finalizada' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const isPausedOrHuman =
+                            activeConversation.aiTriageStatus === 'pausado' ||
+                            activeConversation.aiTriageStatus === 'assumido_humano' ||
+                            activeConversation.aiTriageStatus === 'transferido';
+                          const nextStatus = isPausedOrHuman ? 'ativo' : 'pausado';
+                          const sysNotice: ChatMessage = {
+                            id: `sys-ai-tgl-${Date.now()}`,
+                            sender: 'system',
+                            type: 'system',
+                            text: isPausedOrHuman
+                              ? `${activeUser.name} reativou a triagem automática pelo Agente de IA nesta conversa.`
+                              : `${activeUser.name} pausou o Agente de IA nesta conversa.`,
+                            timestamp: formatCurrentTime(),
+                          };
+                          updateActiveCompany((comp) => ({
+                            ...comp,
+                            conversations: comp.conversations.map((c) =>
+                              c.id === activeConversation.id
+                                ? {
+                                    ...c,
+                                    aiTriageStatus: nextStatus,
+                                    aiTriageTurns: isPausedOrHuman ? 0 : c.aiTriageTurns,
+                                    claimedByAssignee: isPausedOrHuman ? false : c.claimedByAssignee,
+                                    assigneeId: isPausedOrHuman ? '' : c.assigneeId,
+                                    messages: [...c.messages, sysNotice],
+                                  }
+                                : c
+                            ),
+                          }));
+                          showToast(
+                            isPausedOrHuman
+                              ? 'Agente de IA reativado para esta conversa.'
+                              : 'Agente de IA pausado para esta conversa.',
+                            'info'
+                          );
+                        }}
+                        className={`border px-2.5 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                          activeConversation.aiTriageStatus === 'ativo' || !activeConversation.aiTriageStatus
+                            ? 'border-violet-300 bg-violet-50 hover:bg-violet-100 text-violet-900'
+                            : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
+                        }`}
+                        title={
+                          activeConversation.aiTriageStatus === 'ativo' || !activeConversation.aiTriageStatus
+                            ? 'Pausar respostas automáticas do Agente de IA nesta conversa'
+                            : 'Devolver esta conversa para triagem do Agente de IA'
+                        }
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-violet-700" />
+                        {activeConversation.aiTriageStatus === 'ativo' || !activeConversation.aiTriageStatus
+                          ? 'Pausar IA'
+                          : 'Reativar IA'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleClaimConversation}
@@ -2367,7 +2466,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                           ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
                           : 'border-emerald-300 bg-[#DCFCE7] hover:bg-emerald-200 text-emerald-900'
                       }`}
-                      title="Assumir esta conversa"
+                      title="Assumir esta conversa (pausa automaticamente a IA)"
                     >
                       <UserCheck className="w-3.5 h-3.5 text-emerald-700" />
                       {isConversationClaimedByMe ? 'Atendido por mim' : 'Assumir conversa'}

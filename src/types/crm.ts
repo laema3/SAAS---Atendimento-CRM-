@@ -364,8 +364,47 @@ export interface Conversation {
   closedAt?: string;
   closedBy?: string;
   aiSummary?: ConversationAiSummary;
+  aiTriageStatus?: AiTriageStatus;
+  aiTriageTurns?: number;
+  aiTransferredSectorName?: string;
+  aiTransferReason?: string;
   messages: ChatMessage[];
 }
+
+export type AiAgentTone = 'cordial' | 'profissional' | 'objetivo';
+
+export type AiTriageStatus = 'ativo' | 'transferido' | 'assumido_humano' | 'pausado';
+
+export interface AiAgentConfig {
+  enabled: boolean;
+  agentName: string;
+  tone: AiAgentTone;
+  instructions: string;
+  greetingMessage: string;
+  transferMessageTemplate: string;
+  maxTurnsBeforeTransfer: number;
+  fallbackSectorId?: string;
+  sectorRules: Record<string, string>;
+  collectNameBeforeTransfer?: boolean;
+  fallbackToMenuOnError?: boolean;
+}
+
+export const DEFAULT_AI_AGENT_CONFIG: AiAgentConfig = {
+  enabled: false,
+  agentName: 'Assistente Virtual IA',
+  tone: 'cordial',
+  instructions:
+    'Atenda o cliente com empatia e clareza em português do Brasil. Identifique rapidamente qual é a necessidade dele (pedido, boleto, nota fiscal, suporte, entrega, orçamento, etc.) e transfira para o setor responsável assim que ficar claro. Não invente valores, prazos ou promessas.',
+  greetingMessage:
+    'Olá! Sou o assistente virtual da {{empresa}}. Como posso ajudar você hoje? Me conte brevemente o que precisa para eu direcionar ao setor ideal.',
+  transferMessageTemplate:
+    'Perfeito! Já identifiquei como podemos te ajudar. Estou transferindo seu atendimento para o setor *{{setor}}* e um de nossos atendentes continuará por aqui em instantes.',
+  maxTurnsBeforeTransfer: 4,
+  fallbackSectorId: '',
+  sectorRules: {},
+  collectNameBeforeTransfer: false,
+  fallbackToMenuOnError: true,
+};
 
 export interface ChatbotOption {
   id: string;
@@ -382,6 +421,7 @@ export interface ChatbotConfig {
   options: ChatbotOption[];
   noResponseMinutes: number;
   noResponseAction: 'reenviar_e_followup' | 'encerrar' | 'deixar_fila';
+  aiAgent?: AiAgentConfig;
 }
 
 export interface FollowUpItem {
