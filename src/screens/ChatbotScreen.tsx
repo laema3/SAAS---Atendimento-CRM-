@@ -1048,7 +1048,7 @@ export const ChatbotScreen: React.FC = () => {
                 onChange={(e) =>
                   setDraft((p) => ({
                     ...p,
-                    noResponseMinutes: Number(e.target.value) || 15,
+                    noResponseMinutes: Number(e.target.value) || 10,
                   }))
                 }
                 className="w-20 rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-center tabular-nums"
@@ -1072,6 +1072,16 @@ export const ChatbotScreen: React.FC = () => {
                 <option value="deixar_fila">Deixar aguardando na fila</option>
               </select>
             </div>
+            <p className="mt-2.5 text-xs text-slate-500">
+              Conversas assumidas por um atendente em que a última mensagem foi do atendente encerram automaticamente após{' '}
+              <strong className="text-slate-700">
+                {draft.noResponseAction === 'encerrar'
+                  ? Math.max(1, Number(draft.noResponseMinutes) || 10)
+                  : 10}{' '}
+                minutos
+              </strong>{' '}
+              sem resposta do cliente. Se a última mensagem for do cliente, a conversa permanece aberta aguardando o atendente.
+            </p>
             {draft.noResponseAction === 'encerrar' && (
               <div className="mt-3 pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600">
                 <span>

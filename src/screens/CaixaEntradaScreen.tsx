@@ -1659,6 +1659,7 @@ export const CaixaEntradaScreen: React.FC = () => {
       type: 'text',
       text: clientNoticeText,
       timestamp: formatCurrentTime(),
+      timestampMs: Date.now(),
       read: true,
     };
 
@@ -2020,6 +2021,7 @@ export const CaixaEntradaScreen: React.FC = () => {
       type: 'text',
       text: clientClaimNoticeText,
       timestamp: nowTime,
+      timestampMs: Date.now(),
       read: true,
     };
 

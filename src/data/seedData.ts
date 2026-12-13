@@ -297,8 +297,8 @@ export const LS_GUARATO_COMPANY: CompanyWorkspace = {
           action: 'fila',
         },
       ],
-      noResponseMinutes: 15,
-      noResponseAction: 'reenviar_e_followup',
+      noResponseMinutes: 10,
+      noResponseAction: 'encerrar',
     },
     followups: [],
     followupRules: [
@@ -520,8 +520,8 @@ export const LAEMA_PRIMARY_COMPANY: CompanyWorkspace = {
         targetSectorId: 'sec-suporte',
       },
     ],
-    noResponseMinutes: 15,
-    noResponseAction: 'reenviar_e_followup',
+    noResponseMinutes: 10,
+    noResponseAction: 'encerrar',
   },
   followupRules: [],
   funnelColumns: [

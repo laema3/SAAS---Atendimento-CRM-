@@ -478,3 +478,109 @@ export function isConversationVisibleToUser(
   return true;
 }
 
+export function sliceMessagesSinceLastClosure<
+  T extends { id?: string; sender?: string; text?: string }
+>(messages: T[]): T[] {
+  let boundaryIdx = -1;
+  for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+    const m = messages[idx];
+    const mid = m.id || '';
+    const mtxt = m.text || '';
+    if (
+      mid.startsWith('sys-autoclose-') ||
+      mid.startsWith('msg-autoclose-') ||
+      mid.startsWith('msg-close-') ||
+      (m.sender === 'system' &&
+        (mtxt.startsWith('Atendimento finalizado') ||
+          mtxt.startsWith('Conversa reaberta')))
+    ) {
+      boundaryIdx = idx;
+      break;
+    }
+  }
+  return boundaryIdx >= 0 ? messages.slice(boundaryIdx + 1) : messages;
+}
+
+export function evaluateConversationAutoClose(
+  conv: {
+    id: string;
+    status: string;
+    claimedByAssignee?: boolean;
+    unanswered?: boolean;
+    messages: Array<{
+      id: string;
+      sender: string;
+      timestamp: string;
+      timestampMs?: number;
+    }>;
+  },
+  contact: {
+    phone?: string;
+    whatsappJid?: string;
+    createdAt?: string;
+  },
+  chatbot: {
+    noResponseAction?: string;
+    noResponseMinutes?: number;
+  },
+  nowMs: number
+): { shouldClose: boolean; waitMinsUsed: number; lastMsgId?: string } {
+  if (conv.status === 'finalizada') {
+    return { shouldClose: false, waitMinsUsed: 0 };
+  }
+
+  const isClaimed = Boolean(conv.claimedByAssignee);
+  const isBotAutoCloseEnabled = chatbot.noResponseAction === 'encerrar';
+  if (!isClaimed && !isBotAutoCloseEnabled) {
+    return { shouldClose: false, waitMinsUsed: 0 };
+  }
+
+  // If waiting for attendant reply (client spoke last or transferred to queue), never auto-close
+  if (conv.unanswered) {
+    return { shouldClose: false, waitMinsUsed: 0 };
+  }
+
+  const isGroup = Boolean(
+    contact.phone?.includes('g.us') || contact.whatsappJid?.includes('@g.us')
+  );
+  if (isGroup) {
+    return { shouldClose: false, waitMinsUsed: 0 };
+  }
+
+  const nonSystemMsgs = conv.messages.filter((m) => m.sender !== 'system');
+  const lastNonSystem = nonSystemMsgs[nonSystemMsgs.length - 1];
+  if (!lastNonSystem || lastNonSystem.sender !== 'agent') {
+    return { shouldClose: false, waitMinsUsed: 0 };
+  }
+
+  const configuredWaitMins = Math.max(1, Number(chatbot.noResponseMinutes) || 10);
+  const waitMinsUsed = isClaimed
+    ? isBotAutoCloseEnabled
+      ? configuredWaitMins
+      : 10
+    : configuredWaitMins;
+  const thresholdMs = waitMinsUsed * 60_000;
+  const maxAgeGuardMs = 24 * 60 * 60 * 1000;
+
+  const lastMsgMs =
+    typeof lastNonSystem.timestampMs === 'number' &&
+    lastNonSystem.timestampMs > 946_684_800_000
+      ? lastNonSystem.timestampMs
+      : parseMessageTimestampMs(
+          lastNonSystem.timestamp,
+          lastNonSystem.id,
+          contact.createdAt
+        );
+  const elapsedMs = nowMs - lastMsgMs;
+  if (elapsedMs < thresholdMs || elapsedMs > maxAgeGuardMs) {
+    return { shouldClose: false, waitMinsUsed };
+  }
+
+  return {
+    shouldClose: true,
+    waitMinsUsed,
+    lastMsgId: lastNonSystem.id,
+  };
+}
+
+

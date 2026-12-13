@@ -64,6 +64,7 @@ import {
 import {
   buildClosingClientMessage,
   evaluateBusinessHours,
+  evaluateConversationAutoClose,
   formatCurrentTime,
   formatDateTimeNow,
   getConversationLatestTimestampMs,
@@ -72,6 +73,7 @@ import {
   parseDueDateTimeMs,
   parseMessageTimestampMs,
   playNotificationChime,
+  sliceMessagesSinceLastClosure,
   sortUsersAlphabetically,
   triggerBrowserAlert,
 } from '../utils/crmHelpers';
@@ -3189,6 +3191,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       normalizedIncomingKey: string;
       deterministicKey: string;
       wasClaimedByHuman: boolean;
+      wasReopened: boolean;
     }>;
   } => {
     const silentHistory = Boolean(options?.silentHistory);
@@ -3265,6 +3268,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       normalizedIncomingKey: string;
       deterministicKey: string;
       wasClaimedByHuman: boolean;
+      wasReopened: boolean;
     }> = [];
 
     const sortedMsgs = [...incomingMsgs].sort(
@@ -3409,15 +3413,30 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : Boolean(conv.claimedByAssignee);
         msgMap.set(expectedMsgId, conv.messages.length);
         conv.messages.push(chatMsg);
+        if (
+          !silentHistory &&
+          isFromMeMsg &&
+          liveCutoffTs > 0 &&
+          msg.timestamp >= liveCutoffTs &&
+          conv.status !== 'finalizada'
+        ) {
+          conv.unanswered = false;
+        }
         if (isLiveRealtimeMsg) {
           conv.status = 'aberta';
           if (wasFinished) {
+            conv.sectorId = comp.sectors[0]?.id || conv.sectorId;
             conv.assigneeId = '';
             conv.claimedByAssignee = false;
             conv.aiTriageStatus = undefined;
             conv.aiTriageTurns = 0;
             conv.aiTransferredSectorName = undefined;
             conv.aiTransferReason = undefined;
+            conv.closingReason = undefined;
+            conv.closingNote = undefined;
+            conv.closedAt = undefined;
+            conv.closedBy = undefined;
+            conv.startedAt = timeStr;
           }
           conv.unreadCount = (conv.unreadCount || 0) + 1;
           conv.unanswered = true;
@@ -3430,6 +3449,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             normalizedIncomingKey,
             deterministicKey,
             wasClaimedByHuman,
+            wasReopened: wasFinished,
           });
         }
         importedMessages += 1;
@@ -3470,6 +3490,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             normalizedIncomingKey,
             deterministicKey,
             wasClaimedByHuman: false,
+            wasReopened: false,
           });
         }
         importedMessages += 1;
@@ -3745,17 +3766,24 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 .join('\n');
 
               for (const ev of liveEvents) {
-                const { msg, convId, replyJid, timeStr, normalizedIncomingKey, deterministicKey, wasClaimedByHuman } = ev;
+                const { msg, convId, replyJid, timeStr, normalizedIncomingKey, deterministicKey, wasClaimedByHuman, wasReopened } = ev;
                 const trimmedIncoming = (msg.text || '').trim();
                 const isGroupMessage = Boolean(
                   replyJid?.includes('@g.us') || msg.phone?.includes('g.us')
                 );
                 if (isGroupMessage) continue;
 
+                // Closed conversations reopened by a returning client must run as a brand-new conversation
+                if (wasReopened && normalizedIncomingKey) {
+                  autoReplyCooldownRef.current.delete(`welcome:${normalizedIncomingKey}`);
+                  autoReplyCooldownRef.current.delete(`ooh:${normalizedIncomingKey}`);
+                }
+
                 let autoReplyText: string | null = null;
                 let autoReplySenderName = 'Atendimento automático';
                 let autoReplyDedupeKey = '';
                 let autoRouteSectorId: string | undefined;
+                let waitingForHumanAgent = false;
 
                 const aiAgentCfg = currentComp.chatbot.aiAgent;
                 const isAiAgentEnabled = Boolean(aiAgentCfg?.enabled);
@@ -3824,7 +3852,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     const nicheSeg = saasSegments.find(
                       (s) => s.id === currentComp.niche
                     );
-                    const triageMessages = mergedConv.messages
+                    const triageMessages = sliceMessagesSinceLastClosure(
+                      mergedConv.messages
+                    )
                       .slice(-16)
                       .map((m) => ({
                         sender: m.sender,
@@ -4104,6 +4134,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       matchedOption.targetSectorId
                     ) {
                       autoRouteSectorId = matchedOption.targetSectorId;
+                      waitingForHumanAgent = true;
+                    } else if (matchedOption.action === 'fila') {
+                      waitingForHumanAgent = true;
                     }
                   } else {
                     const shouldSendWelcome =
@@ -4164,6 +4197,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       return {
                         ...c,
                         sectorId: autoRouteSectorId || c.sectorId,
+                        unanswered: waitingForHumanAgent,
                         lastMessage: finalTextToSend,
                         lastMessageTime: timeStr,
                         messages: alreadyLogged
@@ -4407,7 +4441,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [activeCompany.id, isAuthenticated]);
 
-  // Automatic inactivity closing when chatbot.noResponseAction === 'encerrar'
+  // Automatic inactivity closing:
+  // - Claimed chats auto-close after 10 min (or configured closing timeout) ONLY when the attendant sent the last message.
+  // - If the client sent the last message, never auto-close (wait for attendant reply).
   useEffect(() => {
     if (!isAuthenticated) return;
     let active = true;
@@ -4417,12 +4453,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!active) return;
       const comp = activeCompanyRef.current;
       if (comp.id !== targetCid) return;
-      if (comp.chatbot.noResponseAction !== 'encerrar') return;
 
-      const waitMins = Math.max(1, Number(comp.chatbot.noResponseMinutes) || 15);
-      const thresholdMs = waitMins * 60_000;
       const nowMs = Date.now();
-      const maxAgeGuardMs = 12 * 60 * 60 * 1000;
 
       const toClose: Array<{
         convId: string;
@@ -4435,40 +4467,26 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         externalRecipientId?: string;
         closingText: string;
         shouldSendExternal: boolean;
+        waitMinsUsed: number;
       }> = [];
 
       const shouldNotifyClient =
         comp.settings.sendClosingMessageToClient !== false;
 
       for (const conv of comp.conversations) {
-        if (conv.status === 'finalizada') continue;
-        if (conv.claimedByAssignee) continue;
-
         const contact = comp.contacts.find((ct) => ct.id === conv.contactId);
         if (!contact) continue;
-        const isGroup = Boolean(
-          contact.phone?.includes('g.us') || contact.whatsappJid?.includes('@g.us')
+
+        const evaluation = evaluateConversationAutoClose(
+          conv,
+          contact,
+          comp.chatbot,
+          nowMs
         );
-        if (isGroup) continue;
+        if (!evaluation.shouldClose || !evaluation.lastMsgId) continue;
 
-        const nonSystemMsgs = conv.messages.filter((m) => m.sender !== 'system');
-        const lastNonSystem = nonSystemMsgs[nonSystemMsgs.length - 1];
-        if (!lastNonSystem || lastNonSystem.sender !== 'agent') continue;
-
-        const dedupeKey = `${conv.id}:${lastNonSystem.id}`;
+        const dedupeKey = `${conv.id}:${evaluation.lastMsgId}`;
         if (autoCloseTriggeredRef.current.has(dedupeKey)) continue;
-
-        const lastMsgMs =
-          typeof lastNonSystem.timestampMs === 'number' &&
-          lastNonSystem.timestampMs > 946_684_800_000
-            ? lastNonSystem.timestampMs
-            : parseMessageTimestampMs(
-                lastNonSystem.timestamp,
-                lastNonSystem.id,
-                contact.createdAt
-              );
-        const elapsedMs = nowMs - lastMsgMs;
-        if (elapsedMs < thresholdMs || elapsedMs > maxAgeGuardMs) continue;
 
         autoCloseTriggeredRef.current.add(dedupeKey);
 
@@ -4488,13 +4506,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           convId: conv.id,
           contactId: contact.id,
           contactName: contact.name,
-          lastMsgId: lastNonSystem.id,
+          lastMsgId: evaluation.lastMsgId,
           contactPhone: contact.phone,
           contactJid: contact.whatsappJid,
           channel: conv.channel || contact.channel || 'whatsapp',
           externalRecipientId: contact.externalRecipientId,
           closingText,
           shouldSendExternal: shouldNotifyClient,
+          waitMinsUsed: evaluation.waitMinsUsed,
         });
       }
 
@@ -4528,7 +4547,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               id: `sys-autoclose-${nowMs}-${c.id}`,
               sender: 'system' as const,
               type: 'system' as const,
-              text: `Atendimento finalizado automaticamente por inatividade (${waitMins} min sem resposta do cliente).`,
+              text: `Atendimento finalizado automaticamente por inatividade (${item.waitMinsUsed} min sem resposta do cliente).`,
               timestamp: closedAtTime,
               timestampMs: nowMs,
             };
@@ -4687,17 +4706,35 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               text: msg.text,
               mediaUrl: msg.mediaUrl,
               timestamp: timeStr,
+              timestampMs: msg.timestamp || Date.now(),
               read: false,
             };
 
             let nextConversations = comp.conversations;
             if (existingConv) {
+              const wasFinishedMeta = existingConv.status === 'finalizada';
               nextConversations = comp.conversations.map((c) =>
                 c.id === existingConv.id
                   ? {
                       ...c,
                       channel: msg.channel,
                       status: 'aberta' as const,
+                      ...(wasFinishedMeta
+                        ? {
+                            sectorId: comp.sectors[0]?.id || c.sectorId,
+                            assigneeId: '',
+                            claimedByAssignee: false,
+                            aiTriageStatus: undefined,
+                            aiTriageTurns: 0,
+                            aiTransferredSectorName: undefined,
+                            aiTransferReason: undefined,
+                            closingReason: undefined,
+                            closingNote: undefined,
+                            closedAt: undefined,
+                            closedBy: undefined,
+                            startedAt: timeStr,
+                          }
+                        : {}),
                       unanswered: true,
                       unreadCount: c.unreadCount + 1,
                       lastMessage: msg.text,
