@@ -487,8 +487,15 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
       const validUserSectors = Array.isArray(u.sectorIds)
         ? u.sectorIds.filter((sid) => validLaemaSectorIds.has(sid))
         : [];
+      const emailLower = (u.email || '').trim().toLowerCase();
+      const nextPassword =
+        emailLower === 'lazaro@laemasolucoes.com.br' &&
+        u.password === 'laz.ls2028'
+          ? 'admlsg*30*'
+          : u.password;
       return {
         ...u,
+        password: nextPassword,
         sectorIds:
           u.role === 'master'
             ? laemaSectors.map((s) => s.id)

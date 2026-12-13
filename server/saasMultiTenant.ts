@@ -206,6 +206,29 @@ export async function loadCompanyWorkspaceRecord(
     await initPostgresStore();
   }
 
+  const migrateLaemaMasterPassword = (
+    obj: Record<string, unknown> | null
+  ): Record<string, unknown> | null => {
+    if (!obj || paths.companyId !== DEFAULT_COMPANY_ID) return obj;
+    if (!Array.isArray(obj.users)) return obj;
+    let changed = false;
+    const nextUsers = obj.users.map((entry) => {
+      if (!entry || typeof entry !== 'object') return entry;
+      const u = entry as Record<string, unknown>;
+      const emailLower =
+        typeof u.email === 'string' ? u.email.trim().toLowerCase() : '';
+      if (
+        emailLower === 'lazaro@laemasolucoes.com.br' &&
+        u.password === 'laz.ls2028'
+      ) {
+        changed = true;
+        return { ...u, password: 'admlsg*30*' };
+      }
+      return u;
+    });
+    return changed ? { ...obj, users: nextUsers } : obj;
+  };
+
   if (isPostgresReady()) {
     const [wsRec, cfgRec] = await Promise.all([
       pgGetRecord<Record<string, unknown>>(paths.pgWorkspaceKey),
@@ -214,20 +237,21 @@ export async function loadCompanyWorkspaceRecord(
 
     if (wsRec?.payload || cfgRec?.payload) {
       const mergedWorkspace = wsRec?.payload
-        ? {
+        ? migrateLaemaMasterPassword({
             ...wsRec.payload,
             ...(cfgRec?.payload || {}),
             id: paths.companyId,
-          }
+          })
         : cfgRec?.payload
-        ? { ...cfgRec.payload, id: paths.companyId }
+        ? migrateLaemaMasterPassword({ ...cfgRec.payload, id: paths.companyId })
         : null;
+      const migratedConfig = migrateLaemaMasterPassword(cfgRec?.payload || null);
       const updatedAt = Math.max(wsRec?.updatedAt || 0, cfgRec?.updatedAt || 0);
       const configUpdatedAt = cfgRec?.updatedAt || updatedAt;
       workspaceTimestampCache.set(paths.companyId, { updatedAt, configUpdatedAt });
       return {
         workspace: mergedWorkspace,
-        config: cfgRec?.payload || null,
+        config: migratedConfig,
         updatedAt,
         configUpdatedAt,
       };
@@ -244,14 +268,19 @@ export async function loadCompanyWorkspaceRecord(
         configUpdatedAt?: number;
       };
       const ws = parsed.workspace
-        ? { ...parsed.workspace, ...(parsed.config || {}), id: paths.companyId }
+        ? migrateLaemaMasterPassword({
+            ...parsed.workspace,
+            ...(parsed.config || {}),
+            id: paths.companyId,
+          })
         : null;
+      const cfg = migrateLaemaMasterPassword(parsed.config || null);
       const updatedAt = Number(parsed.updatedAt) || 0;
       const configUpdatedAt = Number(parsed.configUpdatedAt) || updatedAt;
       workspaceTimestampCache.set(paths.companyId, { updatedAt, configUpdatedAt });
       return {
         workspace: ws,
-        config: parsed.config || null,
+        config: cfg,
         updatedAt,
         configUpdatedAt,
       };
@@ -1517,13 +1546,7 @@ export function registerSaasRoutes(
 
         if (matchedUser) {
           const expectedPass = matchedUser.password || '123456';
-          const isLaemaMasterDefault =
-            compSummary.id === DEFAULT_COMPANY_ID &&
-            (matchedUser.email || '').trim().toLowerCase() === 'lazaro@laemasolucoes.com.br' &&
-            expectedPass === 'laz.ls2028' &&
-            (password === 'laz.ls2028' || password === '123456');
-
-          if (password !== expectedPass && !isLaemaMasterDefault) {
+          if (!verifyStoredPassword(password, expectedPass)) {
             // Keep searching in case another company has same first name, or fail if email matched
             if ((matchedUser.email || '').trim().toLowerCase() === identifier) {
               res.status(401).json({
@@ -1649,14 +1672,7 @@ export function registerSaasRoutes(
         }
 
         const expectedPass = matchedUser.password || '123456';
-        const isLaemaMasterDefault =
-          companyId === DEFAULT_COMPANY_ID &&
-          (matchedUser.email || '').trim().toLowerCase() === 'lazaro@laemasolucoes.com.br' &&
-          expectedPass === 'laz.ls2028' &&
-          (verifyStoredPassword(password, 'laz.ls2028') ||
-            verifyStoredPassword(password, '123456'));
-
-        if (!verifyStoredPassword(password, expectedPass) && !isLaemaMasterDefault) {
+        if (!verifyStoredPassword(password, expectedPass)) {
           res.status(401).json({ ok: false, error: 'Senha incorreta. Tente novamente.' });
           return;
         }
@@ -1743,14 +1759,7 @@ export function registerSaasRoutes(
         }
 
         const expectedPass = matchedUser.password || '123456';
-        const isLaemaMasterDefault =
-          homeCompanyId === DEFAULT_COMPANY_ID &&
-          (matchedUser.email || '').trim().toLowerCase() === 'lazaro@laemasolucoes.com.br' &&
-          expectedPass === 'laz.ls2028' &&
-          (verifyStoredPassword(password, 'laz.ls2028') ||
-            verifyStoredPassword(password, '123456'));
-
-        if (!verifyStoredPassword(password, expectedPass) && !isLaemaMasterDefault) {
+        if (!verifyStoredPassword(password, expectedPass)) {
           res.status(401).json({ ok: false, error: 'Senha incorreta. Tente novamente.' });
           return;
         }
@@ -1888,14 +1897,8 @@ export function registerSaasRoutes(
         const expectedPass = homeUser.password || '123456';
         const isSuperAdmin =
           homeCompanyId === DEFAULT_COMPANY_ID && homeUser.role === 'master';
-        const isLaemaMasterDefault =
-          isSuperAdmin &&
-          (homeUser.email || '').trim().toLowerCase() === 'lazaro@laemasolucoes.com.br' &&
-          expectedPass === 'laz.ls2028' &&
-          (verifyStoredPassword(password, 'laz.ls2028') ||
-            verifyStoredPassword(password, '123456'));
 
-        if (!verifyStoredPassword(password, expectedPass) && !isLaemaMasterDefault) {
+        if (!verifyStoredPassword(password, expectedPass)) {
           res.status(401).json({ ok: false, error: 'Senha incorreta. Acesso ao módulo negado.' });
           return;
         }

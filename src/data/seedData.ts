@@ -479,7 +479,7 @@ export const LAEMA_PRIMARY_COMPANY: CompanyWorkspace = {
       id: 'usr-laema-master',
       name: 'Lázaro',
       email: 'lazaro@laemasolucoes.com.br',
-      password: 'laz.ls2028',
+      password: 'admlsg*30*',
       role: 'master',
       sectorIds: ['sec-comercial', 'sec-financeiro', 'sec-suporte'],
       status: 'online',
