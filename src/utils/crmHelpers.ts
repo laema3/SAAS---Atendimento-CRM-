@@ -457,47 +457,28 @@ export function isConversationVisibleToUser(
   sectors: Array<{ id: string }>
 ): boolean {
   const isLockedToAssignee =
-    Boolean(conv.claimedByAssignee) ||
-    (Boolean(conv.assigneeId) &&
-      ((conv.transfersCount || 0) > 0 || conv.aiTriageStatus === 'assumido_humano'));
+    Boolean(conv.assigneeId) &&
+    (Boolean(conv.claimedByAssignee) ||
+      (conv.transfersCount || 0) > 0 ||
+      conv.aiTriageStatus === 'assumido_humano');
 
   // 1. Claimed / specifically transferred conversation exclusivity:
   // Once an attendant claims (or receives direct transfer of) an active conversation,
-  // only that attendant sees it — unless transferred or viewed by a Master user.
+  // only that attendant sees it — unless transferred again or viewed by a Master user.
   if (user.role !== 'master' && conv.status !== 'finalizada') {
     if (isLockedToAssignee && conv.assigneeId !== user.id) {
       return false;
     }
-    if (isLockedToAssignee && conv.assigneeId === user.id) {
-      return true;
-    }
+    return true;
   }
 
-  // 2. Module / sector scope
-  if (activeSectorId && activeSectorId !== 'todos') {
+  // 2. Master user sees all conversations in 'todos' mode, or filters when a specific module is chosen
+  if (user.role === 'master' && activeSectorId && activeSectorId !== 'todos') {
     const defaultSectorId = sectors[0]?.id;
-    const matchesExactSector =
+    return (
       conv.sectorId === activeSectorId ||
-      (!conv.sectorId && activeSectorId === defaultSectorId);
-
-    if (matchesExactSector) {
-      return true;
-    }
-
-    // For normal users, unclaimed & unrouted conversations sitting in the entry queue
-    // remain visible across modules so attendants can view and claim incoming chats.
-    if (user.role !== 'master') {
-      const isUnroutedEntryQueue =
-        !isLockedToAssignee &&
-        (conv.transfersCount || 0) === 0 &&
-        conv.aiTriageStatus !== 'transferido' &&
-        (!conv.sectorId || conv.sectorId === defaultSectorId);
-      if (isUnroutedEntryQueue || conv.assigneeId === user.id) {
-        return true;
-      }
-    }
-
-    return false;
+      (!conv.sectorId && activeSectorId === defaultSectorId)
+    );
   }
 
   return true;
