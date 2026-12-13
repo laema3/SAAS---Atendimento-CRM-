@@ -1,21 +1,30 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Bot,
   ChevronLeft,
   ChevronRight,
   Clock,
   Edit3,
   GripVertical,
+  Hand,
   Pencil,
   Plus,
+  RefreshCw,
+  SlidersHorizontal,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
-import { FunnelColumn, getMenuSectionLabel } from '../types/crm';
+import { FunnelColumn, FunnelDeal, getMenuSectionLabel } from '../types/crm';
 import { formatBRL } from '../utils/crmHelpers';
+import {
+  backfillAutomaticDealsFromConversations,
+  resolveFunnelAutomationConfig,
+} from '../utils/funnelAutomation';
 
 const STAGE_COLOR_PRESETS = [
   '#3B82F6',
@@ -36,10 +45,17 @@ export const FunilVendasScreen: React.FC = () => {
     activeCompany.customMenuLabels
   );
 
+  const funnelCfg = useMemo(
+    () => resolveFunnelAutomationConfig(activeCompany),
+    [activeCompany]
+  );
+
   const [draggedDealId, setDraggedDealId] = useState<string | null>(null);
   const [dragOverColId, setDragOverColId] = useState<string | null>(null);
+  const [modeFilter, setModeFilter] = useState<'todos' | 'automatica' | 'manual'>('todos');
+  const [rulesPanelOpen, setRulesPanelOpen] = useState(false);
 
-  // Rename Funnel Module (e.g., "Funil de vendas" -> "Fluxo Fiscal")
+  // Rename Funnel Module (e.g., "Funil de vendas" -> "Etapas")
   const [renamingModule, setRenamingModule] = useState(false);
   const [moduleNameDraft, setModuleNameDraft] = useState(funnelDisplayName);
 
@@ -52,14 +68,17 @@ export const FunilVendasScreen: React.FC = () => {
   // Column Delete Confirmation Modal
   const [deletingCol, setDeletingCol] = useState<FunnelColumn | null>(null);
 
-  // New Deal Modal
+  // New / Edit Deal Modal
   const [dealModalOpen, setDealModalOpen] = useState(false);
+  const [editingDeal, setEditingDeal] = useState<FunnelDeal | null>(null);
   const [contactId, setContactId] = useState(activeCompany.contacts[0]?.id || '');
+  const [contactNameDraft, setContactNameDraft] = useState('');
   const [serviceTitle, setServiceTitle] = useState('');
-  const [dealValue, setDealValue] = useState('450');
+  const [dealValue, setDealValue] = useState('0');
   const [stageId, setStageId] = useState(
     activeCompany.funnelColumns[0]?.id || 'novo_lead'
   );
+  const [dealModeInput, setDealModeInput] = useState<'automatica' | 'manual'>('manual');
 
   useEffect(() => {
     setModuleNameDraft(funnelDisplayName);
@@ -73,6 +92,50 @@ export const FunilVendasScreen: React.FC = () => {
       setStageId(activeCompany.funnelColumns[0].id);
     }
   }, [activeCompany.funnelColumns, stageId]);
+
+  const handleSetFunnelMode = (nextMode: 'automatica' | 'manual') => {
+    updateActiveCompany((comp) => ({
+      ...comp,
+      settings: {
+        ...comp.settings,
+        funnelMode: nextMode,
+      },
+    }));
+    logAudit(
+      `Alterou modo de ${funnelDisplayName} para ${
+        nextMode === 'automatica' ? 'Automática' : 'Manual'
+      }`,
+      activeCompany.name
+    );
+    showToast(
+      nextMode === 'automatica'
+        ? 'Etapa Automática ativada: novos atendimentos e avanços serão sincronizados automaticamente (com edição manual livre).'
+        : 'Etapa Manual ativada: as movimentações automáticas foram pausadas e o controle está 100% manual.',
+      'success'
+    );
+  };
+
+  const handleSyncExistingConversations = () => {
+    let created = 0;
+    let updated = 0;
+    updateActiveCompany((comp) => {
+      const res = backfillAutomaticDealsFromConversations(comp);
+      created = res.createdCount;
+      updated = res.updatedCount;
+      return {
+        ...comp,
+        deals: res.nextDeals,
+      };
+    });
+    if (created === 0 && updated === 0) {
+      showToast('Todas as conversas abertas já estão sincronizadas nas etapas.', 'info');
+    } else {
+      showToast(
+        `Sincronização concluída: ${created} card(s) criado(s) e ${updated} atualizado(s).`,
+        'success'
+      );
+    }
+  };
 
   const handleSaveModuleName = (e: React.FormEvent) => {
     e.preventDefault();
@@ -96,14 +159,27 @@ export const FunilVendasScreen: React.FC = () => {
   };
 
   const moveDealToStage = (dealId: string, targetStageId: string) => {
+    const nowIso = new Date().toISOString();
     updateActiveCompany((comp) => ({
       ...comp,
       deals: comp.deals.map((d) =>
-        d.id === dealId ? { ...d, stageId: targetStageId, daysInStage: 0 } : d
+        d.id === dealId
+          ? {
+              ...d,
+              stageId: targetStageId,
+              daysInStage: 0,
+              mode: 'manual',
+              manualOverride: true,
+              updatedAt: nowIso,
+            }
+          : d
       ),
     }));
     const col = activeCompany.funnelColumns.find((c) => c.id === targetStageId);
-    showToast(`Card movido para "${col?.title || targetStageId}".`, 'info');
+    showToast(
+      `Card movido manualmente para "${col?.title || targetStageId}".`,
+      'info'
+    );
   };
 
   const handleStepDeal = (dealId: string, currentStageId: string, dir: -1 | 1) => {
@@ -206,21 +282,76 @@ export const FunilVendasScreen: React.FC = () => {
     setDeletingCol(null);
   };
 
-  const handleCreateDeal = (e: React.FormEvent) => {
+  const handleOpenNewDealModal = () => {
+    setEditingDeal(null);
+    setContactId(activeCompany.contacts[0]?.id || '');
+    setContactNameDraft('');
+    setServiceTitle('');
+    setDealValue('0');
+    setStageId(funnelCfg.entryStageId || activeCompany.funnelColumns[0]?.id || 'novo_lead');
+    setDealModeInput('manual');
+    setDealModalOpen(true);
+  };
+
+  const handleOpenEditDealModal = (deal: FunnelDeal) => {
+    setEditingDeal(deal);
+    setContactId(deal.contactId);
+    setContactNameDraft(deal.contactName);
+    setServiceTitle(deal.serviceTitle);
+    setDealValue(String(deal.value || 0));
+    setStageId(deal.stageId);
+    setDealModeInput(
+      deal.manualOverride || deal.mode === 'manual' ? 'manual' : 'automatica'
+    );
+    setDealModalOpen(true);
+  };
+
+  const handleSaveDeal = (e: React.FormEvent) => {
     e.preventDefault();
-    const contact = activeCompany.contacts.find((c) => c.id === contactId);
     if (!serviceTitle.trim()) return;
+    const nowIso = new Date().toISOString();
+
+    if (editingDeal) {
+      updateActiveCompany((comp) => ({
+        ...comp,
+        deals: comp.deals.map((d) =>
+          d.id === editingDeal.id
+            ? {
+                ...d,
+                contactName: contactNameDraft.trim() || d.contactName,
+                serviceTitle: serviceTitle.trim(),
+                value: Number(dealValue) || 0,
+                stageId: stageId || d.stageId,
+                daysInStage: stageId !== d.stageId ? 0 : d.daysInStage,
+                mode: dealModeInput,
+                manualOverride: dealModeInput === 'manual',
+                updatedAt: nowIso,
+              }
+            : d
+        ),
+      }));
+      setDealModalOpen(false);
+      setEditingDeal(null);
+      showToast('Card atualizado com sucesso.', 'success');
+      return;
+    }
+
+    const contact = activeCompany.contacts.find((c) => c.id === contactId);
     updateActiveCompany((comp) => ({
       ...comp,
       deals: [
         {
           id: `deal-${Date.now()}`,
           contactId: contact?.id || `ct-manual-${Date.now()}`,
-          contactName: contact?.name || 'Cliente avulso',
+          contactName: contact?.name || contactNameDraft.trim() || 'Cliente avulso',
           serviceTitle: serviceTitle.trim(),
           value: Number(dealValue) || 0,
           stageId: stageId || comp.funnelColumns[0]?.id || 'novo_lead',
           daysInStage: 0,
+          mode: dealModeInput,
+          manualOverride: dealModeInput === 'manual',
+          source: 'manual',
+          updatedAt: nowIso,
         },
         ...comp.deals,
       ],
@@ -231,12 +362,41 @@ export const FunilVendasScreen: React.FC = () => {
     showToast(`Item adicionado em ${funnelDisplayName}.`, 'success');
   };
 
-  const totalPipelineValue = activeCompany.deals
+  const dealModeStats = useMemo(() => {
+    let autoCount = 0;
+    let manualCount = 0;
+    for (const d of activeCompany.deals) {
+      if (d.mode === 'automatica' && !d.manualOverride) {
+        autoCount += 1;
+      } else {
+        manualCount += 1;
+      }
+    }
+    return {
+      total: activeCompany.deals.length,
+      autoCount,
+      manualCount,
+    };
+  }, [activeCompany.deals]);
+
+  const visibleDeals = useMemo(() => {
+    if (modeFilter === 'todos') return activeCompany.deals;
+    if (modeFilter === 'automatica') {
+      return activeCompany.deals.filter(
+        (d) => d.mode === 'automatica' && !d.manualOverride
+      );
+    }
+    return activeCompany.deals.filter(
+      (d) => d.manualOverride || d.mode !== 'automatica'
+    );
+  }, [activeCompany.deals, modeFilter]);
+
+  const totalPipelineValue = visibleDeals
     .filter((d) => d.stageId !== 'perdido')
     .reduce((acc, d) => acc + d.value, 0);
 
   return (
-    <div className="p-4 lg:p-6 max-w-[1600px] mx-auto space-y-5">
+    <div className="p-4 lg:p-6 max-w-[1600px] mx-auto space-y-4">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="min-w-0">
@@ -251,7 +411,7 @@ export const FunilVendasScreen: React.FC = () => {
                 autoFocus
                 value={moduleNameDraft}
                 onChange={(e) => setModuleNameDraft(e.target.value)}
-                placeholder="Ex.: Fluxo Fiscal, Processos, Funil..."
+                placeholder="Ex.: Etapas, Fluxo Fiscal, Funil..."
                 className="rounded-lg border border-[#6D28D9] px-3 py-1.5 text-base font-display font-bold text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25"
               />
               <button
@@ -283,7 +443,7 @@ export const FunilVendasScreen: React.FC = () => {
                   setRenamingModule(true);
                 }}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-purple-50 hover:border-purple-200 hover:text-[#6D28D9] text-slate-600 text-xs font-medium transition-colors"
-                title="Alterar o nome deste módulo no menu e na tela (ex.: Fluxo Fiscal)"
+                title="Alterar o nome deste módulo no menu e na tela"
               >
                 <Pencil className="w-3 h-3" />
                 Renomear módulo
@@ -291,7 +451,7 @@ export const FunilVendasScreen: React.FC = () => {
             </div>
           )}
           <p className="text-sm text-slate-500 mt-0.5">
-            Cadastre, edite, reordene ou exclua as abas abaixo conforme a rotina do setor. Cards com borda laranja estão parados há mais de{' '}
+            Cards com borda laranja estão parados há mais de{' '}
             <span className="font-semibold text-orange-700 tabular-nums">
               {activeCompany.settings.followupStaleDays} dias
             </span>
@@ -302,7 +462,16 @@ export const FunilVendasScreen: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={handleSyncExistingConversations}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-purple-200 bg-purple-50 text-[#6D28D9] text-xs font-semibold hover:bg-purple-100 whitespace-nowrap"
+            title="Importar conversas abertas da Caixa de Entrada para as etapas"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Sincronizar conversas
+          </button>
           <button
             type="button"
             onClick={handleOpenAddCol}
@@ -313,19 +482,286 @@ export const FunilVendasScreen: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => setDealModalOpen(true)}
+            onClick={handleOpenNewDealModal}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-[10px] bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-medium whitespace-nowrap"
           >
             <Plus className="w-4 h-4" />
-            Novo card
+            Novo card manual
           </button>
         </div>
+      </div>
+
+      {/* Dual Mode Selector: Etapa Automática (Preferência) vs Etapa Manual */}
+      <div className="bg-white rounded-[12px] border border-slate-200 p-3.5 shadow-2xs space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          {/* Two Mode Buttons */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 flex-1">
+            <button
+              type="button"
+              onClick={() => handleSetFunnelMode('automatica')}
+              className={`text-left rounded-[10px] border px-3.5 py-2.5 transition-all flex items-start gap-3 ${
+                funnelCfg.mode === 'automatica'
+                  ? 'border-[#6D28D9] bg-purple-50/70 ring-1 ring-[#6D28D9]/25'
+                  : 'border-slate-200 bg-slate-50/60 hover:bg-slate-50'
+              }`}
+            >
+              <div
+                className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                  funnelCfg.mode === 'automatica'
+                    ? 'bg-[#6D28D9] text-white'
+                    : 'bg-slate-200 text-slate-600'
+                }`}
+              >
+                <Sparkles className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-bold text-slate-900">
+                    Etapa Automática
+                  </span>
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                    Preferência ativa
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                  Cria e avança cards sozinho pelo WhatsApp/IA, permitindo editar ou mover manualmente quando precisar.
+                </p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleSetFunnelMode('manual')}
+              className={`text-left rounded-[10px] border px-3.5 py-2.5 transition-all flex items-start gap-3 ${
+                funnelCfg.mode === 'manual'
+                  ? 'border-amber-500 bg-amber-50/70 ring-1 ring-amber-400/30'
+                  : 'border-slate-200 bg-slate-50/60 hover:bg-slate-50'
+              }`}
+            >
+              <div
+                className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                  funnelCfg.mode === 'manual'
+                    ? 'bg-amber-600 text-white'
+                    : 'bg-slate-200 text-slate-600'
+                }`}
+              >
+                <Hand className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-bold text-slate-900">
+                    Etapa Manual
+                  </span>
+                  {funnelCfg.mode === 'manual' && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-200 text-amber-900">
+                      Modo ativo
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                  Pausa automações em segundo plano: a equipe cria, edita e movimenta todos os cards manualmente.
+                </p>
+              </div>
+            </button>
+          </div>
+
+          {/* Card Origin Filter + Rules Config Toggle */}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setModeFilter('todos')}
+                className={`px-2.5 py-1.5 rounded-md font-semibold transition-colors ${
+                  modeFilter === 'todos'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Todas ({dealModeStats.total})
+              </button>
+              <button
+                type="button"
+                onClick={() => setModeFilter('automatica')}
+                className={`px-2.5 py-1.5 rounded-md font-semibold transition-colors ${
+                  modeFilter === 'automatica'
+                    ? 'bg-white text-[#6D28D9] shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Automática ({dealModeStats.autoCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setModeFilter('manual')}
+                className={`px-2.5 py-1.5 rounded-md font-semibold transition-colors ${
+                  modeFilter === 'manual'
+                    ? 'bg-white text-amber-700 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Manual ({dealModeStats.manualCount})
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setRulesPanelOpen((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors ${
+                rulesPanelOpen
+                  ? 'border-[#6D28D9] bg-purple-50 text-[#6D28D9]'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              Regras automáticas
+            </button>
+          </div>
+        </div>
+
+        {/* Collapsible Automatic Rules Configuration */}
+        {rulesPanelOpen && (
+          <div className="pt-3 border-t border-slate-100 grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="space-y-2">
+              <div className="text-xs font-bold text-slate-800">
+                Gatilhos da Etapa Automática
+              </div>
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={funnelCfg.autoCreateOnIncoming}
+                  onChange={(e) =>
+                    updateActiveCompany((comp) => ({
+                      ...comp,
+                      settings: {
+                        ...comp.settings,
+                        funnelAutoCreateOnIncoming: e.target.checked,
+                      },
+                    }))
+                  }
+                  className="rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                />
+                Criar card automaticamente quando entrar novo atendimento no WhatsApp
+              </label>
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={funnelCfg.autoAdvanceOnClaim}
+                  onChange={(e) =>
+                    updateActiveCompany((comp) => ({
+                      ...comp,
+                      settings: {
+                        ...comp.settings,
+                        funnelAutoAdvanceOnClaim: e.target.checked,
+                      },
+                    }))
+                  }
+                  className="rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                />
+                Avançar etapa quando a IA/menu transferir ou um atendente assumir
+              </label>
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={funnelCfg.autoFinishOnClose}
+                  onChange={(e) =>
+                    updateActiveCompany((comp) => ({
+                      ...comp,
+                      settings: {
+                        ...comp.settings,
+                        funnelAutoFinishOnClose: e.target.checked,
+                      },
+                    }))
+                  }
+                  className="rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                />
+                Mover para a etapa final quando o atendimento for finalizado
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Etapa ao entrar mensagem
+                </label>
+                <select
+                  value={funnelCfg.entryStageId}
+                  onChange={(e) =>
+                    updateActiveCompany((comp) => ({
+                      ...comp,
+                      settings: {
+                        ...comp.settings,
+                        funnelEntryStageId: e.target.value,
+                      },
+                    }))
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white"
+                >
+                  {activeCompany.funnelColumns.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Etapa ao assumir / transferir
+                </label>
+                <select
+                  value={funnelCfg.progressStageId}
+                  onChange={(e) =>
+                    updateActiveCompany((comp) => ({
+                      ...comp,
+                      settings: {
+                        ...comp.settings,
+                        funnelProgressStageId: e.target.value,
+                      },
+                    }))
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white"
+                >
+                  {activeCompany.funnelColumns.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Etapa ao finalizar
+                </label>
+                <select
+                  value={funnelCfg.finishStageId}
+                  onChange={(e) =>
+                    updateActiveCompany((comp) => ({
+                      ...comp,
+                      settings: {
+                        ...comp.settings,
+                        funnelFinishStageId: e.target.value,
+                      },
+                    }))
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white"
+                >
+                  {activeCompany.funnelColumns.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Kanban Board */}
       <div className="flex gap-4 overflow-x-auto pb-4 items-start">
         {activeCompany.funnelColumns.map((col, colIndex) => {
-          const colDeals = activeCompany.deals.filter((d) => d.stageId === col.id);
+          const colDeals = visibleDeals.filter((d) => d.stageId === col.id);
           const colTotal = colDeals.reduce((s, d) => s + d.value, 0);
           const isDropTarget = dragOverColId === col.id;
 
@@ -418,7 +854,13 @@ export const FunilVendasScreen: React.FC = () => {
                   const isStalled =
                     deal.daysInStage > activeCompany.settings.followupStaleDays &&
                     col.id !== 'fechado' &&
-                    col.id !== 'perdido';
+                    col.id !== 'perdido' &&
+                    col.id !== funnelCfg.finishStageId;
+                  const isAutoCard =
+                    deal.mode === 'automatica' && !deal.manualOverride;
+                  const dealSector = deal.sectorId
+                    ? activeCompany.sectors.find((s) => s.id === deal.sectorId)
+                    : undefined;
 
                   return (
                     <div
@@ -439,7 +881,15 @@ export const FunilVendasScreen: React.FC = () => {
                         <div className="font-semibold text-sm text-slate-900 leading-snug">
                           {deal.contactName}
                         </div>
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditDealModal(deal)}
+                            className="p-1 text-slate-400 hover:text-[#6D28D9] opacity-70 group-hover:opacity-100 transition-opacity"
+                            title="Editar manualmente / alterar etapa ou modo"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => handleDeleteDeal(deal.id)}
@@ -451,7 +901,30 @@ export const FunilVendasScreen: React.FC = () => {
                           <GripVertical className="w-4 h-4 text-slate-300 shrink-0" />
                         </div>
                       </div>
-                      <p className="text-xs text-slate-600 mt-1 line-clamp-2">
+
+                      <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                        <span
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                            isAutoCard
+                              ? 'bg-purple-50 text-[#6D28D9] border-purple-200'
+                              : 'bg-amber-50 text-amber-800 border-amber-200'
+                          }`}
+                        >
+                          {isAutoCard ? (
+                            <Bot className="w-2.5 h-2.5" />
+                          ) : (
+                            <Hand className="w-2.5 h-2.5" />
+                          )}
+                          {isAutoCard ? 'Automática' : 'Manual'}
+                        </span>
+                        {dealSector && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600">
+                            {dealSector.name}
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="text-xs text-slate-600 mt-1.5 line-clamp-2">
                         {deal.serviceTitle}
                       </p>
 
@@ -484,7 +957,7 @@ export const FunilVendasScreen: React.FC = () => {
                           disabled={colIndex === 0}
                           onClick={() => handleStepDeal(deal.id, col.id, -1)}
                           className="p-1 rounded border border-slate-200 text-slate-500 hover:bg-slate-50 disabled:opacity-30"
-                          title="Mover para aba anterior"
+                          title="Mover manualmente para aba anterior"
                         >
                           <ChevronLeft className="w-3.5 h-3.5" />
                         </button>
@@ -498,7 +971,7 @@ export const FunilVendasScreen: React.FC = () => {
                           disabled={colIndex === activeCompany.funnelColumns.length - 1}
                           onClick={() => handleStepDeal(deal.id, col.id, 1)}
                           className="p-1 rounded border border-slate-200 text-slate-500 hover:bg-slate-50 disabled:opacity-30"
-                          title="Avançar para próxima aba"
+                          title="Avançar manualmente para próxima aba"
                         >
                           <ChevronRight className="w-3.5 h-3.5" />
                         </button>
@@ -626,42 +1099,63 @@ export const FunilVendasScreen: React.FC = () => {
         </div>
       )}
 
-      {/* Modal: Novo card */}
+      {/* Modal: Novo card manual / Editar card */}
       {dealModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="bg-white rounded-[12px] border border-slate-200 shadow-xl w-full max-w-md overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
               <h3 className="font-display font-bold text-base text-slate-900">
-                Novo card em {funnelDisplayName}
+                {editingDeal
+                  ? `Editar card em ${funnelDisplayName}`
+                  : `Novo card manual em ${funnelDisplayName}`}
               </h3>
               <button
                 type="button"
-                onClick={() => setDealModalOpen(false)}
+                onClick={() => {
+                  setDealModalOpen(false);
+                  setEditingDeal(null);
+                }}
                 className="p-1 text-slate-400 hover:text-slate-700"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleCreateDeal} className="p-5 space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Cliente
-                </label>
-                <select
-                  value={contactId}
-                  onChange={(e) => setContactId(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                >
-                  {activeCompany.contacts.length === 0 && (
-                    <option value="">Cliente avulso</option>
-                  )}
-                  {activeCompany.contacts.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
+            <form onSubmit={handleSaveDeal} className="p-5 space-y-4">
+              {editingDeal ? (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Cliente
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={contactNameDraft}
+                    onChange={(e) => setContactNameDraft(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Cliente
+                  </label>
+                  <select
+                    value={contactId}
+                    onChange={(e) => setContactId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  >
+                    {activeCompany.contacts.length === 0 && (
+                      <option value="">Cliente avulso</option>
+                    )}
+                    {activeCompany.contacts.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Descrição / Demanda
@@ -675,6 +1169,7 @@ export const FunilVendasScreen: React.FC = () => {
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 />
               </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -691,7 +1186,7 @@ export const FunilVendasScreen: React.FC = () => {
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Aba / Etapa inicial
+                    Aba / Etapa
                   </label>
                   <select
                     value={stageId}
@@ -706,10 +1201,49 @@ export const FunilVendasScreen: React.FC = () => {
                   </select>
                 </div>
               </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Controle deste card
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDealModeInput('automatica')}
+                    className={`px-3 py-2 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 ${
+                      dealModeInput === 'automatica'
+                        ? 'border-[#6D28D9] bg-purple-50 text-[#6D28D9]'
+                        : 'border-slate-200 bg-white text-slate-600'
+                    }`}
+                  >
+                    <Bot className="w-3.5 h-3.5" />
+                    Automática
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDealModeInput('manual')}
+                    className={`px-3 py-2 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 ${
+                      dealModeInput === 'manual'
+                        ? 'border-amber-500 bg-amber-50 text-amber-800'
+                        : 'border-slate-200 bg-white text-slate-600'
+                    }`}
+                  >
+                    <Hand className="w-3.5 h-3.5" />
+                    Manual (livre)
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  No modo Manual, o card não será alterado pelas regras automáticas de chat.
+                </p>
+              </div>
+
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setDealModalOpen(false)}
+                  onClick={() => {
+                    setDealModalOpen(false);
+                    setEditingDeal(null);
+                  }}
                   className="px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium"
                 >
                   Cancelar
@@ -718,7 +1252,7 @@ export const FunilVendasScreen: React.FC = () => {
                   type="submit"
                   className="px-4 py-2 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-medium"
                 >
-                  Criar card
+                  {editingDeal ? 'Salvar alterações' : 'Criar card'}
                 </button>
               </div>
             </form>

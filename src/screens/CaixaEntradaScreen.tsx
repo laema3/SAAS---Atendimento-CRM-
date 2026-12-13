@@ -13,6 +13,7 @@ import {
   Film,
   Image as ImageIcon,
   Info,
+  Kanban,
   Loader2,
   Lock,
   MessageSquareText,
@@ -43,6 +44,7 @@ import {
   Contact,
   DEFAULT_CLOSING_CLIENT_MESSAGE,
   DEFAULT_CLOSING_REASONS,
+  getMenuSectionLabel,
 } from '../types/crm';
 import {
   buildClosingClientMessage,
@@ -58,6 +60,10 @@ import {
   maskPhoneForRole,
   parseMessageTimestampMs,
 } from '../utils/crmHelpers';
+import {
+  resolveFunnelAutomationConfig,
+  syncDealForConversationEvent,
+} from '../utils/funnelAutomation';
 import {
   sendWhatsAppMessage,
   storeMessageMediaOnServer,
@@ -1670,6 +1676,14 @@ export const CaixaEntradaScreen: React.FC = () => {
       return {
         ...comp,
         contacts: nextContacts,
+        deals: syncDealForConversationEvent(comp, {
+          conversationId: activeConversation.id,
+          contactId: activeContact.id,
+          contactName: activeContact.name,
+          sectorId: resolvedSectorId,
+          event: 'transfer',
+          serviceHint: transferNote.trim() || activeConversation.lastMessage,
+        }),
         pendingTransferAlert: {
           userId: transferAssigneeId || '',
           contactName: activeContact.name,
@@ -1758,6 +1772,15 @@ export const CaixaEntradaScreen: React.FC = () => {
     };
     updateActiveCompany((comp) => ({
       ...comp,
+      deals: activeContact
+        ? syncDealForConversationEvent(comp, {
+            conversationId: activeConversation.id,
+            contactId: activeContact.id,
+            contactName: activeContact.name,
+            sectorId: activeConversation.sectorId,
+            event: 'reopen',
+          })
+        : comp.deals,
       conversations: comp.conversations.map((c) =>
         c.id === activeConversation.id
           ? {
@@ -1855,6 +1878,15 @@ export const CaixaEntradaScreen: React.FC = () => {
 
     updateActiveCompany((comp) => ({
       ...comp,
+      deals: activeContact
+        ? syncDealForConversationEvent(comp, {
+            conversationId: activeConversation.id,
+            contactId: activeContact.id,
+            contactName: activeContact.name,
+            sectorId: activeConversation.sectorId,
+            event: 'finish',
+          })
+        : comp.deals,
       conversations: comp.conversations.map((c) =>
         c.id === activeConversation.id
           ? {
@@ -1976,6 +2008,14 @@ export const CaixaEntradaScreen: React.FC = () => {
       contacts: comp.contacts.map((ct) =>
         ct.id === activeContact.id ? { ...ct, assigneeId: activeUser.id } : ct
       ),
+      deals: syncDealForConversationEvent(comp, {
+        conversationId: activeConversation.id,
+        contactId: activeContact.id,
+        contactName: activeContact.name,
+        sectorId: activeConversation.sectorId,
+        event: 'claim',
+        serviceHint: activeConversation.lastMessage,
+      }),
       conversations: comp.conversations.map((c) =>
         c.id === activeConversation.id
           ? {
@@ -2143,6 +2183,109 @@ export const CaixaEntradaScreen: React.FC = () => {
   const activeAssignee = activeCompany.users.find(
     (u) => u.id === activeConversation?.assigneeId
   );
+  const funnelDisplayName = getMenuSectionLabel(
+    'funil',
+    activeCompany.customMenuLabels
+  );
+  const funnelConfig = resolveFunnelAutomationConfig(activeCompany);
+  const activeDeal = useMemo(() => {
+    if (!activeConversation || !activeContact) return null;
+    return (
+      activeCompany.deals.find(
+        (d) =>
+          d.conversationId === activeConversation.id ||
+          d.contactId === activeContact.id
+      ) || null
+    );
+  }, [activeCompany.deals, activeConversation, activeContact]);
+
+  const handleManualStageSelect = (nextStageId: string) => {
+    if (!activeConversation || !activeContact || !nextStageId) return;
+    const col = activeCompany.funnelColumns.find((c) => c.id === nextStageId);
+    const nowIso = new Date().toISOString();
+    updateActiveCompany((comp) => {
+      const existingIdx = comp.deals.findIndex(
+        (d) =>
+          d.conversationId === activeConversation.id ||
+          d.contactId === activeContact.id
+      );
+      if (existingIdx >= 0) {
+        const nextDeals = comp.deals.map((d, i) =>
+          i === existingIdx
+            ? {
+                ...d,
+                stageId: nextStageId,
+                daysInStage: 0,
+                mode: 'manual' as const,
+                manualOverride: true,
+                conversationId: d.conversationId || activeConversation.id,
+                sectorId: d.sectorId || activeConversation.sectorId,
+                updatedAt: nowIso,
+              }
+            : d
+        );
+        return { ...comp, deals: nextDeals };
+      }
+      return {
+        ...comp,
+        deals: [
+          {
+            id: `deal-man-${Date.now()}`,
+            contactId: activeContact.id,
+            contactName: activeContact.name,
+            serviceTitle:
+              activeConversation.lastMessage?.slice(0, 80) ||
+              `Atendimento (${activeSector?.name || 'Geral'})`,
+            value: 0,
+            stageId: nextStageId,
+            daysInStage: 0,
+            mode: 'manual',
+            manualOverride: true,
+            conversationId: activeConversation.id,
+            sectorId: activeConversation.sectorId,
+            source: 'manual',
+            updatedAt: nowIso,
+          },
+          ...comp.deals,
+        ],
+      };
+    });
+    showToast(
+      `Contato movido manualmente para "${col?.title || nextStageId}" em ${funnelDisplayName}.`,
+      'success'
+    );
+  };
+
+  const handleRestoreDealAutoMode = () => {
+    if (!activeDeal || !activeConversation || !activeContact) return;
+    updateActiveCompany((comp) => {
+      const unlockedDeals = comp.deals.map((d) =>
+        d.id === activeDeal.id
+          ? { ...d, mode: 'automatica' as const, manualOverride: false }
+          : d
+      );
+      const evt =
+        activeConversation.status === 'finalizada'
+          ? 'finish'
+          : activeConversation.claimedByAssignee
+          ? 'claim'
+          : 'incoming';
+      return {
+        ...comp,
+        deals: syncDealForConversationEvent(
+          { ...comp, deals: unlockedDeals },
+          {
+            conversationId: activeConversation.id,
+            contactId: activeContact.id,
+            contactName: activeContact.name,
+            sectorId: activeConversation.sectorId,
+            event: evt,
+          }
+        ),
+      };
+    });
+    showToast('Card devolvido ao controle automático.', 'info');
+  };
 
   const sectorAgents = activeCompany.users.filter((u) =>
     u.sectorIds.includes(transferSectorId)
@@ -3925,6 +4068,58 @@ export const CaixaEntradaScreen: React.FC = () => {
             <div className="text-xs font-bold text-slate-900">
               {activeSector?.name || 'Comercial'} · {activeAssignee?.name || 'Juliana Souza'}
             </div>
+          </div>
+
+          {/* Etapa no Funil (Automática / Manual) */}
+          <div className="pt-1">
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <span className="text-xs font-semibold text-slate-600 inline-flex items-center gap-1">
+                <Kanban className="w-3.5 h-3.5 text-[#6D28D9]" />
+                {funnelDisplayName}
+              </span>
+              {activeDeal ? (
+                <span
+                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                    activeDeal.manualOverride || activeDeal.mode === 'manual'
+                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                      : 'bg-purple-50 text-[#6D28D9] border-purple-200'
+                  }`}
+                >
+                  {activeDeal.manualOverride || activeDeal.mode === 'manual'
+                    ? 'Manual'
+                    : 'Automática'}
+                </span>
+              ) : (
+                <span className="text-[10px] font-medium text-slate-400">
+                  {funnelConfig.mode === 'automatica' ? 'Auto ativo' : 'Modo manual'}
+                </span>
+              )}
+            </div>
+            <select
+              value={activeDeal?.stageId || ''}
+              onChange={(e) => handleManualStageSelect(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold text-slate-800 focus:outline-none focus:border-[#6D28D9]"
+            >
+              {!activeDeal && (
+                <option value="">Selecionar / enviar para etapa...</option>
+              )}
+              {activeCompany.funnelColumns.map((col) => (
+                <option key={col.id} value={col.id}>
+                  {col.title}
+                </option>
+              ))}
+            </select>
+            {activeDeal &&
+              (activeDeal.manualOverride || activeDeal.mode === 'manual') &&
+              funnelConfig.mode === 'automatica' && (
+                <button
+                  type="button"
+                  onClick={handleRestoreDealAutoMode}
+                  className="mt-1 text-[11px] font-semibold text-[#6D28D9] hover:underline"
+                >
+                  Voltar ao controle automático
+                </button>
+              )}
           </div>
 
           {/* Anotações internas */}

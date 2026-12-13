@@ -468,6 +468,12 @@ export interface FunnelDeal {
   value: number;
   stageId: string;
   daysInStage: number;
+  mode?: 'automatica' | 'manual';
+  manualOverride?: boolean;
+  conversationId?: string;
+  sectorId?: string;
+  source?: 'whatsapp' | 'ia' | 'manual';
+  updatedAt?: string;
 }
 
 export interface InvoiceItem {
@@ -549,6 +555,13 @@ export interface CompanySettingsData {
   throttledIntervalSec: number;
   sendClosingMessageToClient?: boolean;
   closingMessageTemplate?: string;
+  funnelMode?: 'automatica' | 'manual';
+  funnelAutoCreateOnIncoming?: boolean;
+  funnelAutoAdvanceOnClaim?: boolean;
+  funnelAutoFinishOnClose?: boolean;
+  funnelEntryStageId?: string;
+  funnelProgressStageId?: string;
+  funnelFinishStageId?: string;
 }
 
 export const DEFAULT_CLOSING_CLIENT_MESSAGE =

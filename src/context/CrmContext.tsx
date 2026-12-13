@@ -98,6 +98,7 @@ import {
   sendMetaMessage,
 } from '../services/metaApi';
 import { requestAiTriageReply } from '../services/aiApi';
+import { syncDealForConversationEvent } from '../utils/funnelAutomation';
 
 function phoneMatchKey(rawPhone: string): string {
   const digits = rawPhone.replace(/\D/g, '');
@@ -3648,10 +3649,42 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 const merged = batchMergeWhatsAppMessages(comp, unseenBatch, {
                   liveCutoffTs,
                 });
+                let nextDeals = comp.deals;
+                if (merged.liveIncomingEvents.length > 0) {
+                  let workingComp: CompanyWorkspace = {
+                    ...comp,
+                    contacts: merged.nextContacts,
+                    conversations: merged.nextConversations,
+                    deals: nextDeals,
+                  };
+                  for (const ev of merged.liveIncomingEvents) {
+                    const isGroupEvt = Boolean(
+                      ev.msg.phone?.includes('g.us') || ev.replyJid?.includes('@g.us')
+                    );
+                    if (ev.msg.fromMe || isGroupEvt) continue;
+                    const evConv = merged.nextConversations.find((c) => c.id === ev.convId);
+                    const evContact = evConv
+                      ? merged.nextContacts.find((ct) => ct.id === evConv.contactId)
+                      : undefined;
+                    if (evConv && evContact) {
+                      nextDeals = syncDealForConversationEvent(workingComp, {
+                        conversationId: evConv.id,
+                        contactId: evContact.id,
+                        contactName: evContact.name,
+                        sectorId: evConv.sectorId,
+                        event: 'incoming',
+                        serviceHint: ev.msg.text,
+                        source: 'whatsapp',
+                      });
+                      workingComp = { ...workingComp, deals: nextDeals };
+                    }
+                  }
+                }
                 return {
                   ...comp,
                   contacts: merged.nextContacts,
                   conversations: merged.nextConversations,
+                  deals: nextDeals,
                   whatsapp: {
                     ...comp.whatsapp,
                     messagesToday:
@@ -3858,49 +3891,68 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                           isApplyingRemoteRef.current = false;
                           setActiveCompany((comp) => {
                             if (comp.id !== targetCid) return comp;
+                            const nextConversations = comp.conversations.map((c) => {
+                              const isTarget =
+                                c.id === convId ||
+                                c.id === `conv-wa-${deterministicKey}`;
+                              if (!isTarget) return c;
+                              const alreadyLogged = c.messages.some(
+                                (m) => m.id === aiChatMsg.id
+                              );
+                              const nextMsgs = alreadyLogged
+                                ? c.messages
+                                : transferSysMsg
+                                ? [...c.messages, aiChatMsg, transferSysMsg]
+                                : [...c.messages, aiChatMsg];
+                              return {
+                                ...c,
+                                sectorId:
+                                  didTransfer && aiRes.targetSectorId
+                                    ? aiRes.targetSectorId
+                                    : c.sectorId,
+                                assigneeId: didTransfer ? '' : c.assigneeId,
+                                claimedByAssignee: didTransfer
+                                  ? false
+                                  : c.claimedByAssignee,
+                                aiTriageStatus: didTransfer
+                                  ? ('transferido' as const)
+                                  : ('ativo' as const),
+                                aiTriageTurns: (c.aiTriageTurns || 0) + 1,
+                                aiTransferredSectorName: didTransfer
+                                  ? aiRes.targetSectorName || ''
+                                  : c.aiTransferredSectorName,
+                                aiTransferReason:
+                                  aiRes.reason || c.aiTransferReason,
+                                transfersCount: didTransfer
+                                  ? (c.transfersCount || 0) + 1
+                                  : c.transfersCount,
+                                unanswered: didTransfer ? true : false,
+                                lastMessage: replyText,
+                                lastMessageTime: nowTime,
+                                messages: nextMsgs,
+                              };
+                            });
+                            const targetConvForDeal = nextConversations.find(
+                              (c) =>
+                                c.id === convId ||
+                                c.id === `conv-wa-${deterministicKey}`
+                            );
+                            const nextDeals =
+                              didTransfer && targetConvForDeal
+                                ? syncDealForConversationEvent(comp, {
+                                    conversationId: targetConvForDeal.id,
+                                    contactId: targetConvForDeal.contactId,
+                                    contactName: contactDisplayName,
+                                    sectorId: aiRes.targetSectorId,
+                                    event: 'ai_transfer',
+                                    serviceHint: aiRes.reason || msg.text,
+                                    source: 'ia',
+                                  })
+                                : comp.deals;
                             return {
                               ...comp,
-                              conversations: comp.conversations.map((c) => {
-                                const isTarget =
-                                  c.id === convId ||
-                                  c.id === `conv-wa-${deterministicKey}`;
-                                if (!isTarget) return c;
-                                const alreadyLogged = c.messages.some(
-                                  (m) => m.id === aiChatMsg.id
-                                );
-                                const nextMsgs = alreadyLogged
-                                  ? c.messages
-                                  : transferSysMsg
-                                  ? [...c.messages, aiChatMsg, transferSysMsg]
-                                  : [...c.messages, aiChatMsg];
-                                return {
-                                  ...c,
-                                  sectorId:
-                                    didTransfer && aiRes.targetSectorId
-                                      ? aiRes.targetSectorId
-                                      : c.sectorId,
-                                  assigneeId: didTransfer ? '' : c.assigneeId,
-                                  claimedByAssignee: didTransfer
-                                    ? false
-                                    : c.claimedByAssignee,
-                                  aiTriageStatus: didTransfer
-                                    ? 'transferido'
-                                    : 'ativo',
-                                  aiTriageTurns: (c.aiTriageTurns || 0) + 1,
-                                  aiTransferredSectorName: didTransfer
-                                    ? aiRes.targetSectorName || ''
-                                    : c.aiTransferredSectorName,
-                                  aiTransferReason:
-                                    aiRes.reason || c.aiTransferReason,
-                                  transfersCount: didTransfer
-                                    ? (c.transfersCount || 0) + 1
-                                    : c.transfersCount,
-                                  unanswered: didTransfer ? true : false,
-                                  lastMessage: replyText,
-                                  lastMessageTime: nowTime,
-                                  messages: nextMsgs,
-                                };
-                              }),
+                              conversations: nextConversations,
+                              deals: nextDeals,
                               whatsapp: {
                                 ...comp.whatsapp,
                                 messagesToday: comp.whatsapp.messagesToday + 1,
@@ -4067,9 +4119,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
                   hasPendingLocalWorkspaceEditRef.current = true;
                   isApplyingRemoteRef.current = false;
-                  setActiveCompany((comp) => ({
-                    ...comp,
-                    conversations: comp.conversations.map((c) => {
+                  setActiveCompany((comp) => {
+                    const nextConversations = comp.conversations.map((c) => {
                       const isTarget =
                         c.id === convId ||
                         c.id === `conv-wa-${deterministicKey}`;
@@ -4086,12 +4137,40 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                           ? c.messages
                           : [...c.messages, autoChatMsg],
                       };
-                    }),
-                    whatsapp: {
-                      ...comp.whatsapp,
-                      messagesToday: comp.whatsapp.messagesToday + 1,
-                    },
-                  }));
+                    });
+                    const routedConv = autoRouteSectorId
+                      ? nextConversations.find(
+                          (c) =>
+                            c.id === convId ||
+                            c.id === `conv-wa-${deterministicKey}`
+                        )
+                      : undefined;
+                    const routedContact = routedConv
+                      ? comp.contacts.find((ct) => ct.id === routedConv.contactId)
+                      : undefined;
+                    const nextDeals =
+                      autoRouteSectorId && routedConv
+                        ? syncDealForConversationEvent(comp, {
+                            conversationId: routedConv.id,
+                            contactId: routedConv.contactId,
+                            contactName:
+                              routedContact?.name || msg.pushName || msg.phone,
+                            sectorId: autoRouteSectorId,
+                            event: 'menu_transfer',
+                            serviceHint: msg.text,
+                            source: 'whatsapp',
+                          })
+                        : comp.deals;
+                    return {
+                      ...comp,
+                      conversations: nextConversations,
+                      deals: nextDeals,
+                      whatsapp: {
+                        ...comp.whatsapp,
+                        messagesToday: comp.whatsapp.messagesToday + 1,
+                      },
+                    };
+                  });
 
                   void sendWhatsAppMessage(
                     msg.phone,
@@ -4314,6 +4393,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const toClose: Array<{
         convId: string;
+        contactId: string;
+        contactName: string;
         lastMsgId: string;
         contactPhone: string;
         contactJid?: string;
@@ -4372,6 +4453,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         toClose.push({
           convId: conv.id,
+          contactId: contact.id,
+          contactName: contact.name,
           lastMsgId: lastNonSystem.id,
           contactPhone: contact.phone,
           contactJid: contact.whatsappJid,
@@ -4391,8 +4474,20 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       isApplyingRemoteRef.current = false;
       setActiveCompany((prev) => {
         if (prev.id !== targetCid) return prev;
+        let nextDeals = prev.deals;
+        let workingComp = prev;
+        for (const item of toClose) {
+          nextDeals = syncDealForConversationEvent(workingComp, {
+            conversationId: item.convId,
+            contactId: item.contactId,
+            contactName: item.contactName,
+            event: 'finish',
+          });
+          workingComp = { ...workingComp, deals: nextDeals };
+        }
         return {
           ...prev,
+          deals: nextDeals,
           conversations: prev.conversations.map((c) => {
             const item = closeMap.get(c.id);
             if (!item || c.status === 'finalizada') return c;
