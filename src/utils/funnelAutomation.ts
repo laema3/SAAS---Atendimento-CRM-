@@ -1,4 +1,4 @@
-import { CompanyWorkspace, FunnelDeal } from '../types/crm';
+import { CompanyWorkspace, Contact, Conversation, FunnelDeal } from '../types/crm';
 
 export interface ResolvedFunnelAutomationConfig {
   mode: 'automatica' | 'manual';
@@ -65,6 +65,38 @@ function buildCompactServiceHint(hint?: string, sectorName?: string): string {
     return clean.length > 90 ? `${clean.slice(0, 87)}...` : clean;
   }
   return sectorName ? `Atendimento (${sectorName})` : 'Atendimento via WhatsApp';
+}
+
+function resolveConversationContact(
+  conv: Conversation,
+  contactById: Map<string, Contact>,
+  contactByTail: Map<string, Contact>
+): { id: string; name: string; phone: string; whatsappJid?: string } {
+  const exact = contactById.get(conv.contactId);
+  if (exact) return exact;
+
+  let digits = (conv.contactId || '').replace(/\D/g, '');
+  if (digits.length >= 8) {
+    const byTail = contactByTail.get(digits.slice(-8));
+    if (byTail) return byTail;
+  }
+  if (digits.startsWith('55') && digits.length === 12 && /^[6-9]$/.test(digits[4])) {
+    digits = `${digits.slice(0, 4)}9${digits.slice(4)}`;
+  }
+  const formattedPhone =
+    digits.startsWith('55') && digits.length === 13
+      ? `+55 ${digits.slice(2, 4)} ${digits.slice(4, 9)}-${digits.slice(9)}`
+      : digits.startsWith('55') && digits.length === 12
+      ? `+55 ${digits.slice(2, 4)} ${digits.slice(4, 8)}-${digits.slice(8)}`
+      : digits
+      ? `+${digits}`
+      : 'Contato WhatsApp';
+
+  return {
+    id: conv.contactId || `ct-conv-${conv.id}`,
+    name: formattedPhone,
+    phone: formattedPhone,
+  };
 }
 
 export function syncDealForConversationEvent(
@@ -163,8 +195,6 @@ export function syncDealForConversationEvent(
     return next;
   }
 
-  // Only create new cards on incoming/reopen/claim/transfer if none exists yet
-  // (don't resurrect a deleted deal when simply finishing an already un-carded conversation unless autoCreate is desired? Actually creating on finish is odd if not created before, so skip creating new card solely on 'finish')
   if (params.event === 'finish') {
     return deals;
   }
@@ -189,25 +219,36 @@ export function syncDealForConversationEvent(
 }
 
 export function backfillAutomaticDealsFromConversations(
-  comp: CompanyWorkspace
+  comp: CompanyWorkspace,
+  options?: { includeClosed?: boolean }
 ): { nextDeals: FunnelDeal[]; createdCount: number; updatedCount: number } {
   const cfg = resolveFunnelAutomationConfig(comp);
   const deals = [...(Array.isArray(comp.deals) ? comp.deals : [])];
-  const contactMap = new Map(comp.contacts.map((c) => [c.id, c]));
+  const contactById = new Map<string, Contact>();
+  const contactByTail = new Map<string, Contact>();
+  for (const c of comp.contacts || []) {
+    contactById.set(c.id, c);
+    const digits = (c.phone || '').replace(/\D/g, '');
+    if (digits.length >= 8) {
+      contactByTail.set(digits.slice(-8), c);
+    }
+  }
   const sectorMap = new Map(comp.sectors.map((s) => [s.id, s.name]));
+  const includeClosed = options?.includeClosed !== false;
   let createdCount = 0;
   let updatedCount = 0;
   const nowIso = new Date().toISOString();
 
-  // Process most recent / open conversations first (limit to 150 to avoid bloating board)
+  // Process most recent conversations first (limit to 150)
   const candidates = (comp.conversations || []).slice(0, 150);
 
   for (const conv of candidates) {
-    const contact = contactMap.get(conv.contactId);
-    if (!contact) continue;
-    // Skip WhatsApp group chats unless they already have a card
-    const isGroup =
-      contact.phone?.includes('g.us') || contact.whatsappJid?.includes('@g.us');
+    const contact = resolveConversationContact(conv, contactById, contactByTail);
+    const isGroup = Boolean(
+      contact.phone?.includes('g.us') ||
+        contact.whatsappJid?.includes('@g.us') ||
+        conv.contactId?.includes('g.us')
+    );
     if (isGroup) continue;
 
     let desiredStage = cfg.entryStageId;
@@ -222,7 +263,7 @@ export function backfillAutomaticDealsFromConversations(
     }
 
     const existingIdx = deals.findIndex(
-      (d) => d.conversationId === conv.id || d.contactId === conv.contactId
+      (d) => d.conversationId === conv.id || d.contactId === contact.id || d.contactId === conv.contactId
     );
 
     if (existingIdx >= 0) {
@@ -242,13 +283,12 @@ export function backfillAutomaticDealsFromConversations(
       continue;
     }
 
-    // Only auto-backfill open conversations (or recently active) so board isn't flooded with old closed chats unless open
-    if (conv.status === 'finalizada') continue;
+    if (!includeClosed && conv.status === 'finalizada') continue;
 
     const firstClientMsg = conv.messages.find((m) => m.sender === 'client')?.text;
     const hint = firstClientMsg || conv.lastMessage;
 
-    deals.unshift({
+    deals.push({
       id: `deal-auto-${Date.now()}-${createdCount}-${Math.random().toString(36).slice(2, 5)}`,
       contactId: contact.id,
       contactName: contact.name,

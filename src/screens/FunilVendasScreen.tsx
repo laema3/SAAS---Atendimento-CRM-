@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -84,6 +84,34 @@ export const FunilVendasScreen: React.FC = () => {
     setModuleNameDraft(funnelDisplayName);
   }, [funnelDisplayName]);
 
+  const autoBackfillKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (funnelCfg.mode !== 'automatica') return;
+    if (!activeCompany.conversations || activeCompany.conversations.length === 0) return;
+    const syncKey = `${activeCompany.id}:${activeCompany.conversations.length}`;
+    if (autoBackfillKeyRef.current === syncKey) return;
+    autoBackfillKeyRef.current = syncKey;
+
+    const includeClosed = activeCompany.deals.length === 0;
+    const preview = backfillAutomaticDealsFromConversations(activeCompany, {
+      includeClosed,
+    });
+    if (preview.createdCount > 0 || preview.updatedCount > 0) {
+      updateActiveCompany((comp) => {
+        const res = backfillAutomaticDealsFromConversations(comp, {
+          includeClosed: comp.deals.length === 0,
+        });
+        if (res.createdCount === 0 && res.updatedCount === 0) return comp;
+        return { ...comp, deals: res.nextDeals };
+      });
+    }
+  }, [
+    activeCompany.id,
+    activeCompany.conversations.length,
+    activeCompany.deals.length,
+    funnelCfg.mode,
+  ]);
+
   useEffect(() => {
     if (
       activeCompany.funnelColumns.length > 0 &&
@@ -119,7 +147,9 @@ export const FunilVendasScreen: React.FC = () => {
     let created = 0;
     let updated = 0;
     updateActiveCompany((comp) => {
-      const res = backfillAutomaticDealsFromConversations(comp);
+      const res = backfillAutomaticDealsFromConversations(comp, {
+        includeClosed: true,
+      });
       created = res.createdCount;
       updated = res.updatedCount;
       return {
@@ -128,10 +158,10 @@ export const FunilVendasScreen: React.FC = () => {
       };
     });
     if (created === 0 && updated === 0) {
-      showToast('Todas as conversas abertas já estão sincronizadas nas etapas.', 'info');
+      showToast('Todas as conversas já estão sincronizadas nas etapas.', 'info');
     } else {
       showToast(
-        `Sincronização concluída: ${created} card(s) criado(s) e ${updated} atualizado(s).`,
+        `Sincronização concluída: ${created} conversa(s) adicionada(s) e ${updated} atualizada(s).`,
         'success'
       );
     }
@@ -378,6 +408,11 @@ export const FunilVendasScreen: React.FC = () => {
       manualCount,
     };
   }, [activeCompany.deals]);
+
+  const validStageIds = useMemo(
+    () => new Set(activeCompany.funnelColumns.map((c) => c.id)),
+    [activeCompany.funnelColumns]
+  );
 
   const visibleDeals = useMemo(() => {
     if (modeFilter === 'todos') return activeCompany.deals;
@@ -761,7 +796,11 @@ export const FunilVendasScreen: React.FC = () => {
       {/* Kanban Board */}
       <div className="flex gap-4 overflow-x-auto pb-4 items-start">
         {activeCompany.funnelColumns.map((col, colIndex) => {
-          const colDeals = visibleDeals.filter((d) => d.stageId === col.id);
+          const colDeals = visibleDeals.filter(
+            (d) =>
+              d.stageId === col.id ||
+              (colIndex === 0 && !validStageIds.has(d.stageId))
+          );
           const colTotal = colDeals.reduce((s, d) => s + d.value, 0);
           const isDropTarget = dragOverColId === col.id;
 
@@ -950,35 +989,53 @@ export const FunilVendasScreen: React.FC = () => {
                         </span>
                       </div>
 
-                      {/* Accessible Quick Move Controls */}
-                      <div className="mt-2.5 flex items-center justify-between gap-1">
+                      {/* Accessible Quick Move Controls (Drag, Arrows, or Direct Stage Dropdown) */}
+                      <div className="mt-2.5 flex items-center justify-between gap-1.5">
                         <button
                           type="button"
                           disabled={colIndex === 0}
                           onClick={() => handleStepDeal(deal.id, col.id, -1)}
-                          className="p-1 rounded border border-slate-200 text-slate-500 hover:bg-slate-50 disabled:opacity-30"
+                          className="p-1 rounded border border-slate-200 text-slate-500 hover:bg-slate-50 disabled:opacity-30 shrink-0"
                           title="Mover manualmente para aba anterior"
                         >
                           <ChevronLeft className="w-3.5 h-3.5" />
                         </button>
-                        {isStalled && (
-                          <span className="text-[10px] font-semibold text-orange-700">
-                            Parado &gt; {activeCompany.settings.followupStaleDays}d
-                          </span>
-                        )}
+                        <select
+                          value={deal.stageId}
+                          onChange={(e) => moveDealToStage(deal.id, e.target.value)}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          title="Escolher etapa manualmente"
+                          className="flex-1 min-w-0 rounded border border-slate-200 bg-slate-50 hover:bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-700 truncate focus:outline-none focus:border-[#6D28D9]"
+                        >
+                          {activeCompany.funnelColumns.map((targetCol) => (
+                            <option key={targetCol.id} value={targetCol.id}>
+                              {targetCol.title}
+                            </option>
+                          ))}
+                        </select>
                         <button
                           type="button"
                           disabled={colIndex === activeCompany.funnelColumns.length - 1}
                           onClick={() => handleStepDeal(deal.id, col.id, 1)}
-                          className="p-1 rounded border border-slate-200 text-slate-500 hover:bg-slate-50 disabled:opacity-30"
+                          className="p-1 rounded border border-slate-200 text-slate-500 hover:bg-slate-50 disabled:opacity-30 shrink-0"
                           title="Avançar manualmente para próxima aba"
                         >
                           <ChevronRight className="w-3.5 h-3.5" />
                         </button>
                       </div>
+                      {isStalled && (
+                        <div className="mt-1.5 text-center text-[10px] font-semibold text-orange-700">
+                          Parado &gt; {activeCompany.settings.followupStaleDays}d
+                        </div>
+                      )}
                     </div>
                   );
                 })}
+                {colDeals.length === 0 && (
+                  <div className="h-[120px] rounded-[10px] border border-dashed border-slate-300/80 flex items-center justify-center px-3 text-center text-[11px] text-slate-400">
+                    Arraste um card para cá ou use o seletor de etapa
+                  </div>
+                )}
               </div>
             </div>
           );
