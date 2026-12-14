@@ -207,6 +207,33 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
   const [sectorSwitchError, setSectorSwitchError] = useState<string | null>(null);
   const [sectorSwitchSubmitting, setSectorSwitchSubmitting] = useState(false);
   const notifRef = useRef<HTMLDivElement>(null);
+  const [exitSessionModalOpen, setExitSessionModalOpen] = useState(false);
+
+  useEffect(() => {
+    try {
+      window.history.pushState({ crmGuard: true }, '', window.location.href);
+    } catch {}
+
+    const handlePopState = (e: PopStateEvent) => {
+      e.preventDefault();
+      try {
+        window.history.pushState({ crmGuard: true }, '', window.location.href);
+      } catch {}
+      setExitSessionModalOpen(true);
+    };
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, []);
 
   const isAdminOrMaster =
     activeUser.role === 'master' || activeUser.role === 'administrativo';
@@ -1313,6 +1340,45 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Exit Session Confirmation Modal when browser back button is pressed */}
+      {exitSessionModalOpen && (
+        <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6 space-y-4 border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+            <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <LogOut className="w-5 h-5 text-rose-600" />
+              Deseja realmente encerrar a sessão?
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Você acionou o botão de voltar do navegador. Se sair agora, sua sessão será encerrada e você precisará fazer login novamente.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setExitSessionModalOpen(false);
+                  try {
+                    window.history.pushState({ crmGuard: true }, '', window.location.href);
+                  } catch {}
+                }}
+                className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 transition-colors"
+              >
+                Permanecer na sessão
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExitSessionModalOpen(false);
+                  logout();
+                }}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition-colors"
+              >
+                Sim, sair
+              </button>
+            </div>
           </div>
         </div>
       )}

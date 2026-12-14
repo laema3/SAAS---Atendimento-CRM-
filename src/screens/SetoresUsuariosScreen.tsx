@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Building2,
   CheckSquare,
@@ -7,8 +8,11 @@ import {
   Cloud,
   KeyRound,
   Lock,
+  MessageSquare,
   Pencil,
   Plus,
+  Radio,
+  Send,
   Shield,
   ShieldCheck,
   Square,
@@ -45,7 +49,11 @@ export const SetoresUsuariosScreen: React.FC = () => {
     saasCompanies,
     saasSegments,
     isSuperAdmin,
+    sendInternalMessage,
   } = useCrm();
+
+  const [screenTab, setScreenTab] = useState<'setores_usuarios' | 'monitor_chat'>('setores_usuarios');
+  const [internalText, setInternalText] = useState('');
 
   const isAdminOrMaster =
     activeUser.role === 'master' || activeUser.role === 'administrativo';
@@ -562,40 +570,245 @@ export const SetoresUsuariosScreen: React.FC = () => {
 
   return (
     <div className="p-4 lg:p-6 max-w-[1440px] mx-auto space-y-6">
-      {/* Sectors Section */}
-      <section className="space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h2 className="font-display text-xl font-bold text-slate-900">
-              Setores de atendimento
-            </h2>
-            <p className="text-sm text-slate-500 mt-0.5">
-              Organize filas, horários de expediente e transferências por departamento.
-            </p>
+      {/* Top Navigation Tabs */}
+      <div className="flex items-center gap-2 border-b border-slate-200 pb-3">
+        <button
+          type="button"
+          onClick={() => setScreenTab('setores_usuarios')}
+          className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-colors flex items-center gap-2 ${
+            screenTab === 'setores_usuarios'
+              ? 'bg-[#6D28D9] text-white shadow-xs'
+              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+          }`}
+        >
+          <Users className="w-4 h-4" />
+          <span>Gestão de Setores e Usuários</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setScreenTab('monitor_chat')}
+          className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-colors flex items-center gap-2 ${
+            screenTab === 'monitor_chat'
+              ? 'bg-[#6D28D9] text-white shadow-xs'
+              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+          }`}
+        >
+          <Activity className="w-4 h-4" />
+          <span>Monitor em Tempo Real & Chat Interno</span>
+        </button>
+      </div>
+
+      {screenTab === 'monitor_chat' ? (
+        <div className="space-y-6">
+          {/* Live Operator Workload Monitoring */}
+          <div className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-xs space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="font-display font-bold text-base text-slate-900 flex items-center gap-2">
+                  <Radio className="w-5 h-5 text-emerald-600 animate-pulse" />
+                  Atendentes Online e Conversas Atuais
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Visualização em tempo real de quem está conectado e quais clientes cada operador está atendendo.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {activeCompany.users.map((u) => {
+                const userActiveConvs = activeCompany.conversations.filter(
+                  (c) => c.assigneeId === u.id && c.status !== 'finalizada'
+                );
+                return (
+                  <div
+                    key={u.id}
+                    className="border border-slate-200 rounded-xl p-4 bg-slate-50/60 flex flex-col justify-between space-y-3"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className="w-10 h-10 rounded-xl flex items-center justify-center font-bold text-white text-xs shrink-0 shadow-2xs"
+                          style={{ backgroundColor: u.avatarBg || '#6D28D9' }}
+                        >
+                          {u.initials || getInitials(u.name)}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-sm font-bold text-slate-900 truncate">
+                            {u.name}
+                          </div>
+                          <div className="text-[11px] text-slate-500 truncate">
+                            {u.role === 'master' ? 'Master' : u.role === 'administrativo' ? 'Administrativo' : 'Atendente'}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold border shrink-0 ${
+                          u.status === 'online'
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : 'bg-slate-100 text-slate-600 border-slate-200'
+                        }`}
+                      >
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            u.status === 'online' ? 'bg-emerald-500' : 'bg-slate-400'
+                          }`}
+                        />
+                        {u.status === 'online' ? 'Online' : 'Ausente'}
+                      </span>
+                    </div>
+
+                    <div className="border-t border-slate-200/70 pt-2.5 space-y-1.5">
+                      <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
+                        <span>Atendimentos ativos:</span>
+                        <span className="px-2 py-0.5 rounded-md bg-purple-100 text-purple-900 font-bold tabular-nums">
+                          {userActiveConvs.length}
+                        </span>
+                      </div>
+                      {userActiveConvs.length === 0 ? (
+                        <p className="text-[11px] text-slate-400 italic">
+                          Nenhum atendimento atribuído no momento.
+                        </p>
+                      ) : (
+                        <div className="max-h-28 overflow-y-auto space-y-1 pr-1">
+                          {userActiveConvs.map((conv) => {
+                            const ct = activeCompany.contacts.find(
+                              (c) => c.id === conv.contactId
+                            );
+                            return (
+                              <div
+                                key={conv.id}
+                                className="bg-white border border-slate-200/80 rounded-lg p-2 text-xs flex items-center justify-between gap-2"
+                              >
+                                <span className="font-semibold text-slate-800 truncate">
+                                  {ct?.name || 'Cliente'}
+                                </span>
+                                <span className="text-[10px] text-slate-400 shrink-0 tabular-nums">
+                                  {conv.lastMessageTime || 'Hoje'}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={syncActiveCompanyToCloud}
-              disabled={cloudSyncStatus === 'syncing'}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-[10px] border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-sm font-semibold whitespace-nowrap transition-colors"
-              title="Salvar e enviar setores e usuários para todos os computadores"
+
+          {/* Internal Team Chat */}
+          <div className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-xs space-y-4">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <h3 className="font-display font-bold text-base text-slate-900 flex items-center gap-2">
+                <MessageSquare className="w-5 h-5 text-[#6D28D9]" />
+                Chat Interno da Equipe
+              </h3>
+              <span className="text-xs text-slate-500">
+                Comunicação direta entre o Master e todos os atendentes
+              </span>
+            </div>
+
+            <div className="h-[360px] overflow-y-auto space-y-3 p-3 bg-slate-50/70 rounded-xl border border-slate-200/70">
+              {(!activeCompany.internalMessages || activeCompany.internalMessages.length === 0) ? (
+                <div className="h-full flex flex-col items-center justify-center text-center p-6 text-slate-400">
+                  <MessageSquare className="w-8 h-8 mb-2 opacity-50" />
+                  <p className="text-xs font-semibold text-slate-600">Nenhuma mensagem interna ainda.</p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">Envie uma mensagem para alinhar informações com a equipe.</p>
+                </div>
+              ) : (
+                activeCompany.internalMessages.map((m) => {
+                  const isMe = m.senderId === activeUser.id;
+                  return (
+                    <div
+                      key={m.id}
+                      className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
+                    >
+                      <div className="flex items-center gap-1.5 mb-1 px-1">
+                        <span className="text-[11px] font-bold text-slate-700">
+                          {m.senderName}
+                        </span>
+                        <span className="text-[10px] text-slate-400 tabular-nums">
+                          {m.timestamp}
+                        </span>
+                      </div>
+                      <div
+                        className={`max-w-[85%] sm:max-w-[70%] rounded-2xl px-4 py-2.5 text-xs sm:text-sm shadow-2xs ${
+                          isMe
+                            ? 'bg-[#6D28D9] text-white rounded-tr-xs'
+                            : 'bg-white text-slate-800 border border-slate-200/80 rounded-tl-xs'
+                        }`}
+                      >
+                        {m.text}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!internalText.trim()) return;
+                sendInternalMessage(internalText);
+                setInternalText('');
+                showToast('Mensagem enviada para a equipe.', 'success');
+              }}
+              className="flex items-center gap-2 pt-1"
             >
-              <Cloud className="w-4 h-4" />
-              {cloudSyncStatus === 'syncing' ? 'Sincronizando...' : 'Sincronizar em nuvem'}
-            </button>
-            {isAdminOrMaster && (
+              <input
+                type="text"
+                value={internalText}
+                onChange={(e) => setInternalText(e.target.value)}
+                placeholder="Digite uma mensagem para a equipe..."
+                className="flex-1 rounded-xl border border-slate-300 px-4 py-2.5 text-xs sm:text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
+              />
               <button
-                type="button"
-                onClick={handleOpenCreateSector}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-[10px] bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-medium whitespace-nowrap shrink-0"
+                type="submit"
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs sm:text-sm font-semibold transition-colors shadow-2xs shrink-0"
               >
-                <Plus className="w-4 h-4" />
-                Novo setor
+                <Send className="w-4 h-4" />
+                <span>Enviar</span>
               </button>
-            )}
+            </form>
           </div>
         </div>
+      ) : (
+        <div className="space-y-6">
+          <section className="space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-xl font-bold text-slate-900">
+                  Setores de atendimento
+                </h2>
+                <p className="text-sm text-slate-500 mt-0.5">
+                  Organize filas, horários de expediente e transferências por departamento.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={syncActiveCompanyToCloud}
+                  disabled={cloudSyncStatus === 'syncing'}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-[10px] border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-sm font-semibold whitespace-nowrap transition-colors"
+                  title="Salvar e enviar setores e usuários para todos os computadores"
+                >
+                  <Cloud className="w-4 h-4" />
+                  {cloudSyncStatus === 'syncing' ? 'Sincronizando...' : 'Sincronizar em nuvem'}
+                </button>
+                {isAdminOrMaster && (
+                  <button
+                    type="button"
+                    onClick={handleOpenCreateSector}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-[10px] bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-medium whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-4 h-4" />
+                    Novo setor
+                  </button>
+                )}
+              </div>
+            </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {activeCompany.sectors.map((sector) => {
@@ -925,7 +1138,9 @@ export const SetoresUsuariosScreen: React.FC = () => {
             Cada atendente visualiza apenas o seu próprio usuário e pode alterar a sua própria senha de acesso a qualquer momento.
           </p>
         </div>
+        </div>
       </div>
+      )}
 
       {/* Modal: Alterar Senha */}
       {passwordModalUser && (

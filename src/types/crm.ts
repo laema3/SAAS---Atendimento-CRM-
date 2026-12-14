@@ -724,6 +724,19 @@ export interface CompanyWorkspace {
   saasExpiresAt?: string;
   saasCreatedAt?: string;
   saasMasterEmail?: string;
+  internalMessages?: InternalChatMessage[];
+}
+
+export interface InternalChatMessage {
+  id: string;
+  senderId: string;
+  senderName: string;
+  recipientId?: string; // 'all' or specific user id
+  recipientName?: string;
+  text: string;
+  timestamp: string;
+  timestampMs: number;
+  read?: boolean;
 }
 
 export type SaasCompanyStatus = 'ativo' | 'bloqueado';

@@ -39,6 +39,7 @@ import {
   Conversation,
   FollowUpItem,
   FunnelDeal,
+  InternalChatMessage,
   InvoiceItem,
   NotificationItem,
   SaasCompanyStatus,
@@ -384,6 +385,7 @@ interface CrmContextValue {
     emailOrName: string,
     pass: string
   ) => Promise<{ ok: boolean; blocked?: boolean; error?: string; companyName?: string }>;
+  sendInternalMessage: (text: string, recipientId?: string, recipientName?: string) => void;
 }
 
 const CrmContext = createContext<CrmContextValue | null>(null);
@@ -6381,6 +6383,31 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     showToast('Todos os dados de teste foram apagados com sucesso.', 'success');
   };
 
+  const sendInternalMessage = useCallback(
+    (text: string, recipientId?: string, recipientName?: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      const msg: InternalChatMessage = {
+        id: `imsg-${Date.now()}`,
+        senderId: activeUser.id,
+        senderName: activeUser.name,
+        recipientId: recipientId || 'all',
+        recipientName: recipientName || 'Equipe',
+        text: trimmed,
+        timestamp: formatCurrentTime(),
+        timestampMs: Date.now(),
+        read: false,
+      };
+      hasPendingLocalWorkspaceEditRef.current = true;
+      isApplyingRemoteRef.current = false;
+      setActiveCompany((comp) => ({
+        ...comp,
+        internalMessages: [...(comp.internalMessages || []), msg],
+      }));
+    },
+    [activeUser.id, activeUser.name]
+  );
+
   return (
     <CrmContext.Provider
       value={{
@@ -6445,6 +6472,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         userSectors,
         switchActiveSectorWithPassword,
         smartLogin,
+        sendInternalMessage,
       }}
     >
       {children}
