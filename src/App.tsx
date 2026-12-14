@@ -13,6 +13,7 @@ import { ContatosScreen } from './screens/ContatosScreen';
 import { FollowUpsScreen } from './screens/FollowUpsScreen';
 import { FunilVendasScreen } from './screens/FunilVendasScreen';
 import { LoginScreen } from './screens/LoginScreen';
+import { LandingPageScreen } from './screens/LandingPageScreen';
 import { PainelScreen } from './screens/PainelScreen';
 import { PublicBookingScreen } from './screens/PublicBookingScreen';
 import { RedesSociaisScreen } from './screens/RedesSociaisScreen';
@@ -81,6 +82,7 @@ const ActiveScreenRouter: React.FC = () => {
 
 const MainApp: React.FC = () => {
   const { isAuthenticated, activeCompany } = useCrm();
+  const [showLogin, setShowLogin] = React.useState(false);
 
   React.useEffect(() => {
     if (activeCompany.id !== 'laema') return;
@@ -101,7 +103,10 @@ const MainApp: React.FC = () => {
   }, [activeCompany.id, activeCompany.logoUrl]);
 
   if (!isAuthenticated) {
-    return <LoginScreen />;
+    if (showLogin) {
+      return <LoginScreen onBackToHome={() => setShowLogin(false)} />;
+    }
+    return <LandingPageScreen onOpenLogin={() => setShowLogin(true)} />;
   }
 
   return (

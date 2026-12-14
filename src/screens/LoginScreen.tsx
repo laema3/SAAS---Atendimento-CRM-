@@ -12,7 +12,11 @@ import {
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
 
-export const LoginScreen: React.FC = () => {
+interface LoginScreenProps {
+  onBackToHome?: () => void;
+}
+
+export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToHome }) => {
   const { smartLogin } = useCrm();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -56,6 +60,15 @@ export const LoginScreen: React.FC = () => {
       <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-purple-900/40 via-slate-900 to-slate-950 pointer-events-none" />
 
       <div className="relative w-full max-w-md bg-white/95 backdrop-blur-md rounded-[20px] shadow-2xl border border-white/20 p-8 space-y-6">
+        {onBackToHome && (
+          <button
+            type="button"
+            onClick={onBackToHome}
+            className="text-xs font-semibold text-purple-700 hover:text-purple-900 inline-flex items-center gap-1"
+          >
+            ← Voltar para o Início
+          </button>
+        )}
         <div className="text-center space-y-2">
           <div className="w-12 h-12 rounded-2xl bg-[#6D28D9]/10 text-[#6D28D9] flex items-center justify-center mx-auto mb-3">
             <ShieldCheck className="w-6 h-6" />
