@@ -58,6 +58,22 @@ export const FunilVendasScreen: React.FC = () => {
   const [modeFilter, setModeFilter] = useState<'todos' | 'automatica' | 'manual'>('todos');
   const [rulesPanelOpen, setRulesPanelOpen] = useState(false);
 
+  // Horizontal Kanban cursor / scrollbar state
+  const kanbanScrollRef = useRef<HTMLDivElement>(null);
+  const kanbanTrackRef = useRef<HTMLDivElement>(null);
+  const draggingThumbRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startScrollLeft: number;
+  } | null>(null);
+  const [isDraggingThumb, setIsDraggingThumb] = useState(false);
+  const [scrollMetrics, setScrollMetrics] = useState({
+    scrollLeft: 0,
+    maxScrollLeft: 0,
+    thumbWidthPct: 100,
+    thumbLeftPct: 0,
+  });
+
   // Rename Funnel Module (e.g., "Funil de vendas" -> "Etapas")
   const [renamingModule, setRenamingModule] = useState(false);
   const [moduleNameDraft, setModuleNameDraft] = useState(funnelDisplayName);
@@ -88,6 +104,106 @@ export const FunilVendasScreen: React.FC = () => {
   useEffect(() => {
     setModuleNameDraft(funnelDisplayName);
   }, [funnelDisplayName]);
+
+  const syncKanbanScrollMetrics = () => {
+    const el = kanbanScrollRef.current;
+    if (!el) return;
+    const { scrollLeft, scrollWidth, clientWidth } = el;
+    const maxScrollLeft = Math.max(0, scrollWidth - clientWidth);
+    if (maxScrollLeft <= 2) {
+      setScrollMetrics({
+        scrollLeft: 0,
+        maxScrollLeft: 0,
+        thumbWidthPct: 100,
+        thumbLeftPct: 0,
+      });
+      return;
+    }
+    const rawThumbPct = (clientWidth / scrollWidth) * 100;
+    const thumbWidthPct = Math.max(12, Math.min(88, rawThumbPct));
+    const progress = scrollLeft / maxScrollLeft;
+    const thumbLeftPct = progress * (100 - thumbWidthPct);
+    setScrollMetrics({
+      scrollLeft,
+      maxScrollLeft,
+      thumbWidthPct,
+      thumbLeftPct,
+    });
+  };
+
+  useEffect(() => {
+    syncKanbanScrollMetrics();
+    const el = kanbanScrollRef.current;
+    if (!el) return;
+    const handleResize = () => syncKanbanScrollMetrics();
+    window.addEventListener('resize', handleResize);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => syncKanbanScrollMetrics());
+      ro.observe(el);
+    }
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      if (ro) ro.disconnect();
+    };
+  }, [activeCompany.funnelColumns.length, activeCompany.id]);
+
+  const scrollKanbanBy = (deltaX: number) => {
+    const el = kanbanScrollRef.current;
+    if (!el) return;
+    el.scrollBy({ left: deltaX, behavior: 'smooth' });
+  };
+
+  const handleTrackPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const track = kanbanTrackRef.current;
+    const board = kanbanScrollRef.current;
+    if (!track || !board || scrollMetrics.maxScrollLeft <= 0) return;
+    const rect = track.getBoundingClientRect();
+    const thumbPx = (scrollMetrics.thumbWidthPct / 100) * rect.width;
+    const usablePx = Math.max(1, rect.width - thumbPx);
+    const clickOffset = e.clientX - rect.left - thumbPx / 2;
+    const ratio = Math.max(0, Math.min(1, clickOffset / usablePx));
+    board.scrollLeft = ratio * scrollMetrics.maxScrollLeft;
+    syncKanbanScrollMetrics();
+  };
+
+  const handleThumbPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    const board = kanbanScrollRef.current;
+    if (!board || scrollMetrics.maxScrollLeft <= 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    draggingThumbRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startScrollLeft: board.scrollLeft,
+    };
+    setIsDraggingThumb(true);
+  };
+
+  const handleThumbPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = draggingThumbRef.current;
+    const track = kanbanTrackRef.current;
+    const board = kanbanScrollRef.current;
+    if (!drag || !track || !board || scrollMetrics.maxScrollLeft <= 0) return;
+    const rect = track.getBoundingClientRect();
+    const thumbPx = (scrollMetrics.thumbWidthPct / 100) * rect.width;
+    const usablePx = Math.max(1, rect.width - thumbPx);
+    const deltaPx = e.clientX - drag.startClientX;
+    const nextScrollLeft =
+      drag.startScrollLeft + (deltaPx / usablePx) * scrollMetrics.maxScrollLeft;
+    board.scrollLeft = Math.max(0, Math.min(scrollMetrics.maxScrollLeft, nextScrollLeft));
+    syncKanbanScrollMetrics();
+  };
+
+  const handleThumbPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (draggingThumbRef.current?.pointerId === e.pointerId) {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      draggingThumbRef.current = null;
+      setIsDraggingThumb(false);
+    }
+  };
 
   const autoBackfillKeyRef = useRef<string>('');
   useEffect(() => {
@@ -897,8 +1013,74 @@ export const FunilVendasScreen: React.FC = () => {
         )}
       </div>
 
+      {/* Barra de rolagem horizontal fixa (cursor) quando há mais abas do que cabem na tela */}
+      {scrollMetrics.maxScrollLeft > 2 && (
+        <div className="sticky top-2 z-20 bg-white/95 backdrop-blur-sm border border-slate-200 rounded-xl px-3 py-2 shadow-xs flex items-center gap-2.5 select-none">
+          <button
+            type="button"
+            disabled={scrollMetrics.scrollLeft <= 2}
+            onClick={() => scrollKanbanBy(-311)}
+            className="w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center shrink-0 disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+            title="Rolar abas para a esquerda"
+            aria-label="Rolar abas para a esquerda"
+          >
+            <ChevronLeft className="w-4 h-4" />
+          </button>
+
+          <div
+            ref={kanbanTrackRef}
+            onPointerDown={handleTrackPointerDown}
+            role="scrollbar"
+            aria-orientation="horizontal"
+            aria-label="Barra de rolagem horizontal das abas do Kanban"
+            aria-valuemin={0}
+            aria-valuemax={Math.round(scrollMetrics.maxScrollLeft)}
+            aria-valuenow={Math.round(scrollMetrics.scrollLeft)}
+            className="relative flex-1 h-4 flex items-center cursor-pointer"
+          >
+            <div className="w-full h-2.5 rounded-full bg-slate-200/90 overflow-hidden relative">
+              <div
+                onPointerDown={handleThumbPointerDown}
+                onPointerMove={handleThumbPointerMove}
+                onPointerUp={handleThumbPointerUp}
+                onPointerCancel={handleThumbPointerUp}
+                style={{
+                  width: `${scrollMetrics.thumbWidthPct}%`,
+                  left: `${scrollMetrics.thumbLeftPct}%`,
+                }}
+                className={`absolute top-0 bottom-0 rounded-full transition-colors ${
+                  isDraggingThumb
+                    ? 'bg-[#5B21B6] cursor-grabbing'
+                    : 'bg-[#6D28D9] hover:bg-[#5B21B6] cursor-grab'
+                }`}
+                title="Arraste para rolar as abas do Kanban"
+              />
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={scrollMetrics.scrollLeft >= scrollMetrics.maxScrollLeft - 2}
+            onClick={() => scrollKanbanBy(311)}
+            className="w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center shrink-0 disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+            title="Rolar abas para a direita"
+            aria-label="Rolar abas para a direita"
+          >
+            <ChevronRight className="w-4 h-4" />
+          </button>
+
+          <span className="hidden sm:inline text-[11px] font-medium text-slate-500 whitespace-nowrap tabular-nums">
+            {activeCompany.funnelColumns.length} abas
+          </span>
+        </div>
+      )}
+
       {/* Kanban Board */}
-      <div className="flex gap-4 overflow-x-auto pb-4 items-start">
+      <div
+        ref={kanbanScrollRef}
+        onScroll={syncKanbanScrollMetrics}
+        className="flex gap-4 overflow-x-auto pb-4 items-start kanban-scrollbar"
+      >
         {activeCompany.funnelColumns.map((col, colIndex) => {
           const colDeals = visibleDeals.filter(
             (d) =>

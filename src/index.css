@@ -47,3 +47,24 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(100, 116, 139, 0.48);
 }
+
+/* Prominent horizontal scrollbar for Kanban boards with many columns */
+.kanban-scrollbar {
+  scrollbar-width: auto;
+  scrollbar-color: #94a3b8 #e2e8f0;
+}
+.kanban-scrollbar::-webkit-scrollbar {
+  height: 10px;
+}
+.kanban-scrollbar::-webkit-scrollbar-track {
+  background: #e2e8f0;
+  border-radius: 999px;
+}
+.kanban-scrollbar::-webkit-scrollbar-thumb {
+  background: #94a3b8;
+  border-radius: 999px;
+  border: 2px solid #e2e8f0;
+}
+.kanban-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #6d28d9;
+}
