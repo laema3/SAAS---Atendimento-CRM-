@@ -72,10 +72,7 @@ export const ContactAvatar: React.FC<ContactAvatarProps> = ({
     setImgFailed(false);
   }, [candidateSrc]);
 
-  const hasReadableName =
-    Boolean(name) &&
-    !name.startsWith('+') &&
-    !/^\d+$/.test(name.replace(/\D/g, ''));
+  const hasReadableName = Boolean(name && name.trim());
 
   return (
     <div

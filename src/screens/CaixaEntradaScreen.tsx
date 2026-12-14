@@ -908,8 +908,8 @@ export const CaixaEntradaScreen: React.FC = () => {
       } else if (filterTab === 'sem_resposta') {
         if (!conv.unanswered || conv.status === 'finalizada') return false;
       } else {
-        // 'todas': hide finished unless explicitly selected
-        if (conv.status === 'finalizada' && conv.id !== selectedConversationId) return false;
+        // 'todas': hide finished conversations from active inbox list
+        if (conv.status === 'finalizada') return false;
       }
 
       if (searchTerm.trim()) {
