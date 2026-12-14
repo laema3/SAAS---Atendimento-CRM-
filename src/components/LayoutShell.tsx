@@ -347,6 +347,14 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     if (id === 'caixa') return unreadInboxCount;
     if (id === 'followups') return pendingFollowupsCount;
     if (id === 'cobrancas') return overdueInvoicesCount;
+    if (id === 'setores') {
+      return (activeCompany.internalMessages || []).filter((m) => {
+        if (m.senderId === activeUser.id) return false;
+        const isForMe = !m.recipientId || m.recipientId === 'all' || m.recipientId === activeUser.id;
+        const readList = m.readByUsers || [];
+        return isForMe && !readList.includes(activeUser.id);
+      }).length;
+    }
     return 0;
   };
 
@@ -622,8 +630,8 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                 {badge > 0 && (
                   <span
                     className={`tabular-nums text-xs font-bold px-2 py-0.5 rounded-full text-white shrink-0 leading-none ${
-                      item.id === 'caixa'
-                        ? 'bg-emerald-600 animate-pulse shadow-xs ring-2 ring-emerald-300'
+                      item.id === 'setores' || item.id === 'caixa'
+                        ? 'bg-red-600 animate-pulse shadow-xs ring-2 ring-red-300'
                         : isActive
                         ? 'bg-[#15803D]'
                         : item.badgeBg || 'bg-slate-500'

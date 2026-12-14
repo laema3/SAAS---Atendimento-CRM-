@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -50,11 +50,18 @@ export const SetoresUsuariosScreen: React.FC = () => {
     saasSegments,
     isSuperAdmin,
     sendInternalMessage,
+    markInternalMessagesAsRead,
   } = useCrm();
 
   const [screenTab, setScreenTab] = useState<'setores_usuarios' | 'monitor_chat'>('setores_usuarios');
   const [internalText, setInternalText] = useState('');
   const [internalRecipientId, setInternalRecipientId] = useState<string>('all');
+
+  useEffect(() => {
+    if (screenTab === 'monitor_chat') {
+      markInternalMessagesAsRead();
+    }
+  }, [screenTab, markInternalMessagesAsRead, activeCompany.internalMessages]);
 
   const isAdminOrMaster =
     activeUser.role === 'master' || activeUser.role === 'administrativo';

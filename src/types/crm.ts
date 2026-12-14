@@ -738,6 +738,7 @@ export interface InternalChatMessage {
   timestamp: string;
   timestampMs: number;
   read?: boolean;
+  readByUsers?: string[];
 }
 
 export type SaasCompanyStatus = 'ativo' | 'bloqueado';

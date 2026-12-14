@@ -386,6 +386,7 @@ interface CrmContextValue {
     pass: string
   ) => Promise<{ ok: boolean; blocked?: boolean; error?: string; companyName?: string }>;
   sendInternalMessage: (text: string, recipientId?: string, recipientName?: string) => void;
+  markInternalMessagesAsRead: () => void;
 }
 
 const CrmContext = createContext<CrmContextValue | null>(null);
@@ -6412,6 +6413,34 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [activeUser.id, activeUser.name]
   );
 
+  const markInternalMessagesAsRead = useCallback(() => {
+    hasPendingLocalWorkspaceEditRef.current = true;
+    isApplyingRemoteRef.current = false;
+    setActiveCompany((comp) => {
+      let updated = false;
+      const nextMsgs = (comp.internalMessages || []).map((m) => {
+        if (m.senderId === activeUser.id) return m;
+        const isForMe = !m.recipientId || m.recipientId === 'all' || m.recipientId === activeUser.id;
+        if (!isForMe) return m;
+        const readList = m.readByUsers || [];
+        if (!readList.includes(activeUser.id)) {
+          updated = true;
+          return {
+            ...m,
+            readByUsers: [...readList, activeUser.id],
+            read: true,
+          };
+        }
+        return m;
+      });
+      if (!updated) return comp;
+      return {
+        ...comp,
+        internalMessages: nextMsgs,
+      };
+    });
+  }, [activeUser.id]);
+
   return (
     <CrmContext.Provider
       value={{
@@ -6477,6 +6506,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         switchActiveSectorWithPassword,
         smartLogin,
         sendInternalMessage,
+        markInternalMessagesAsRead,
       }}
     >
       {children}
