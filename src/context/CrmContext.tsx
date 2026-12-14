@@ -718,22 +718,20 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
 
   for (const s of rawSectors) {
     if (!s || !s.id) continue;
-    const matchIdx = baseSectors.findIndex(
-      (b) => b.name.trim().toUpperCase() === (s.name || '').trim().toUpperCase()
-    );
-    if (matchIdx >= 0) {
-      const matchByName = baseSectors[matchIdx];
-      if (s.id !== matchByName.id) {
-        sectorIdRemap.set(s.id, matchByName.id);
+    const nameUpper = (s.name || '').trim().toUpperCase();
+    if (nameUpper === 'FISCAL' || s.id === 'sec-fiscal' || s.id.includes('fiscal')) {
+      if (s.id !== 'sec-fiscal') {
+        sectorIdRemap.set(s.id, 'sec-fiscal');
       }
-      // Preserve user edits to description, workingHours, color, and name
-      baseSectors[matchIdx] = {
-        ...matchByName,
+      baseSectors[0] = {
+        ...baseSectors[0],
         ...s,
-        id: matchByName.id,
+        id: 'sec-fiscal',
+        name: 'FISCAL',
       };
-    } else if (!baseSectors.some((b) => b.id === s.id)) {
-      baseSectors.push(s);
+    } else {
+      // Map any test/legacy sector (sec-comercial, sec-tecnico, etc.) to sec-fiscal
+      sectorIdRemap.set(s.id, 'sec-fiscal');
     }
   }
 
