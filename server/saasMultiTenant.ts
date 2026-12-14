@@ -1342,9 +1342,9 @@ export function registerSaasRoutes(
   app.post(
     '/api/saas/companies',
     requireSameOriginClient,
-    requireSuperAdmin,
     async (req: Request, res: Response) => {
       try {
+        const session = verifySuperAdminSession(req);
         const body = req.body as {
           id?: string;
           name?: string;
@@ -1362,6 +1362,19 @@ export function registerSaasRoutes(
           masterPassword?: string;
           masterLinkedCompanyIds?: string[];
         };
+
+        const existingId = (body?.id || '').trim();
+        const currentRegistry = await loadSaasRegistry(dataBaseDir);
+        const existingSummary = existingId ? currentRegistry.find((c) => c.id === existingId) : null;
+        const isPublicTrialSignup = !existingSummary && body?.status === 'bloqueado';
+
+        if (!session && !isPublicTrialSignup) {
+          res.status(403).json({
+            ok: false,
+            error: 'Acesso restrito exclusivamente ao usuário Master do SaaS.',
+          });
+          return;
+        }
 
         const name = (body?.name || '').trim();
         const cnpj = (body?.cnpj || '').trim();
