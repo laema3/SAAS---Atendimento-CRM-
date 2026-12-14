@@ -159,6 +159,9 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
     [activeCompany.id]
   );
 
+  const pollCallbacksRef = useRef({ logAudit, showToast, syncCompanyState });
+  pollCallbacksRef.current = { logAudit, showToast, syncCompanyState };
+
   const pollStatus = useCallback(async () => {
     try {
       const snapshot = await getWhatsAppStatus();
@@ -171,19 +174,19 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
           prev.status !== 'connected' &&
           snapshot.status === 'connected'
         ) {
-          showToast('WhatsApp pareado com sucesso via Baileys!', 'success');
-          logAudit(
+          pollCallbacksRef.current.showToast('WhatsApp pareado com sucesso via Baileys!', 'success');
+          pollCallbacksRef.current.logAudit(
             'Conectou sessão real do WhatsApp (Baileys)',
             snapshot.phoneNumber || 'WhatsApp Web'
           );
         }
         return snapshot;
       });
-      syncCompanyState(snapshot);
+      pollCallbacksRef.current.syncCompanyState(snapshot);
     } catch {
       setServerOffline(true);
     }
-  }, [hydrateMetaFormFromSnapshot, logAudit, showToast, syncCompanyState]);
+  }, [hydrateMetaFormFromSnapshot]);
 
   useEffect(() => {
     void pollStatus();

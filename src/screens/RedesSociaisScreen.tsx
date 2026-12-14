@@ -382,10 +382,23 @@ export const RedesSociaisScreen: React.FC = () => {
     if (metaStatus) setStatus(metaStatus);
   }, [metaStatus]);
 
+  const oauthCallbacksRef = useRef({
+    logAudit,
+    refreshMetaStatus,
+    showToast,
+  });
+  oauthCallbacksRef.current = {
+    logAudit,
+    refreshMetaStatus,
+    showToast,
+  };
+
   useEffect(() => {
     void refreshSaasCompanies();
     void loadSegments();
-  }, [refreshSaasCompanies]);
+    // Load once on mount; manual refresh button and mutations trigger updates explicitly
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -413,15 +426,21 @@ export const RedesSociaisScreen: React.FC = () => {
         stopMetaPolling();
         metaPopupRef.current = null;
         setLoading(false);
-        showToast('Instagram e Facebook conectados com sucesso!', 'success');
-        logAudit('Conectou canais Meta (Instagram/Facebook)', 'Meta Graph API');
-        void refreshMetaStatus();
+        oauthCallbacksRef.current.showToast(
+          'Instagram e Facebook conectados com sucesso!',
+          'success'
+        );
+        oauthCallbacksRef.current.logAudit(
+          'Conectou canais Meta (Instagram/Facebook)',
+          'Meta Graph API'
+        );
+        void oauthCallbacksRef.current.refreshMetaStatus();
         void load();
       } else if (event.data?.type === 'META_OAUTH_ERROR') {
         stopMetaPolling();
         metaPopupRef.current = null;
         setLoading(false);
-        showToast(
+        oauthCallbacksRef.current.showToast(
           typeof event.data?.error === 'string'
             ? event.data.error
             : 'Não foi possível concluir a autenticação com a Meta.',
@@ -437,7 +456,7 @@ export const RedesSociaisScreen: React.FC = () => {
       window.removeEventListener('message', handlePopupMessage);
       stopMetaPolling();
     };
-  }, [logAudit, refreshMetaStatus, showToast]);
+  }, []);
 
   const handleRefreshSaas = async () => {
     setRefreshingSaas(true);

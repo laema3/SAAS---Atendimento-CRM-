@@ -1,5 +1,6 @@
 import React, {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -1176,7 +1177,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     seenMetaIdsRef.current.clear();
   }, [activeCompany.id]);
 
-  const refreshSaasSegments = async (): Promise<void> => {
+  const refreshSaasSegments = useCallback(async (): Promise<void> => {
     try {
       const res = await fetch('/api/saas/segments', { cache: 'no-store' });
       if (!res.ok) return;
@@ -1190,37 +1191,41 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {
       // Ignore transient fetch error
     }
-  };
+  }, []);
 
-  const refreshSaasCompanies = async (tokenOverride?: string | null): Promise<void> => {
-    const token = tokenOverride !== undefined ? tokenOverride : saasAdminTokenRef.current;
-    if (!token) {
-      setSaasCompanies([]);
-      return;
-    }
-    try {
-      const res = await fetch('/api/saas/companies', {
-        cache: 'no-store',
-        headers: {
-          'X-Requested-With': 'LaemaCRM',
-          Authorization: `Bearer ${token}`,
-        },
-      });
-      if (!res.ok) {
+  const refreshSaasCompanies = useCallback(
+    async (tokenOverride?: string | null): Promise<void> => {
+      const token =
+        tokenOverride !== undefined ? tokenOverride : saasAdminTokenRef.current;
+      if (!token) {
         setSaasCompanies([]);
         return;
       }
-      const data = (await res.json()) as {
-        ok?: boolean;
-        companies?: SaasCompanySummary[];
-      };
-      if (Array.isArray(data.companies)) {
-        setSaasCompanies(data.companies);
+      try {
+        const res = await fetch('/api/saas/companies', {
+          cache: 'no-store',
+          headers: {
+            'X-Requested-With': 'LaemaCRM',
+            Authorization: `Bearer ${token}`,
+          },
+        });
+        if (!res.ok) {
+          setSaasCompanies([]);
+          return;
+        }
+        const data = (await res.json()) as {
+          ok?: boolean;
+          companies?: SaasCompanySummary[];
+        };
+        if (Array.isArray(data.companies)) {
+          setSaasCompanies(data.companies);
+        }
+      } catch {
+        // Ignore transient fetch error
       }
-    } catch {
-      // Ignore transient fetch error
-    }
-  };
+    },
+    []
+  );
 
   useEffect(() => {
     void refreshSaasSegments();
@@ -6141,7 +6146,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { ok: true };
   };
 
-  const refreshMetaStatus = async (): Promise<void> => {
+  const refreshMetaStatus = useCallback(async (): Promise<void> => {
     const comp = activeCompanyRef.current;
     if (!resolveCompanyFeatures(comp).socialChannels) {
       setMetaStatus(null);
@@ -6153,7 +6158,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {
       // Ignore transient refresh failure
     }
-  };
+  }, []);
 
   const exportBackupJson = (includeOperationalData = true) => {
     const comp = activeCompanyRef.current;
