@@ -1,9 +1,9 @@
 import {
-  AppointmentItem,
-  CompanyWorkspace,
+  type AppointmentItem,
+  type CompanyWorkspace,
   DEFAULT_SCHEDULING_CONFIG,
-  SchedulingConfig,
-} from '../types/crm';
+  type SchedulingConfig,
+} from '../types/crm.ts';
 
 export const NICHE_SERVICE_SUGGESTIONS: Record<string, string[]> = {
   clinica_estetica: [
