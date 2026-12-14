@@ -4638,7 +4638,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [activeCompany.id, isAuthenticated]);
 
   // Automatic inactivity closing:
-  // - Claimed chats auto-close after 10 min (or configured closing timeout) ONLY when the attendant sent the last message.
+  // - Never auto-close if there has not been at least one real human attendant message in this attendance cycle (unclaimed or bot/AI-only chats never auto-close).
+  // - Claimed chats auto-close after 10 min (or configured closing timeout) ONLY when a human attendant sent the last message.
   // - If the client sent the last message, never auto-close (wait for attendant reply).
   useEffect(() => {
     if (!isAuthenticated) return;

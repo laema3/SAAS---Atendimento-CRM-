@@ -1090,14 +1090,14 @@ export const ChatbotScreen: React.FC = () => {
               </select>
             </div>
             <p className="mt-2.5 text-xs text-slate-500">
-              Conversas assumidas por um atendente em que a última mensagem foi do atendente encerram automaticamente após{' '}
+              O encerramento automático só ocorre quando já houve pelo menos uma conversa com um atendente humano e a última mensagem foi enviada por esse atendente, após{' '}
               <strong className="text-slate-700">
                 {draft.noResponseAction === 'encerrar'
                   ? Math.max(1, Number(draft.noResponseMinutes) || 10)
                   : 10}{' '}
                 minutos
               </strong>{' '}
-              sem resposta do cliente. Se a última mensagem for do cliente, a conversa permanece aberta aguardando o atendente.
+              sem resposta do cliente. Atendimentos sem nenhuma interação de atendente (mesmo com resposta automática/IA) ou cuja última mensagem seja do cliente nunca são encerrados automaticamente.
             </p>
             {draft.noResponseAction === 'encerrar' && (
               <div className="mt-3 pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600">

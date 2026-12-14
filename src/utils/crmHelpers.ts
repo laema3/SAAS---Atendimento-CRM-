@@ -507,6 +507,60 @@ export function sliceMessagesSinceLastClosure<
   return boundaryIdx >= 0 ? messages.slice(boundaryIdx + 1) : messages;
 }
 
+const AUTOMATED_MESSAGE_ID_PREFIXES = [
+  'wa-ai-',
+  'wa-auto-',
+  'meta-ai-',
+  'meta-auto-',
+  'meta-bot-',
+  'fu-auto-',
+  'msg-autoclose-',
+  'msg-close-',
+];
+
+export function isHumanAttendantMessage(
+  msg: {
+    id?: string;
+    sender?: string;
+    senderName?: string;
+  },
+  aiAgentName?: string
+): boolean {
+  if (msg.sender !== 'agent') return false;
+  const id = (msg.id || '').toLowerCase();
+  if (AUTOMATED_MESSAGE_ID_PREFIXES.some((prefix) => id.startsWith(prefix))) {
+    return false;
+  }
+  const normalizedSender = (msg.senderName || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+  if (normalizedSender) {
+    if (
+      normalizedSender.startsWith('atendimento automatico') ||
+      normalizedSender.startsWith('follow-up automatico') ||
+      normalizedSender.startsWith('autoagendamento') ||
+      normalizedSender === 'agendamento online' ||
+      normalizedSender === 'assistente virtual ia' ||
+      normalizedSender === 'assistente virtual' ||
+      normalizedSender === 'bot' ||
+      normalizedSender === 'sistema'
+    ) {
+      return false;
+    }
+    const normalizedAiName = (aiAgentName || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .trim()
+      .toLowerCase();
+    if (normalizedAiName && normalizedSender === normalizedAiName) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function evaluateConversationAutoClose(
   conv: {
     id: string;
@@ -516,6 +570,8 @@ export function evaluateConversationAutoClose(
     messages: Array<{
       id: string;
       sender: string;
+      senderName?: string;
+      text?: string;
       timestamp: string;
       timestampMs?: number;
     }>;
@@ -528,6 +584,9 @@ export function evaluateConversationAutoClose(
   chatbot: {
     noResponseAction?: string;
     noResponseMinutes?: number;
+    aiAgent?: {
+      agentName?: string;
+    };
   },
   nowMs: number
 ): { shouldClose: boolean; waitMinsUsed: number; lastMsgId?: string } {
@@ -535,9 +594,9 @@ export function evaluateConversationAutoClose(
     return { shouldClose: false, waitMinsUsed: 0 };
   }
 
+  // Mandatory rule: never auto-close if no human attendant has assumed/engaged in the attendance
   const isClaimed = Boolean(conv.claimedByAssignee);
-  const isBotAutoCloseEnabled = chatbot.noResponseAction === 'encerrar';
-  if (!isClaimed && !isBotAutoCloseEnabled) {
+  if (!isClaimed) {
     return { shouldClose: false, waitMinsUsed: 0 };
   }
 
@@ -553,18 +612,28 @@ export function evaluateConversationAutoClose(
     return { shouldClose: false, waitMinsUsed: 0 };
   }
 
-  const nonSystemMsgs = conv.messages.filter((m) => m.sender !== 'system');
-  const lastNonSystem = nonSystemMsgs[nonSystemMsgs.length - 1];
-  if (!lastNonSystem || lastNonSystem.sender !== 'agent') {
+  // Evaluate only messages from the current attendance cycle (since last closure/reopen)
+  const currentCycleMsgs = sliceMessagesSinceLastClosure(conv.messages);
+  const nonSystemMsgs = currentCycleMsgs.filter((m) => m.sender !== 'system');
+  const aiAgentName = chatbot.aiAgent?.agentName;
+
+  // Mandatory rule: must have at least one real human attendant message in this attendance cycle
+  const hasHumanAttendantReply = nonSystemMsgs.some((m) =>
+    isHumanAttendantMessage(m, aiAgentName)
+  );
+  if (!hasHumanAttendantReply) {
     return { shouldClose: false, waitMinsUsed: 0 };
   }
 
+  // Existing rule: last non-system message must be from a human attendant (never close if client spoke last)
+  const lastNonSystem = nonSystemMsgs[nonSystemMsgs.length - 1];
+  if (!lastNonSystem || !isHumanAttendantMessage(lastNonSystem, aiAgentName)) {
+    return { shouldClose: false, waitMinsUsed: 0 };
+  }
+
+  const isBotAutoCloseEnabled = chatbot.noResponseAction === 'encerrar';
   const configuredWaitMins = Math.max(1, Number(chatbot.noResponseMinutes) || 10);
-  const waitMinsUsed = isClaimed
-    ? isBotAutoCloseEnabled
-      ? configuredWaitMins
-      : 10
-    : configuredWaitMins;
+  const waitMinsUsed = isBotAutoCloseEnabled ? configuredWaitMins : 10;
   const thresholdMs = waitMinsUsed * 60_000;
   const maxAgeGuardMs = 24 * 60 * 60 * 1000;
 
@@ -588,5 +657,6 @@ export function evaluateConversationAutoClose(
     lastMsgId: lastNonSystem.id,
   };
 }
+
 
 
