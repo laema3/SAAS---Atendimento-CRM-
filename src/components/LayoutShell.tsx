@@ -287,7 +287,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
   const visibleNavItems = useMemo(() => {
     return NAV_ITEMS.filter((item) => {
       if (item.id === 'redes_sociais') {
-        return activeCompany.id === 'laema' && isSuperAdmin;
+        return activeCompany.id === 'laema' && isSuperAdmin && activeUser.role === 'master';
       }
       return (
         isSectionEnabledForCompany(activeCompany, item.id) &&
@@ -397,20 +397,13 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             <span className="text-[10px] font-medium text-slate-400 leading-none">
               Empresa Ativa
             </span>
-            {isSuperAdmin ? (
+            {isSuperAdmin && activeUser.role === 'master' ? (
               <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-purple-100 text-[#6D28D9]">
                 SUPER ADMIN
               </span>
-            ) : isAdminOrMaster && accessibleLinkedCompanies.length > 1 ? (
-              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-bold bg-purple-100 text-[#6D28D9]">
-                <Lock className="w-2.5 h-2.5" />
-                {homeCompanyId && activeCompany.id !== homeCompanyId
-                  ? 'MÓDULO VINCULADO'
-                  : `${accessibleLinkedCompanies.length} MÓDULOS`}
-              </span>
             ) : null}
           </div>
-          {isSuperAdmin && saasCompanies.length > 1 ? (
+          {isSuperAdmin && activeUser.role === 'master' && saasCompanies.length > 1 ? (
             <select
               value={activeCompany.id}
               onChange={(e) => {
@@ -422,27 +415,6 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               {saasCompanies.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name} {c.status === 'bloqueado' ? '(Bloqueada)' : ''}
-                </option>
-              ))}
-            </select>
-          ) : isAdminOrMaster && accessibleLinkedCompanies.length > 1 ? (
-            <select
-              value={activeCompany.id}
-              onChange={(e) => {
-                const targetId = e.target.value;
-                if (!targetId || targetId === activeCompany.id) return;
-                const target = accessibleLinkedCompanies.find((c) => c.id === targetId);
-                if (!target) return;
-                setPendingModuleSwitchCompany(target);
-                setModuleSwitchPassword('');
-                setModuleSwitchError(null);
-              }}
-              className="w-full px-2 py-1.5 rounded-lg border border-purple-200 bg-white text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/20"
-              title="Alternar para outro módulo vinculado (exige senha)"
-            >
-              {accessibleLinkedCompanies.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.id === activeCompany.id ? c.name : `🔒 ${c.name}`}
                 </option>
               ))}
             </select>

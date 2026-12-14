@@ -1145,6 +1145,20 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [homeSession, setHomeSession] = useState<HomeModuleSession | null>(null);
   const [unlockedProtectedSections, setUnlockedProtectedSections] = useState<SectionId[]>([]);
   const [activeSectorId, setActiveSectorId] = useState<string>('');
+  const saasAdminTokenRef = useRef<string | null>(null);
+
+  const getSaasAdminHeaders = (includeJson = false): Record<string, string> => {
+    const headers: Record<string, string> = {
+      'X-Requested-With': 'LaemaCRM',
+    };
+    if (includeJson) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (saasAdminTokenRef.current) {
+      headers['Authorization'] = `Bearer ${saasAdminTokenRef.current}`;
+    }
+    return headers;
+  };
 
   // Keep WhatsApp and Meta API clients pointed at the currently active company's isolated instances
   useEffect(() => {
@@ -1171,10 +1185,24 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const refreshSaasCompanies = async (): Promise<void> => {
+  const refreshSaasCompanies = async (tokenOverride?: string | null): Promise<void> => {
+    const token = tokenOverride !== undefined ? tokenOverride : saasAdminTokenRef.current;
+    if (!token) {
+      setSaasCompanies([]);
+      return;
+    }
     try {
-      const res = await fetch('/api/saas/companies', { cache: 'no-store' });
-      if (!res.ok) return;
+      const res = await fetch('/api/saas/companies', {
+        cache: 'no-store',
+        headers: {
+          'X-Requested-With': 'LaemaCRM',
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!res.ok) {
+        setSaasCompanies([]);
+        return;
+      }
       const data = (await res.json()) as {
         ok?: boolean;
         companies?: SaasCompanySummary[];
@@ -1188,11 +1216,13 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   useEffect(() => {
-    void refreshSaasCompanies();
     void refreshSaasSegments();
   }, []);
 
   const switchActiveCompanyById = async (targetCompanyId: string): Promise<boolean> => {
+    if (!isSuperAdmin || !saasAdminTokenRef.current) {
+      return false;
+    }
     const cleanId = (targetCompanyId || 'laema').trim();
     try {
       setActiveWhatsAppCompanyId(cleanId);
@@ -1279,6 +1309,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     targetCompanyId: string,
     password: string
   ): Promise<{ ok: boolean; error?: string }> => {
+    if (!isSuperAdmin || !saasAdminTokenRef.current || activeUser.role !== 'master') {
+      return {
+        ok: false,
+        error: 'Apenas o usuário Master do SaaS pode alternar entre empresas.',
+      };
+    }
     const cleanTargetId = (targetCompanyId || '').trim();
     const cleanPassword = String(password || '');
     if (!cleanTargetId) {
@@ -1399,7 +1435,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (activeSection === 'redes_sociais' && resolvedId !== 'laema') {
         setActiveSectionState('painel');
       }
-      void refreshSaasCompanies();
+      if (isSuperAdmin && saasAdminTokenRef.current) {
+        void refreshSaasCompanies();
+      }
       void refreshSaasSegments();
       showToast(`Acesso autorizado ao módulo: ${targetWorkspace.name}`, 'success');
       return { ok: true };
@@ -1562,10 +1600,20 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             : [],
         });
         setUnlockedProtectedSections([]);
-        setIsSuperAdmin(Boolean(data.isSuperAdmin));
+        const nextIsSuperAdmin = Boolean(data.isSuperAdmin);
+        const nextToken =
+          nextIsSuperAdmin && typeof data.saasAdminToken === 'string'
+            ? data.saasAdminToken
+            : null;
+        saasAdminTokenRef.current = nextToken;
+        setIsSuperAdmin(nextIsSuperAdmin);
         setIsAuthenticated(true);
         setSelectedConversationId(targetWorkspace.conversations[0]?.id ?? null);
-        void refreshSaasCompanies();
+        if (nextIsSuperAdmin && nextToken) {
+          void refreshSaasCompanies(nextToken);
+        } else {
+          setSaasCompanies([]);
+        }
         void refreshSaasSegments();
         showToast(
           `Bem-vindo, ${loggedUser.name}! (${targetWorkspace.name})`,
@@ -1615,12 +1663,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             : [],
         });
         setUnlockedProtectedSections([]);
-        setIsSuperAdmin(
-          (activeCompany.id === 'laema' && found.role === 'master') ||
-            found.email.toLowerCase() === 'lazaro@laemasolucoes.com.br'
-        );
+        saasAdminTokenRef.current = null;
+        setIsSuperAdmin(false);
+        setSaasCompanies([]);
         setIsAuthenticated(true);
-        void refreshSaasCompanies();
         void refreshSaasSegments();
         showToast(`Bem-vindo, ${found.name}! (${activeCompany.name})`, 'success');
         return { ok: true, companyName: activeCompany.name };
@@ -1661,12 +1707,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             : [],
         });
         setUnlockedProtectedSections([]);
-        setIsSuperAdmin(
-          (activeCompany.id === 'laema' && found.role === 'master') ||
-            found.email.toLowerCase() === 'lazaro@laemasolucoes.com.br'
-        );
+        saasAdminTokenRef.current = null;
+        setIsSuperAdmin(false);
+        setSaasCompanies([]);
         setIsAuthenticated(true);
-        void refreshSaasCompanies();
         void refreshSaasSegments();
         showToast(`Bem-vindo, ${found.name}!`, 'success');
         return true;
@@ -1676,8 +1720,19 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const logout = () => {
+    const token = saasAdminTokenRef.current;
+    saasAdminTokenRef.current = null;
+    if (token) {
+      void fetch('/api/saas/logout', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      }).catch(() => {});
+    }
     setIsAuthenticated(false);
     setIsSuperAdmin(false);
+    setSaasCompanies([]);
     setHomeSession(null);
     setUnlockedProtectedSections([]);
     showToast('Sessão encerrada com sucesso.', 'info');
@@ -1703,10 +1758,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const res = await fetch('/api/saas/companies', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'LaemaCRM',
-        },
+        headers: getSaasAdminHeaders(true),
         body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
@@ -1745,10 +1797,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         `/api/saas/companies/${encodeURIComponent(companyId)}/status`,
         {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'LaemaCRM',
-          },
+          headers: getSaasAdminHeaders(true),
           body: JSON.stringify({ status: nextStatus }),
         }
       );
@@ -1774,10 +1823,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         `/api/saas/companies/${encodeURIComponent(companyId)}`,
         {
           method: 'DELETE',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'LaemaCRM',
-          },
+          headers: getSaasAdminHeaders(true),
         }
       );
       const data = await res.json().catch(() => ({}));
@@ -2958,28 +3004,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   }, [activeCompany.id, activeCompany.users, homeSession]);
 
+  // Only the SaaS Master (LAEMA master) can view or switch between SaaS companies.
+  // Users, admins, and masters of other companies strictly see only their own company.
   const accessibleLinkedCompanies = useMemo(() => {
-    if (isSuperAdmin) return saasCompanies;
-    const effectiveRole = homeSession?.role || activeUser?.role;
-    if (effectiveRole !== 'master' && effectiveRole !== 'administrativo') {
-      return [];
+    if (isSuperAdmin && activeUser?.role === 'master') {
+      return saasCompanies;
     }
-    const originId = homeSession?.homeCompanyId || activeCompany.id;
-    const rawLinked =
-      homeSession && activeCompany.id !== homeSession.homeCompanyId
-        ? homeSession.linkedCompanyIds
-        : activeUser?.linkedCompanyIds || [];
-    const allowedIds = new Set<string>([
-      originId,
-      ...rawLinked.filter((id) => Boolean(id) && id !== 'laema'),
-    ]);
-    return saasCompanies.filter(
-      (c) =>
-        allowedIds.has(c.id) &&
-        (c.id !== 'laema' || originId === 'laema') &&
-        c.status !== 'bloqueado'
-    );
-  }, [isSuperAdmin, saasCompanies, homeSession, activeUser, activeCompany.id]);
+    return [];
+  }, [isSuperAdmin, activeUser?.role, saasCompanies]);
 
   const userSectors = useMemo<Sector[]>(() => {
     const allSectors = activeCompany.sectors || [];
@@ -5303,6 +5335,23 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!target) return;
     setActiveUserIdState(userId);
     setUnlockedProtectedSections([]);
+
+    // Strictly restrict SaaS Super Admin visibility to LAEMA's Master user only.
+    // Switching to any normal user, admin, or any user of a client company revokes Super Admin UI access.
+    const nextIsSuperAdmin =
+      activeCompany.id === 'laema' &&
+      target.role === 'master' &&
+      Boolean(saasAdminTokenRef.current);
+    setIsSuperAdmin(nextIsSuperAdmin);
+    if (!nextIsSuperAdmin) {
+      setSaasCompanies([]);
+      if (activeSection === 'redes_sociais') {
+        setActiveSectionState('painel');
+      }
+    } else {
+      void refreshSaasCompanies();
+    }
+
     setHomeSession({
       homeCompanyId: activeCompany.id,
       userId: target.id,

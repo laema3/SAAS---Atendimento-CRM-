@@ -20,7 +20,7 @@ import { SetoresUsuariosScreen } from './screens/SetoresUsuariosScreen';
 import { isSectionEnabledForCompany } from './types/crm';
 
 const ActiveScreenRouter: React.FC = () => {
-  const { activeSection, activeCompany, isSuperAdmin } = useCrm();
+  const { activeSection, activeCompany, activeUser, isSuperAdmin } = useCrm();
 
   switch (activeSection) {
     case 'painel':
@@ -52,7 +52,7 @@ const ActiveScreenRouter: React.FC = () => {
         <PainelScreen />
       );
     case 'redes_sociais':
-      return activeCompany.id === 'laema' && isSuperAdmin ? (
+      return activeCompany.id === 'laema' && isSuperAdmin && activeUser.role === 'master' ? (
         <RedesSociaisScreen />
       ) : (
         <PainelScreen />

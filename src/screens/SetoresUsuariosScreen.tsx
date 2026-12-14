@@ -88,18 +88,19 @@ export const SetoresUsuariosScreen: React.FC = () => {
     }
     return true;
   });
-  const linkableCompanies = isLaemaCompany
-    ? saasCompanies.filter(
-        (c) =>
-          c.id !== activeCompany.id &&
-          (isSuperAdmin || c.id !== 'laema') &&
-          c.status !== 'bloqueado'
-      )
-    : [];
+  const linkableCompanies =
+    isLaemaCompany && isSuperAdmin && activeUser.role === 'master'
+      ? saasCompanies.filter(
+          (c) => c.id !== activeCompany.id && c.status !== 'bloqueado'
+        )
+      : [];
   const canAssignProtectedSections =
     uRole === 'master' || uRole === 'administrativo';
   const canAssignCompanyLinks =
-    isLaemaCompany && (uRole === 'master' || uRole === 'administrativo');
+    isLaemaCompany &&
+    isSuperAdmin &&
+    activeUser.role === 'master' &&
+    (uRole === 'master' || uRole === 'administrativo');
 
   // Dedicated Change Password Modal State
   const [passwordModalUser, setPasswordModalUser] = useState<TeamUser | null>(null);

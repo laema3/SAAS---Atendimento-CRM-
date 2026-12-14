@@ -76,6 +76,79 @@ const modulePassAttempts = new Map<string, { count: number; resetAt: number }>()
 const MODULE_PASS_WINDOW_MS = 5 * 60 * 1000;
 const MODULE_PASS_MAX_ATTEMPTS = 12;
 
+interface SuperAdminSessionEntry {
+  userId: string;
+  email: string;
+  expiresAt: number;
+}
+
+const SUPER_ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const MAX_SUPER_ADMIN_SESSIONS = 500;
+
+const globalSaasAuthStore = globalThis as typeof globalThis & {
+  __laemaSuperAdminSessions?: Map<string, SuperAdminSessionEntry>;
+};
+
+const superAdminSessions = (globalSaasAuthStore.__laemaSuperAdminSessions ??=
+  new Map<string, SuperAdminSessionEntry>());
+
+function issueSuperAdminToken(userId: string, email: string): string {
+  const now = Date.now();
+  for (const [key, entry] of superAdminSessions.entries()) {
+    if (entry.expiresAt <= now) superAdminSessions.delete(key);
+  }
+  while (superAdminSessions.size >= MAX_SUPER_ADMIN_SESSIONS) {
+    const oldest = superAdminSessions.keys().next().value;
+    if (!oldest) break;
+    superAdminSessions.delete(oldest);
+  }
+  const token = crypto.randomBytes(32).toString('hex');
+  superAdminSessions.set(token, {
+    userId,
+    email,
+    expiresAt: now + SUPER_ADMIN_SESSION_TTL_MS,
+  });
+  return token;
+}
+
+function extractBearerToken(req: Request): string | null {
+  const authHeader = req.get('authorization') || '';
+  if (!authHeader.toLowerCase().startsWith('bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  return token.length >= 32 ? token : null;
+}
+
+function verifySuperAdminSession(req: Request): SuperAdminSessionEntry | null {
+  const token = extractBearerToken(req);
+  if (!token) return null;
+  const entry = superAdminSessions.get(token);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    superAdminSessions.delete(token);
+    return null;
+  }
+  return entry;
+}
+
+function revokeSuperAdminSession(req: Request): void {
+  const token = extractBearerToken(req);
+  if (token) {
+    superAdminSessions.delete(token);
+  }
+}
+
+function requireSuperAdmin(req: Request, res: Response, next: NextFunction): void {
+  const session = verifySuperAdminSession(req);
+  if (!session) {
+    res.status(403).json({
+      ok: false,
+      error: 'Acesso restrito exclusivamente ao usuário Master do SaaS.',
+    });
+    return;
+  }
+  next();
+}
+
 function checkModulePassRateLimit(key: string): boolean {
   const now = Date.now();
   const entry = modulePassAttempts.get(key);
@@ -1174,8 +1247,8 @@ export function registerSaasRoutes(
     }
   };
 
-  // List all SaaS tenant companies enriched with live workspace & WhatsApp info
-  app.get('/api/saas/companies', async (_req: Request, res: Response) => {
+  // List all SaaS tenant companies enriched with live workspace & WhatsApp info (SaaS Master ONLY)
+  app.get('/api/saas/companies', requireSuperAdmin, async (_req: Request, res: Response) => {
     try {
       const [registry, segments] = await Promise.all([
         loadSaasRegistry(dataBaseDir),
@@ -1265,10 +1338,11 @@ export function registerSaasRoutes(
     }
   });
 
-  // Create or update a SaaS tenant company
+  // Create or update a SaaS tenant company (SaaS Master ONLY)
   app.post(
     '/api/saas/companies',
     requireSameOriginClient,
+    requireSuperAdmin,
     async (req: Request, res: Response) => {
       try {
         const body = req.body as {
@@ -1655,10 +1729,11 @@ export function registerSaasRoutes(
     }
   );
 
-  // Toggle or update tenant company status ('ativo' | 'bloqueado')
+  // Toggle or update tenant company status ('ativo' | 'bloqueado') (SaaS Master ONLY)
   app.post(
     '/api/saas/companies/:id/status',
     requireSameOriginClient,
+    requireSuperAdmin,
     async (req: Request, res: Response) => {
       try {
         const companyId = sanitizeCompanyId(req.params.id);
@@ -1709,10 +1784,11 @@ export function registerSaasRoutes(
     }
   );
 
-  // Delete a client company and clean up its isolated Baileys & DB keys
+  // Delete a client company and clean up its isolated Baileys & DB keys (SaaS Master ONLY)
   app.delete(
     '/api/saas/companies/:id',
     requireSameOriginClient,
+    requireSuperAdmin,
     async (req: Request, res: Response) => {
       try {
         const companyId = sanitizeCompanyId(req.params.id);
@@ -1831,6 +1907,9 @@ export function registerSaasRoutes(
 
           const effectiveWorkspace = (wsRec.workspace || seedWs) as Record<string, unknown>;
           const effectiveConfig = (wsRec.config || seedWs) as Record<string, unknown>;
+          const saasAdminToken = isSuperAdmin
+            ? issueSuperAdminToken(matchedUser.id, matchedUser.email)
+            : undefined;
 
           res.json({
             ok: true,
@@ -1838,6 +1917,7 @@ export function registerSaasRoutes(
             companySummary: compSummary,
             user: matchedUser,
             isSuperAdmin,
+            ...(saasAdminToken ? { saasAdminToken } : {}),
             workspace: effectiveWorkspace,
             config: effectiveConfig,
             updatedAt: wsRec.updatedAt,
@@ -1869,6 +1949,16 @@ export function registerSaasRoutes(
       });
     }
   });
+
+  // Revoke in-memory SaaS Super Admin session token on logout
+  app.post(
+    '/api/saas/logout',
+    requireSameOriginClient,
+    (req: Request, res: Response) => {
+      revokeSuperAdminSession(req);
+      res.json({ ok: true });
+    }
+  );
 
   // Verify Admin/Master password before unlocking a password-protected menu module
   app.post(
@@ -2171,33 +2261,10 @@ export function registerSaasRoutes(
           return;
         }
 
-        if (
-          targetCompanyId === DEFAULT_COMPANY_ID &&
-          !isSuperAdmin &&
-          homeCompanyId !== DEFAULT_COMPANY_ID
-        ) {
+        if (!isSuperAdmin && targetCompanyId !== homeCompanyId) {
           res.status(403).json({
             ok: false,
-            error: 'Acesso ao painel principal da plataforma é restrito ao Super Admin.',
-          });
-          return;
-        }
-
-        const allowedLinkedIds = Array.isArray(homeUser.linkedCompanyIds)
-          ? homeUser.linkedCompanyIds.filter(
-              (cid) => cid && (isSuperAdmin || cid !== DEFAULT_COMPANY_ID)
-            )
-          : [];
-        const isAllowedTarget =
-          isSuperAdmin ||
-          targetCompanyId === homeCompanyId ||
-          allowedLinkedIds.includes(targetCompanyId);
-
-        if (!isAllowedTarget) {
-          res.status(403).json({
-            ok: false,
-            error:
-              'Este usuário não está vinculado ao módulo selecionado. Realize a vinculação no cadastro do usuário.',
+            error: 'Apenas o usuário Master do SaaS pode acessar outras empresas.',
           });
           return;
         }
@@ -2235,7 +2302,10 @@ export function registerSaasRoutes(
             initials: homeUser.initials,
             avatarBg: homeUser.avatarBg,
             allowedSections: homeUser.allowedSections,
-            linkedCompanyIds: allowedLinkedIds,
+            linkedCompanyIds:
+              isSuperAdmin && Array.isArray(homeUser.linkedCompanyIds)
+                ? homeUser.linkedCompanyIds
+                : [],
             passwordProtectedSections: homeUser.passwordProtectedSections || [],
           },
         });

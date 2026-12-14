@@ -14,7 +14,7 @@ import { useCrm } from '../context/CrmContext';
 
 export const LoginScreen: React.FC = () => {
   const { smartLogin } = useCrm();
-  const [email, setEmail] = useState('lazaro@laemasolucoes.com.br');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
