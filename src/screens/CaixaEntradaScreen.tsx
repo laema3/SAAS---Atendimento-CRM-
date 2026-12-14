@@ -6,6 +6,8 @@ import {
   Check,
   CheckCheck,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   ExternalLink,
@@ -218,6 +220,46 @@ export const CaixaEntradaScreen: React.FC = () => {
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
   const [lightboxVideo, setLightboxVideo] = useState<{ url: string; title?: string } | null>(null);
   const currentAudioRef = useRef<HTMLAudioElement | null>(null);
+  const headerActionsScrollRef = useRef<HTMLDivElement | null>(null);
+  const [headerActionsScrollState, setHeaderActionsScrollState] = useState({
+    canLeft: false,
+    canRight: false,
+  });
+
+  const syncHeaderActionsScroll = () => {
+    const el = headerActionsScrollRef.current;
+    if (!el) return;
+    const canLeft = el.scrollLeft > 4;
+    const canRight = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+    setHeaderActionsScrollState((prev) =>
+      prev.canLeft === canLeft && prev.canRight === canRight
+        ? prev
+        : { canLeft, canRight }
+    );
+  };
+
+  const scrollHeaderActionsBy = (deltaX: number) => {
+    const el = headerActionsScrollRef.current;
+    if (!el) return;
+    el.scrollBy({ left: deltaX, behavior: 'smooth' });
+  };
+
+  useEffect(() => {
+    syncHeaderActionsScroll();
+    const el = headerActionsScrollRef.current;
+    if (!el) return;
+    const onResize = () => syncHeaderActionsScroll();
+    window.addEventListener('resize', onResize);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => syncHeaderActionsScroll());
+      ro.observe(el);
+    }
+    return () => {
+      window.removeEventListener('resize', onResize);
+      if (ro) ro.disconnect();
+    };
+  }, [selectedConversationId, mobileView]);
 
   const handleTogglePlayAudio = (msgId: string, mediaUrl?: string) => {
     if (playingMediaId === msgId) {
@@ -2594,7 +2636,7 @@ export const CaixaEntradaScreen: React.FC = () => {
         <section
           className={`${
             mobileView === 'chat' ? 'flex' : 'hidden'
-          } md:flex flex-col flex-1 min-w-0 bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden`}
+          } md:flex flex-col flex-1 min-w-0 max-w-full bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden`}
         >
           {!activeConversation || !activeContact ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-slate-500">
@@ -2611,8 +2653,8 @@ export const CaixaEntradaScreen: React.FC = () => {
           ) : (
             <>
               {/* Chat Header matching Screenshot */}
-              <div className="bg-white border-b border-slate-100 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-                <div className="flex items-center gap-3 min-w-[200px] flex-1">
+              <div className="bg-white border-b border-slate-100 px-3 sm:px-4 py-2.5 sm:py-3 flex flex-col lg:flex-row lg:flex-wrap lg:items-center justify-between gap-2.5 shrink-0 min-w-0">
+                <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 w-full lg:w-auto lg:min-w-[200px] lg:flex-1">
                   <button
                     type="button"
                     onClick={() => setMobileView('list')}
@@ -2706,7 +2748,22 @@ export const CaixaEntradaScreen: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+                <div className="flex items-center gap-1.5 w-full lg:w-auto min-w-0 max-w-full">
+                  <button
+                    type="button"
+                    disabled={!headerActionsScrollState.canLeft}
+                    onClick={() => scrollHeaderActionsBy(-180)}
+                    className="lg:hidden w-7 h-7 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 flex items-center justify-center shrink-0 disabled:opacity-30 transition-colors"
+                    title="Ver opções anteriores"
+                    aria-label="Ver opções anteriores"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <div
+                    ref={headerActionsScrollRef}
+                    onScroll={syncHeaderActionsScroll}
+                    className="flex flex-nowrap lg:flex-wrap items-center justify-start lg:justify-end gap-1.5 flex-1 min-w-0 max-w-full overflow-x-auto lg:overflow-visible py-0.5 lg:py-0 touch-pan-x kanban-header-scroll-hidden"
+                  >
                     {canManageTagsAndAi && activeCompany.chatbot.aiAgent?.enabled && activeConversation.status !== 'finalizada' && (
                       <button
                         type="button"
@@ -2747,7 +2804,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                             'info'
                           );
                         }}
-                        className={`border px-2.5 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                        className={`shrink-0 border px-2.5 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
                           activeConversation.aiTriageStatus === 'ativo' || !activeConversation.aiTriageStatus
                             ? 'border-violet-300 bg-violet-50 hover:bg-violet-100 text-violet-900'
                             : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
@@ -2767,7 +2824,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                     <button
                       type="button"
                       onClick={handleClaimConversation}
-                      className={`border px-2.5 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                      className={`shrink-0 border px-2.5 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
                         isConversationClaimedByMe
                           ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
                           : 'border-emerald-300 bg-[#DCFCE7] hover:bg-emerald-200 text-emerald-900'
@@ -2780,7 +2837,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                     <button
                       type="button"
                       onClick={handleOpenCallModal}
-                      className="border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 px-2.5 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5"
+                      className="shrink-0 border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 px-2.5 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5"
                       title="Fazer ligação telefônica para o contato"
                     >
                       <Phone className="w-3.5 h-3.5 text-sky-600" />
@@ -2800,7 +2857,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                         }
                       }}
                       disabled={aiSummaryLoading}
-                      className={`border px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                      className={`shrink-0 border px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
                         aiSummaryPanelOpen || activeConversation.aiSummary
                           ? 'border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900'
                           : 'border-slate-200 bg-white hover:bg-indigo-50 hover:border-indigo-200 text-slate-700'
@@ -2824,7 +2881,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                         setTransferOpen(false);
                         setAiSummaryPanelOpen(false);
                       }}
-                      className={`border px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                      className={`shrink-0 border px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
                         headerTagsOpen || activeContact.tags.length > 0
                           ? 'border-purple-300 bg-purple-50 hover:bg-purple-100 text-purple-900'
                           : 'border-slate-200 bg-white hover:bg-purple-50 hover:border-purple-200 text-slate-700'
@@ -2839,51 +2896,62 @@ export const CaixaEntradaScreen: React.FC = () => {
                         </span>
                       )}
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTransferOpen((v) => !v);
+                        setHeaderTagsOpen(false);
+                        setAiSummaryPanelOpen(false);
+                      }}
+                      className="shrink-0 border border-amber-300 bg-[#FFFBEB] hover:bg-amber-100/70 text-amber-900 px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap"
+                    >
+                      Transferir conversa
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleToggleFinish}
+                      className="shrink-0 border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap"
+                    >
+                      {activeConversation.status === 'finalizada'
+                        ? 'Reabrir'
+                        : 'Finalizar'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleContactDetails()}
+                      className={`shrink-0 border px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                        showContactDetails
+                          ? 'border-slate-300 bg-slate-100 hover:bg-slate-200/80 text-slate-800'
+                          : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+                      }`}
+                      title={
+                        showContactDetails
+                          ? 'Esconder painel Dados do contato'
+                          : 'Mostrar painel Dados do contato'
+                      }
+                      aria-label={
+                        showContactDetails
+                          ? 'Esconder dados do contato'
+                          : 'Mostrar dados do contato'
+                      }
+                    >
+                      {showContactDetails ? (
+                        <PanelRightClose className="w-3.5 h-3.5 text-slate-600" />
+                      ) : (
+                        <PanelRightOpen className="w-3.5 h-3.5 text-slate-600" />
+                      )}
+                      <span>Dados</span>
+                    </button>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      setTransferOpen((v) => !v);
-                      setHeaderTagsOpen(false);
-                      setAiSummaryPanelOpen(false);
-                    }}
-                    className="border border-amber-300 bg-[#FFFBEB] hover:bg-amber-100/70 text-amber-900 px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap"
+                    disabled={!headerActionsScrollState.canRight}
+                    onClick={() => scrollHeaderActionsBy(180)}
+                    className="lg:hidden w-7 h-7 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 flex items-center justify-center shrink-0 disabled:opacity-30 transition-colors"
+                    title="Ver mais opções"
+                    aria-label="Ver mais opções"
                   >
-                    Transferir conversa
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleToggleFinish}
-                    className="border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap"
-                  >
-                    {activeConversation.status === 'finalizada'
-                      ? 'Reabrir'
-                      : 'Finalizar'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => toggleContactDetails()}
-                    className={`border px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1.5 ${
-                      showContactDetails
-                        ? 'border-slate-300 bg-slate-100 hover:bg-slate-200/80 text-slate-800'
-                        : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
-                    }`}
-                    title={
-                      showContactDetails
-                        ? 'Esconder painel Dados do contato'
-                        : 'Mostrar painel Dados do contato'
-                    }
-                    aria-label={
-                      showContactDetails
-                        ? 'Esconder dados do contato'
-                        : 'Mostrar dados do contato'
-                    }
-                  >
-                    {showContactDetails ? (
-                      <PanelRightClose className="w-3.5 h-3.5 text-slate-600" />
-                    ) : (
-                      <PanelRightOpen className="w-3.5 h-3.5 text-slate-600" />
-                    )}
-                    <span className="hidden sm:inline">Dados</span>
+                    <ChevronRight className="w-4 h-4" />
                   </button>
                 </div>
               </div>
