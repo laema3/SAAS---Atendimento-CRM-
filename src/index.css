@@ -68,3 +68,13 @@
 .kanban-scrollbar::-webkit-scrollbar-thumb:hover {
   background: #6d28d9;
 }
+
+/* Hide duplicate scrollbar on sticky Kanban header row while keeping native horizontal scroll sync */
+.kanban-header-scroll-hidden {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.kanban-header-scroll-hidden::-webkit-scrollbar {
+  display: none;
+}
+

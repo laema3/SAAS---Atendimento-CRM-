@@ -60,6 +60,7 @@ export const FunilVendasScreen: React.FC = () => {
 
   // Horizontal Kanban cursor / scrollbar state
   const kanbanScrollRef = useRef<HTMLDivElement>(null);
+  const kanbanHeaderScrollRef = useRef<HTMLDivElement>(null);
   const kanbanTrackRef = useRef<HTMLDivElement>(null);
   const draggingThumbRef = useRef<{
     pointerId: number;
@@ -108,6 +109,10 @@ export const FunilVendasScreen: React.FC = () => {
   const syncKanbanScrollMetrics = () => {
     const el = kanbanScrollRef.current;
     if (!el) return;
+    const header = kanbanHeaderScrollRef.current;
+    if (header && Math.abs(header.scrollLeft - el.scrollLeft) > 0.5) {
+      header.scrollLeft = el.scrollLeft;
+    }
     const { scrollLeft, scrollWidth, clientWidth } = el;
     const maxScrollLeft = Math.max(0, scrollWidth - clientWidth);
     if (maxScrollLeft <= 2) {
@@ -129,6 +134,24 @@ export const FunilVendasScreen: React.FC = () => {
       thumbWidthPct,
       thumbLeftPct,
     });
+  };
+
+  const handleBoardScroll = () => {
+    const board = kanbanScrollRef.current;
+    const header = kanbanHeaderScrollRef.current;
+    if (board && header && Math.abs(header.scrollLeft - board.scrollLeft) > 0.5) {
+      header.scrollLeft = board.scrollLeft;
+    }
+    syncKanbanScrollMetrics();
+  };
+
+  const handleHeaderScroll = () => {
+    const board = kanbanScrollRef.current;
+    const header = kanbanHeaderScrollRef.current;
+    if (board && header && Math.abs(board.scrollLeft - header.scrollLeft) > 0.5) {
+      board.scrollLeft = header.scrollLeft;
+    }
+    syncKanbanScrollMetrics();
   };
 
   useEffect(() => {
@@ -157,13 +180,16 @@ export const FunilVendasScreen: React.FC = () => {
   const handleTrackPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const track = kanbanTrackRef.current;
     const board = kanbanScrollRef.current;
+    const header = kanbanHeaderScrollRef.current;
     if (!track || !board || scrollMetrics.maxScrollLeft <= 0) return;
     const rect = track.getBoundingClientRect();
     const thumbPx = (scrollMetrics.thumbWidthPct / 100) * rect.width;
     const usablePx = Math.max(1, rect.width - thumbPx);
     const clickOffset = e.clientX - rect.left - thumbPx / 2;
     const ratio = Math.max(0, Math.min(1, clickOffset / usablePx));
-    board.scrollLeft = ratio * scrollMetrics.maxScrollLeft;
+    const targetLeft = ratio * scrollMetrics.maxScrollLeft;
+    board.scrollLeft = targetLeft;
+    if (header) header.scrollLeft = targetLeft;
     syncKanbanScrollMetrics();
   };
 
@@ -184,14 +210,21 @@ export const FunilVendasScreen: React.FC = () => {
     const drag = draggingThumbRef.current;
     const track = kanbanTrackRef.current;
     const board = kanbanScrollRef.current;
+    const header = kanbanHeaderScrollRef.current;
     if (!drag || !track || !board || scrollMetrics.maxScrollLeft <= 0) return;
     const rect = track.getBoundingClientRect();
     const thumbPx = (scrollMetrics.thumbWidthPct / 100) * rect.width;
     const usablePx = Math.max(1, rect.width - thumbPx);
     const deltaPx = e.clientX - drag.startClientX;
-    const nextScrollLeft =
-      drag.startScrollLeft + (deltaPx / usablePx) * scrollMetrics.maxScrollLeft;
-    board.scrollLeft = Math.max(0, Math.min(scrollMetrics.maxScrollLeft, nextScrollLeft));
+    const nextScrollLeft = Math.max(
+      0,
+      Math.min(
+        scrollMetrics.maxScrollLeft,
+        drag.startScrollLeft + (deltaPx / usablePx) * scrollMetrics.maxScrollLeft
+      )
+    );
+    board.scrollLeft = nextScrollLeft;
+    if (header) header.scrollLeft = nextScrollLeft;
     syncKanbanScrollMetrics();
   };
 
@@ -624,6 +657,18 @@ export const FunilVendasScreen: React.FC = () => {
     .filter((d) => d.stageId !== 'perdido')
     .reduce((acc, d) => acc + d.value, 0);
 
+  const columnsWithDeals = useMemo(() => {
+    return activeCompany.funnelColumns.map((col, colIndex) => {
+      const colDeals = visibleDeals.filter(
+        (d) =>
+          d.stageId === col.id ||
+          (colIndex === 0 && !validStageIds.has(d.stageId))
+      );
+      const colTotal = colDeals.reduce((s, d) => s + d.value, 0);
+      return { col, colIndex, colDeals, colTotal };
+    });
+  }, [activeCompany.funnelColumns, visibleDeals, validStageIds]);
+
   return (
     <div className="p-4 lg:p-6 max-w-[1600px] mx-auto space-y-4">
       {/* Header */}
@@ -1013,192 +1058,230 @@ export const FunilVendasScreen: React.FC = () => {
         )}
       </div>
 
-      {/* Barra de rolagem horizontal fixa (cursor) quando há mais abas do que cabem na tela */}
-      {scrollMetrics.maxScrollLeft > 2 && (
-        <div className="sticky top-2 z-20 bg-white/95 backdrop-blur-sm border border-slate-200 rounded-xl px-3 py-2 shadow-xs flex items-center gap-2.5 select-none">
-          <button
-            type="button"
-            disabled={scrollMetrics.scrollLeft <= 2}
-            onClick={() => scrollKanbanBy(-311)}
-            className="w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center shrink-0 disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
-            title="Rolar abas para a esquerda"
-            aria-label="Rolar abas para a esquerda"
-          >
-            <ChevronLeft className="w-4 h-4" />
-          </button>
+      {/* Kanban com menu fixo de títulos das abas + barra de rolagem horizontal */}
+      <div>
+        {/* Menu Fixo no topo ao rolar a página */}
+        <div className="sticky top-0 z-20 bg-[#F8F9FB]/95 backdrop-blur-sm pt-2 pb-2 space-y-2 border-b border-slate-200/80 shadow-[0_6px_14px_-10px_rgba(15,23,42,0.22)]">
+          {/* Barra de rolagem horizontal (cursor) quando há mais abas do que cabem na tela */}
+          {scrollMetrics.maxScrollLeft > 2 && (
+            <div className="bg-white border border-slate-200 rounded-xl px-3 py-2 shadow-2xs flex items-center gap-2.5 select-none">
+              <button
+                type="button"
+                disabled={scrollMetrics.scrollLeft <= 2}
+                onClick={() => scrollKanbanBy(-311)}
+                className="w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center shrink-0 disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+                title="Rolar abas para a esquerda"
+                aria-label="Rolar abas para a esquerda"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
 
-          <div
-            ref={kanbanTrackRef}
-            onPointerDown={handleTrackPointerDown}
-            role="scrollbar"
-            aria-orientation="horizontal"
-            aria-label="Barra de rolagem horizontal das abas do Kanban"
-            aria-valuemin={0}
-            aria-valuemax={Math.round(scrollMetrics.maxScrollLeft)}
-            aria-valuenow={Math.round(scrollMetrics.scrollLeft)}
-            className="relative flex-1 h-4 flex items-center cursor-pointer"
-          >
-            <div className="w-full h-2.5 rounded-full bg-slate-200/90 overflow-hidden relative">
               <div
-                onPointerDown={handleThumbPointerDown}
-                onPointerMove={handleThumbPointerMove}
-                onPointerUp={handleThumbPointerUp}
-                onPointerCancel={handleThumbPointerUp}
-                style={{
-                  width: `${scrollMetrics.thumbWidthPct}%`,
-                  left: `${scrollMetrics.thumbLeftPct}%`,
-                }}
-                className={`absolute top-0 bottom-0 rounded-full transition-colors ${
-                  isDraggingThumb
-                    ? 'bg-[#5B21B6] cursor-grabbing'
-                    : 'bg-[#6D28D9] hover:bg-[#5B21B6] cursor-grab'
-                }`}
-                title="Arraste para rolar as abas do Kanban"
-              />
+                ref={kanbanTrackRef}
+                onPointerDown={handleTrackPointerDown}
+                role="scrollbar"
+                aria-orientation="horizontal"
+                aria-label="Barra de rolagem horizontal das abas do Kanban"
+                aria-valuemin={0}
+                aria-valuemax={Math.round(scrollMetrics.maxScrollLeft)}
+                aria-valuenow={Math.round(scrollMetrics.scrollLeft)}
+                className="relative flex-1 h-4 flex items-center cursor-pointer"
+              >
+                <div className="w-full h-2.5 rounded-full bg-slate-200/90 overflow-hidden relative">
+                  <div
+                    onPointerDown={handleThumbPointerDown}
+                    onPointerMove={handleThumbPointerMove}
+                    onPointerUp={handleThumbPointerUp}
+                    onPointerCancel={handleThumbPointerUp}
+                    style={{
+                      width: `${scrollMetrics.thumbWidthPct}%`,
+                      left: `${scrollMetrics.thumbLeftPct}%`,
+                    }}
+                    className={`absolute top-0 bottom-0 rounded-full transition-colors ${
+                      isDraggingThumb
+                        ? 'bg-[#5B21B6] cursor-grabbing'
+                        : 'bg-[#6D28D9] hover:bg-[#5B21B6] cursor-grab'
+                    }`}
+                    title="Arraste para rolar as abas do Kanban"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={scrollMetrics.scrollLeft >= scrollMetrics.maxScrollLeft - 2}
+                onClick={() => scrollKanbanBy(311)}
+                className="w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center shrink-0 disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+                title="Rolar abas para a direita"
+                aria-label="Rolar abas para a direita"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+
+              <span className="hidden sm:inline text-[11px] font-medium text-slate-500 whitespace-nowrap tabular-nums">
+                {activeCompany.funnelColumns.length} abas
+              </span>
             </div>
-          </div>
+          )}
 
-          <button
-            type="button"
-            disabled={scrollMetrics.scrollLeft >= scrollMetrics.maxScrollLeft - 2}
-            onClick={() => scrollKanbanBy(311)}
-            className="w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center shrink-0 disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
-            title="Rolar abas para a direita"
-            aria-label="Rolar abas para a direita"
+          {/* Cabeçalhos fixos das abas (sincronizados horizontalmente com as colunas abaixo) */}
+          <div
+            ref={kanbanHeaderScrollRef}
+            onScroll={handleHeaderScroll}
+            className="flex gap-4 overflow-x-auto items-stretch kanban-header-scroll-hidden"
           >
-            <ChevronRight className="w-4 h-4" />
-          </button>
-
-          <span className="hidden sm:inline text-[11px] font-medium text-slate-500 whitespace-nowrap tabular-nums">
-            {activeCompany.funnelColumns.length} abas
-          </span>
-        </div>
-      )}
-
-      {/* Kanban Board */}
-      <div
-        ref={kanbanScrollRef}
-        onScroll={syncKanbanScrollMetrics}
-        className="flex gap-4 overflow-x-auto pb-4 items-start kanban-scrollbar"
-      >
-        {activeCompany.funnelColumns.map((col, colIndex) => {
-          const colDeals = visibleDeals.filter(
-            (d) =>
-              d.stageId === col.id ||
-              (colIndex === 0 && !validStageIds.has(d.stageId))
-          );
-          const colTotal = colDeals.reduce((s, d) => s + d.value, 0);
-          const isDropTarget = dragOverColId === col.id;
-
-          return (
-            <div
-              key={col.id}
-              onDragOver={(e) => {
-                if (!isMaster) return;
-                e.preventDefault();
-                setDragOverColId(col.id);
-              }}
-              onDragLeave={() => {
-                if (!isMaster) return;
-                setDragOverColId(null);
-              }}
-              onDrop={(e) => {
-                if (!isMaster) return;
-                e.preventDefault();
-                setDragOverColId(null);
-                if (draggedDealId) {
-                  moveDealToStage(draggedDealId, col.id);
-                  setDraggedDealId(null);
-                }
-              }}
-              className={`w-[295px] shrink-0 rounded-[12px] border transition-colors flex flex-col ${
-                isDropTarget
-                  ? 'bg-purple-50/70 border-[#6D28D9]'
-                  : 'bg-slate-100/80 border-slate-200/80'
-              }`}
-            >
-              {/* Column Top Bar */}
-              <div
-                className="h-1.5 rounded-t-[12px]"
-                style={{ backgroundColor: col.color || '#6D28D9' }}
-              />
-              <div className="px-3.5 py-3 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                  <span
-                    className="w-2.5 h-2.5 rounded-full shrink-0"
+            {columnsWithDeals.map(({ col, colIndex, colDeals, colTotal }) => {
+              const isDropTarget = dragOverColId === col.id;
+              return (
+                <div
+                  key={`header-${col.id}`}
+                  onDragOver={(e) => {
+                    if (!isMaster) return;
+                    e.preventDefault();
+                    setDragOverColId(col.id);
+                  }}
+                  onDragLeave={() => {
+                    if (!isMaster) return;
+                    setDragOverColId(null);
+                  }}
+                  onDrop={(e) => {
+                    if (!isMaster) return;
+                    e.preventDefault();
+                    setDragOverColId(null);
+                    if (draggedDealId) {
+                      moveDealToStage(draggedDealId, col.id);
+                      setDraggedDealId(null);
+                    }
+                  }}
+                  className={`w-[295px] shrink-0 rounded-[12px] border overflow-hidden transition-colors flex flex-col shadow-xs ${
+                    isDropTarget
+                      ? 'bg-purple-50 border-[#6D28D9]'
+                      : 'bg-white border-slate-200/90'
+                  }`}
+                >
+                  {/* Faixa de cor ampliada no topo da aba */}
+                  <div
+                    className="h-3.5 w-full shrink-0"
                     style={{ backgroundColor: col.color || '#6D28D9' }}
                   />
-                  <span className="font-display font-bold text-sm text-slate-900 truncate">
-                    {col.title}
-                  </span>
+                  <div className="px-3.5 pt-2.5 pb-1.5 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <span
+                        className="w-3.5 h-3.5 rounded-full shrink-0 ring-2 ring-slate-100"
+                        style={{ backgroundColor: col.color || '#6D28D9' }}
+                      />
+                      <span className="font-display font-bold text-sm text-slate-900 truncate">
+                        {col.title}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {isMaster && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={colIndex === 0}
+                            onClick={() => handleMoveColumn(colIndex, -1)}
+                            className="p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded disabled:opacity-30 transition-colors"
+                            title="Mover aba para a esquerda"
+                          >
+                            <ArrowLeft className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={colIndex === activeCompany.funnelColumns.length - 1}
+                            onClick={() => handleMoveColumn(colIndex, 1)}
+                            className="p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded disabled:opacity-30 transition-colors"
+                            title="Mover aba para a direita"
+                          >
+                            <ArrowRight className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditCol(col)}
+                            className="p-1 text-slate-400 hover:text-[#6D28D9] hover:bg-slate-100 rounded transition-colors"
+                            title="Editar nome e cor da aba"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeletingCol(col)}
+                            className="p-1 text-slate-400 hover:text-rose-600 hover:bg-slate-100 rounded transition-colors"
+                            title="Excluir aba"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
+                      <span className="text-xs font-bold px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200 text-slate-800 tabular-nums ml-0.5">
+                        {colDeals.length}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="px-3.5 pb-2.5 flex items-center justify-between gap-2 text-[11px] font-medium text-slate-500 tabular-nums mt-auto">
+                    <span>{formatBRL(colTotal)}</span>
+                    {isSubjectSpecificColumn(col) && (
+                      <span
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-50 text-[#6D28D9] border border-purple-200 text-[10px] font-semibold truncate max-w-[165px]"
+                        title={
+                          col.keywords && col.keywords.length > 0
+                            ? `Transferência automática por assunto: ${col.keywords.join(', ')}`
+                            : `Transferência automática quando o assunto citar "${col.title}"`
+                        }
+                      >
+                        <Sparkles className="w-2.5 h-2.5 shrink-0" />
+                        {col.keywords && col.keywords.length > 0
+                          ? col.keywords.slice(0, 2).join(', ')
+                          : `Assunto: ${col.title}`}
+                      </span>
+                    )}
+                  </div>
                 </div>
+              );
+            })}
+          </div>
+        </div>
 
-                <div className="flex items-center gap-1 shrink-0">
-                  {isMaster && (
-                    <>
-                      <button
-                        type="button"
-                        disabled={colIndex === 0}
-                        onClick={() => handleMoveColumn(colIndex, -1)}
-                        className="p-1 text-slate-400 hover:text-slate-700 hover:bg-white rounded disabled:opacity-30 transition-colors"
-                        title="Mover aba para a esquerda"
-                      >
-                        <ArrowLeft className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={colIndex === activeCompany.funnelColumns.length - 1}
-                        onClick={() => handleMoveColumn(colIndex, 1)}
-                        className="p-1 text-slate-400 hover:text-slate-700 hover:bg-white rounded disabled:opacity-30 transition-colors"
-                        title="Mover aba para a direita"
-                      >
-                        <ArrowRight className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleOpenEditCol(col)}
-                        className="p-1 text-slate-400 hover:text-[#6D28D9] hover:bg-white rounded transition-colors"
-                        title="Editar nome e cor da aba"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDeletingCol(col)}
-                        className="p-1 text-slate-400 hover:text-rose-600 hover:bg-white rounded transition-colors"
-                        title="Excluir aba"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </>
-                  )}
-                  <span className="text-xs font-bold px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-700 tabular-nums ml-0.5">
-                    {colDeals.length}
-                  </span>
-                </div>
-              </div>
+        {/* Kanban Board (Cards das colunas) */}
+        <div
+          ref={kanbanScrollRef}
+          onScroll={handleBoardScroll}
+          className="flex gap-4 overflow-x-auto pt-2.5 pb-4 items-start kanban-scrollbar"
+        >
+          {columnsWithDeals.map(({ col, colIndex, colDeals }) => {
+            const isDropTarget = dragOverColId === col.id;
 
-              <div className="px-3.5 pb-2 flex items-center justify-between gap-2 text-[11px] font-medium text-slate-500 tabular-nums">
-                <span>{formatBRL(colTotal)}</span>
-                {isSubjectSpecificColumn(col) && (
-                  <span
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-50 text-[#6D28D9] border border-purple-200 text-[10px] font-semibold truncate max-w-[165px]"
-                    title={
-                      col.keywords && col.keywords.length > 0
-                        ? `Transferência automática por assunto: ${col.keywords.join(', ')}`
-                        : `Transferência automática quando o assunto citar "${col.title}"`
-                    }
-                  >
-                    <Sparkles className="w-2.5 h-2.5 shrink-0" />
-                    {col.keywords && col.keywords.length > 0
-                      ? col.keywords.slice(0, 2).join(', ')
-                      : `Assunto: ${col.title}`}
-                  </span>
-                )}
-              </div>
-
-              {/* Cards */}
-              <div className="px-2.5 pb-3 space-y-2.5 min-h-[240px]">
+            return (
+              <div
+                key={col.id}
+                onDragOver={(e) => {
+                  if (!isMaster) return;
+                  e.preventDefault();
+                  setDragOverColId(col.id);
+                }}
+                onDragLeave={() => {
+                  if (!isMaster) return;
+                  setDragOverColId(null);
+                }}
+                onDrop={(e) => {
+                  if (!isMaster) return;
+                  e.preventDefault();
+                  setDragOverColId(null);
+                  if (draggedDealId) {
+                    moveDealToStage(draggedDealId, col.id);
+                    setDraggedDealId(null);
+                  }
+                }}
+                className={`w-[295px] shrink-0 rounded-[12px] border transition-colors flex flex-col ${
+                  isDropTarget
+                    ? 'bg-purple-50/70 border-[#6D28D9]'
+                    : 'bg-slate-100/80 border-slate-200/80'
+                }`}
+              >
+                {/* Cards */}
+                <div className="p-2.5 pb-3 space-y-2.5 min-h-[240px]">
                 {colDeals.map((deal) => {
                   const isStalled =
                     deal.daysInStage > activeCompany.settings.followupStaleDays &&
@@ -1358,10 +1441,11 @@ export const FunilVendasScreen: React.FC = () => {
                       : 'Nenhum card nesta etapa'}
                   </div>
                 )}
+                </div>
               </div>
-            </div>
-          );
-        })}
+            );
+          })}
+        </div>
       </div>
 
       {/* Modal: Cadastrar / Editar Aba do Funil */}
