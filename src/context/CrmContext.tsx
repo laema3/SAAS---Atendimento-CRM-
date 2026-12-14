@@ -3899,6 +3899,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
                 // 24/7 WhatsApp Self-Booking & Online Booking Link handler (when enabled by company plan)
                 if (
+                  chatbotEnabled &&
                   companyFeatures.scheduling &&
                   (companyFeatures.whatsappSelfBooking || companyFeatures.publicBookingLink) &&
                   !wasClaimedByHuman &&
@@ -3967,6 +3968,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 if (bookingHandled) {
                   // Handled by self-booking engine; skip generic OOH / AI / welcome menu for this turn
                 } else if (
+                  chatbotEnabled &&
                   !hoursEval.isOpen &&
                   currentComp.businessHours.outOfHoursEnabled &&
                   currentComp.chatbot.trigger !== 'fora_horario'
@@ -4299,9 +4301,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     }
                   } else {
                     const shouldSendWelcome =
-                      currentComp.chatbot.trigger === 'sempre' ||
-                      (currentComp.chatbot.trigger === 'sem_atendente' &&
-                        !hasOnlineAgent);
+                      chatbotEnabled &&
+                      (currentComp.chatbot.trigger === 'sempre' ||
+                        (currentComp.chatbot.trigger === 'sem_atendente' &&
+                          !hasOnlineAgent));
 
                     if (shouldSendWelcome && currentComp.chatbot.welcomeMessage?.trim()) {
                       const welcomeCooldownKey = `welcome:${normalizedIncomingKey}`;
@@ -5062,6 +5065,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           // 1) Automatic out-of-hours reply on Instagram / Facebook (60m cooldown per sender)
           const hoursEval = evaluateBusinessHours(currentComp.businessHours);
           if (
+            currentComp.chatbot?.enabled !== false &&
             !hoursEval.isOpen &&
             currentComp.businessHours.outOfHoursEnabled
           ) {
