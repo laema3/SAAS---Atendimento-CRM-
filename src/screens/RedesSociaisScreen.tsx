@@ -132,6 +132,8 @@ export const RedesSociaisScreen: React.FC = () => {
   const [compCnpj, setCompCnpj] = useState('');
   const [compNiche, setCompNiche] = useState<NicheType>('clinica_estetica');
   const [compHasScheduling, setCompHasScheduling] = useState<boolean>(true);
+  const [compWhatsappSelfBooking, setCompWhatsappSelfBooking] = useState<boolean>(false);
+  const [compPublicBookingLink, setCompPublicBookingLink] = useState<boolean>(false);
   const [compSocialChannels, setCompSocialChannels] = useState<boolean>(false);
   const [compSocialAiTriage, setCompSocialAiTriage] = useState<boolean>(false);
   const [compSocialKanbanSync, setCompSocialKanbanSync] = useState<boolean>(false);
@@ -169,11 +171,19 @@ export const RedesSociaisScreen: React.FC = () => {
     const seg = segments.find((s) => s.id === nextNiche);
     if (seg && typeof seg.hasScheduling === 'boolean') {
       setCompHasScheduling(seg.hasScheduling);
+      if (!seg.hasScheduling) {
+        setCompWhatsappSelfBooking(false);
+        setCompPublicBookingLink(false);
+      }
     }
   };
 
   const handleToggleCompanySchedulingChoice = async (useScheduling: boolean) => {
     setCompHasScheduling(useScheduling);
+    if (!useScheduling) {
+      setCompWhatsappSelfBooking(false);
+      setCompPublicBookingLink(false);
+    }
     const seg = segments.find((s) => s.id === compNiche);
     if (seg && seg.hasScheduling !== useScheduling) {
       try {
@@ -442,9 +452,16 @@ export const RedesSociaisScreen: React.FC = () => {
     setCompCnpj('');
     const defaultSeg = segments[0] || { id: 'clinica_estetica', hasScheduling: true };
     setCompNiche(defaultSeg.id);
-    setCompHasScheduling(Boolean(defaultSeg.hasScheduling ?? true));
+    const initialScheduling = Boolean(defaultSeg.hasScheduling ?? true);
+    setCompHasScheduling(initialScheduling);
     const defaultPlan: SaasPlanId = 'profissional';
     setCompPlan(defaultPlan);
+    setCompWhatsappSelfBooking(
+      initialScheduling && DEFAULT_PLAN_FEATURES[defaultPlan].whatsappSelfBooking
+    );
+    setCompPublicBookingLink(
+      initialScheduling && DEFAULT_PLAN_FEATURES[defaultPlan].publicBookingLink
+    );
     setCompSocialChannels(DEFAULT_PLAN_FEATURES[defaultPlan].socialChannels);
     setCompSocialAiTriage(DEFAULT_PLAN_FEATURES[defaultPlan].socialAiTriage);
     setCompSocialKanbanSync(DEFAULT_PLAN_FEATURES[defaultPlan].socialKanbanSync);
@@ -476,6 +493,8 @@ export const RedesSociaisScreen: React.FC = () => {
       enabledFeatures: comp.enabledFeatures,
     });
     setCompHasScheduling(resolvedFeatures.scheduling);
+    setCompWhatsappSelfBooking(resolvedFeatures.whatsappSelfBooking);
+    setCompPublicBookingLink(resolvedFeatures.publicBookingLink);
     setCompSocialChannels(resolvedFeatures.socialChannels);
     setCompSocialAiTriage(resolvedFeatures.socialAiTriage);
     setCompSocialKanbanSync(resolvedFeatures.socialKanbanSync);
@@ -504,6 +523,8 @@ export const RedesSociaisScreen: React.FC = () => {
 
   const applyPlanFeatureDefaults = (plan: SaasPlanId) => {
     const preset = DEFAULT_PLAN_FEATURES[plan];
+    setCompWhatsappSelfBooking(compHasScheduling && preset.whatsappSelfBooking);
+    setCompPublicBookingLink(compHasScheduling && preset.publicBookingLink);
     setCompSocialChannels(preset.socialChannels);
     setCompSocialAiTriage(preset.socialAiTriage);
     setCompSocialKanbanSync(preset.socialKanbanSync);
@@ -546,6 +567,8 @@ export const RedesSociaisScreen: React.FC = () => {
       hasScheduling: compHasScheduling,
       enabledFeatures: {
         scheduling: compHasScheduling,
+        whatsappSelfBooking: compHasScheduling && compWhatsappSelfBooking,
+        publicBookingLink: compHasScheduling && compPublicBookingLink,
         socialChannels: compSocialChannels,
         socialAiTriage: compSocialChannels && compSocialAiTriage,
         socialKanbanSync: compSocialChannels && compSocialKanbanSync,
@@ -1018,6 +1041,20 @@ export const RedesSociaisScreen: React.FC = () => {
                             <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-sky-50 text-sky-700 border border-sky-200">
                               <Calendar className="w-3.5 h-3.5" />
                               Agendamento
+                            </span>
+                          )}
+
+                          {resolveCompanyFeatures(comp).whatsappSelfBooking && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              <MessageSquare className="w-3.5 h-3.5" />
+                              Autoagenda WhatsApp
+                            </span>
+                          )}
+
+                          {resolveCompanyFeatures(comp).publicBookingLink && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-teal-50 text-teal-700 border border-teal-200">
+                              <Link2 className="w-3.5 h-3.5" />
+                              Link Agendamento
                             </span>
                           )}
 
@@ -1902,6 +1939,56 @@ export const RedesSociaisScreen: React.FC = () => {
                         </div>
                         <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
                           Habilita agenda por dia e horário (08:00 às 18:00 personalizável) para esta empresa.
+                        </p>
+                      </div>
+                    </label>
+
+                    <label
+                      className={`flex items-start gap-2.5 p-2.5 rounded-xl border transition-colors ${
+                        compHasScheduling
+                          ? 'bg-white border-slate-200 hover:border-emerald-300 cursor-pointer'
+                          : 'bg-slate-50 border-slate-200/70 opacity-60 cursor-not-allowed'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={compHasScheduling && compWhatsappSelfBooking}
+                        disabled={!compHasScheduling}
+                        onChange={(e) => setCompWhatsappSelfBooking(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                          <MessageSquare className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          Autoagendamento pelo WhatsApp
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                          Cliente escolhe serviço, profissional, dia e horário livre direto na conversa do WhatsApp.
+                        </p>
+                      </div>
+                    </label>
+
+                    <label
+                      className={`flex items-start gap-2.5 p-2.5 rounded-xl border transition-colors ${
+                        compHasScheduling
+                          ? 'bg-white border-slate-200 hover:border-teal-300 cursor-pointer'
+                          : 'bg-slate-50 border-slate-200/70 opacity-60 cursor-not-allowed'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={compHasScheduling && compPublicBookingLink}
+                        disabled={!compHasScheduling}
+                        onChange={(e) => setCompPublicBookingLink(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-teal-600 focus:ring-teal-600"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                          <Link2 className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+                          Link de Agendamento Online
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                          Página exclusiva para o cliente agendar pelo celular (enviada no WhatsApp e copiável na Agenda).
                         </p>
                       </div>
                     </label>

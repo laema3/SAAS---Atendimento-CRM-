@@ -14,10 +14,25 @@ import { FollowUpsScreen } from './screens/FollowUpsScreen';
 import { FunilVendasScreen } from './screens/FunilVendasScreen';
 import { LoginScreen } from './screens/LoginScreen';
 import { PainelScreen } from './screens/PainelScreen';
+import { PublicBookingScreen } from './screens/PublicBookingScreen';
 import { RedesSociaisScreen } from './screens/RedesSociaisScreen';
 import { RelatoriosScreen } from './screens/RelatoriosScreen';
 import { SetoresUsuariosScreen } from './screens/SetoresUsuariosScreen';
 import { isSectionEnabledForCompany } from './types/crm';
+
+function extractPublicBookingCompanyId(): string | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const queryId = (params.get('agendar') || '').trim();
+  if (queryId && /^[a-zA-Z0-9_-]{2,64}$/.test(queryId)) {
+    return queryId;
+  }
+  const pathMatch = window.location.pathname.match(/^\/agendar\/([a-zA-Z0-9_-]{2,64})\/?$/);
+  if (pathMatch?.[1]) {
+    return pathMatch[1];
+  }
+  return null;
+}
 
 const ActiveScreenRouter: React.FC = () => {
   const { activeSection, activeCompany, activeUser, isSuperAdmin } = useCrm();
@@ -97,6 +112,15 @@ const MainApp: React.FC = () => {
 };
 
 export default function App() {
+  const publicBookingCompanyId = extractPublicBookingCompanyId();
+  if (publicBookingCompanyId) {
+    return (
+      <ErrorBoundary>
+        <PublicBookingScreen companyId={publicBookingCompanyId} />
+      </ErrorBoundary>
+    );
+  }
+
   return (
     <ErrorBoundary>
       <CrmProvider>

@@ -7,9 +7,13 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Copy,
   Edit3,
+  ExternalLink,
   FileText,
   Filter,
+  Link2,
+  MessageSquare,
   Plus,
   RefreshCw,
   Search,
@@ -28,7 +32,13 @@ import {
   AppointmentStatus,
   DEFAULT_SCHEDULING_CONFIG,
   SchedulingConfig,
+  resolveCompanyFeatures,
 } from '../types/crm';
+import {
+  buildPublicBookingUrl,
+  getCompanyBookingProfessionals,
+  getCompanyBookingServices,
+} from '../utils/schedulingHelpers';
 
 const WEEKDAY_LABELS: Array<{ index: number; short: string; full: string }> = [
   { index: 0, short: 'Dom', full: 'Domingo' },
@@ -163,6 +173,16 @@ export const AgendamentosScreen: React.FC = () => {
     showToast,
   } = useCrm();
 
+  const companyFeatures = useMemo(
+    () => resolveCompanyFeatures(activeCompany),
+    [activeCompany]
+  );
+
+  const publicBookingUrl = useMemo(
+    () => buildPublicBookingUrl(activeCompany.id),
+    [activeCompany.id]
+  );
+
   const schedulingConfig: SchedulingConfig = useMemo(() => {
     const raw = activeCompany.schedulingConfig;
     if (!raw) return DEFAULT_SCHEDULING_CONFIG;
@@ -179,6 +199,10 @@ export const AgendamentosScreen: React.FC = () => {
         Array.isArray(raw.timeSlots) && raw.timeSlots.length > 0
           ? [...raw.timeSlots].sort()
           : DEFAULT_SCHEDULING_CONFIG.timeSlots,
+      services: raw.services,
+      professionals: raw.professionals,
+      publicWelcomeMessage: raw.publicWelcomeMessage,
+      bookingTriggerKeywords: raw.bookingTriggerKeywords,
     };
   }, [activeCompany.schedulingConfig]);
 
@@ -227,6 +251,14 @@ export const AgendamentosScreen: React.FC = () => {
   const [editingSlotOriginal, setEditingSlotOriginal] = useState<string | null>(null);
   const [editingSlotValue, setEditingSlotValue] = useState<string>('');
   const [slotToDeleteConfirm, setSlotToDeleteConfirm] = useState<string | null>(null);
+
+  // Self-booking catalog customization (services, professionals, welcome note)
+  const [cfgServices, setCfgServices] = useState<string[]>([]);
+  const [newServiceInput, setNewServiceInput] = useState('');
+  const [cfgProfessionals, setCfgProfessionals] = useState<string[]>([]);
+  const [newProfessionalInput, setNewProfessionalInput] = useState('');
+  const [cfgPublicWelcome, setCfgPublicWelcome] = useState('');
+  const [copiedBookingLink, setCopiedBookingLink] = useState(false);
 
   const selectedDayMeta = useMemo(
     () => getWeekdayFromIso(selectedDate),
@@ -520,11 +552,27 @@ export const AgendamentosScreen: React.FC = () => {
     setCfgInterval(schedulingConfig.slotIntervalMinutes || 60);
     setCfgActiveDays([...schedulingConfig.activeDays]);
     setCfgTimeSlots([...schedulingConfig.timeSlots].sort());
+    setCfgServices(getCompanyBookingServices(activeCompany));
+    setCfgProfessionals(getCompanyBookingProfessionals(activeCompany));
+    setCfgPublicWelcome(schedulingConfig.publicWelcomeMessage || '');
+    setNewServiceInput('');
+    setNewProfessionalInput('');
     setNewSlotInput('');
     setEditingSlotOriginal(null);
     setEditingSlotValue('');
     setSlotToDeleteConfirm(null);
     setScheduleConfigModalOpen(true);
+  };
+
+  const handleCopyBookingLink = async () => {
+    try {
+      await navigator.clipboard.writeText(publicBookingUrl);
+      setCopiedBookingLink(true);
+      showToast('Link de agendamento copiado! Envie para seus clientes no WhatsApp ou Instagram.', 'success');
+      window.setTimeout(() => setCopiedBookingLink(false), 2500);
+    } catch {
+      showToast('Não foi possível copiar automaticamente. Selecione o link manualmente.', 'warning');
+    }
   };
 
   const handleToggleActiveDay = (dayIndex: number) => {
@@ -616,6 +664,13 @@ export const AgendamentosScreen: React.FC = () => {
       return;
     }
     const sortedSlots = [...cfgTimeSlots].sort();
+    const cleanedServices = cfgServices
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    const cleanedProfessionals = cfgProfessionals
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0);
+
     const nextConfig: SchedulingConfig = {
       enabled: true,
       startTime: sortedSlots[0] || cfgStartTime || '08:00',
@@ -623,6 +678,10 @@ export const AgendamentosScreen: React.FC = () => {
       slotIntervalMinutes: cfgInterval,
       activeDays: [...cfgActiveDays].sort(),
       timeSlots: sortedSlots,
+      services: cleanedServices.length > 0 ? cleanedServices : undefined,
+      professionals: cleanedProfessionals.length > 0 ? cleanedProfessionals : undefined,
+      publicWelcomeMessage: cfgPublicWelcome.trim() || undefined,
+      bookingTriggerKeywords: schedulingConfig.bookingTriggerKeywords,
     };
 
     updateCompany((prev) => ({
@@ -683,6 +742,77 @@ export const AgendamentosScreen: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Canais de Autoagendamento (exibido apenas quando habilitado no plano da empresa) */}
+      {(companyFeatures.whatsappSelfBooking || companyFeatures.publicBookingLink) && (
+        <div className="bg-white border border-slate-200/80 rounded-2xl p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {companyFeatures.whatsappSelfBooking && (
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+                <MessageSquare className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="text-sm font-bold text-slate-900">
+                  Autoagendamento pelo WhatsApp ativo
+                </div>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Quando um cliente enviar <strong>&ldquo;agendar&rdquo;</strong> ou{' '}
+                  <strong>&ldquo;marcar horário&rdquo;</strong> no WhatsApp, o sistema mostra os serviços, profissionais, dias e horários livres automaticamente e registra na agenda.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {companyFeatures.publicBookingLink && (
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-teal-50 text-teal-700 flex items-center justify-center shrink-0">
+                <Link2 className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 flex-1 space-y-2">
+                <div>
+                  <div className="text-sm font-bold text-slate-900">
+                    Link exclusivo de agendamento online
+                  </div>
+                  <p className="text-xs text-slate-600">
+                    Compartilhe na bio do Instagram ou no WhatsApp para o cliente agendar pelo celular.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <code className="flex-1 min-w-[200px] px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700 truncate font-mono">
+                    {publicBookingUrl}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyBookingLink()}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                  >
+                    {copiedBookingLink ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" />
+                        Copiado
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        Copiar link
+                      </>
+                    )}
+                  </button>
+                  <a
+                    href={publicBookingUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Abrir página
+                  </a>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* KPIs do Dia Selecionado */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
@@ -957,6 +1087,16 @@ export const AgendamentosScreen: React.FC = () => {
                                 <span className={`w-1.5 h-1.5 rounded-full ${stMeta.dotClass}`} />
                                 {stMeta.label}
                               </span>
+                              {appt.source === 'whatsapp_bot' && (
+                                <span className="text-[11px] text-emerald-700 font-medium">
+                                  · Autoagendamento WhatsApp
+                                </span>
+                              )}
+                              {appt.source === 'public_link' && (
+                                <span className="text-[11px] text-teal-700 font-medium">
+                                  · Link Online
+                                </span>
+                              )}
                             </div>
 
                             <div className="flex items-center gap-3 flex-wrap text-xs text-slate-600">
@@ -1532,6 +1672,151 @@ export const AgendamentosScreen: React.FC = () => {
               </div>
             </div>
 
+            {/* Seção 4: Serviços, Profissionais e Texto do Autoagendamento */}
+            {(companyFeatures.whatsappSelfBooking || companyFeatures.publicBookingLink) && (
+              <div className="space-y-4 pt-3 border-t border-slate-100">
+                <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  4. Catálogo do Autoagendamento (WhatsApp e Link Online)
+                </div>
+
+                {/* Serviços */}
+                <div className="space-y-2">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Serviços disponíveis para o cliente escolher ({cfgServices.length})
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={newServiceInput}
+                      onChange={(e) => setNewServiceInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const clean = newServiceInput.trim();
+                          if (clean && !cfgServices.includes(clean)) {
+                            setCfgServices((prev) => [...prev, clean]);
+                            setNewServiceInput('');
+                          }
+                        }
+                      }}
+                      placeholder="Ex: Corte Degradê, Barba, Combo Corte + Barba..."
+                      className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const clean = newServiceInput.trim();
+                        if (!clean) return;
+                        if (!cfgServices.includes(clean)) {
+                          setCfgServices((prev) => [...prev, clean]);
+                        }
+                        setNewServiceInput('');
+                      }}
+                      className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold whitespace-nowrap shrink-0"
+                    >
+                      Adicionar
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {cfgServices.map((srv) => (
+                      <span
+                        key={srv}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 text-slate-800 text-xs font-medium"
+                      >
+                        {srv}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCfgServices((prev) => prev.filter((item) => item !== srv))
+                          }
+                          className="text-slate-400 hover:text-red-600"
+                          aria-label={`Remover ${srv}`}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Profissionais */}
+                <div className="space-y-2">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Profissionais / Barbeiros disponíveis ({cfgProfessionals.length})
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={newProfessionalInput}
+                      onChange={(e) => setNewProfessionalInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const clean = newProfessionalInput.trim();
+                          if (clean && !cfgProfessionals.includes(clean)) {
+                            setCfgProfessionals((prev) => [...prev, clean]);
+                            setNewProfessionalInput('');
+                          }
+                        }
+                      }}
+                      placeholder="Ex: Lucas Barbeiro, Rafael..."
+                      className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const clean = newProfessionalInput.trim();
+                        if (!clean) return;
+                        if (!cfgProfessionals.includes(clean)) {
+                          setCfgProfessionals((prev) => [...prev, clean]);
+                        }
+                        setNewProfessionalInput('');
+                      }}
+                      className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold whitespace-nowrap shrink-0"
+                    >
+                      Adicionar
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {cfgProfessionals.map((prof) => (
+                      <span
+                        key={prof}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 text-slate-800 text-xs font-medium"
+                      >
+                        {prof}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCfgProfessionals((prev) => prev.filter((item) => item !== prof))
+                          }
+                          className="text-slate-400 hover:text-red-600"
+                          aria-label={`Remover ${prof}`}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                {companyFeatures.publicBookingLink && (
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Mensagem de boas-vindas no link online (opcional)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={300}
+                      value={cfgPublicWelcome}
+                      onChange={(e) => setCfgPublicWelcome(e.target.value)}
+                      placeholder="Ex: Escolha seu corte ou barba e garanta seu horário na barbearia."
+                      className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100">
               <button
                 type="button"
@@ -1546,7 +1831,7 @@ export const AgendamentosScreen: React.FC = () => {
                 className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs sm:text-sm font-semibold shadow-sm"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                Salvar Dias e Horários
+                Salvar Configurações da Agenda
               </button>
             </div>
           </div>

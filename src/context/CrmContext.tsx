@@ -29,6 +29,7 @@ import {
 } from '../firebase';
 import {
   AuditLogItem,
+  AppointmentItem,
   ChatMessage,
   CompanyFeatureFlags,
   CompanyNiche,
@@ -58,6 +59,12 @@ import {
   isSectionAllowedForUser,
   resolveCompanyFeatures,
 } from '../types/crm';
+import {
+  WhatsAppBookingSession,
+  buildPublicBookingUrl,
+  formatIsoDateBr,
+  processWhatsAppBookingTurn,
+} from '../utils/schedulingHelpers';
 import {
   INITIAL_COMPANY,
   INITIAL_NOTIFICATIONS,
@@ -3119,6 +3126,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const seenMetaIdsRef = useRef<Set<string>>(new Set());
   const seenFollowUpEventsRef = useRef<Set<string>>(new Set());
   const autoReplyCooldownRef = useRef<Map<string, number>>(new Map());
+  const waBookingSessionsRef = useRef<Map<string, WhatsAppBookingSession>>(new Map());
   const aiTriageInFlightRef = useRef<Set<string>>(new Set());
   const autoCloseTriggeredRef = useRef<Set<string>>(new Set());
   const activeCompanyRef = useRef<CompanyWorkspace>(activeCompany);
@@ -3131,6 +3139,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     lastIncomingTsRef.current = 0;
     seenIncomingIdsRef.current.clear();
+    waBookingSessionsRef.current.clear();
     aiTriageInFlightRef.current.clear();
     autoCloseTriggeredRef.current.clear();
     lastAutoSyncedContactsCountRef.current = -1;
@@ -3826,9 +3835,15 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 if (isGroupMessage) continue;
 
                 // Closed conversations reopened by a returning client must run as a brand-new conversation
+                const bookingSessionKey = `${targetCid}:${normalizedIncomingKey || deterministicKey}`;
                 if (wasReopened && normalizedIncomingKey) {
                   autoReplyCooldownRef.current.delete(`welcome:${normalizedIncomingKey}`);
                   autoReplyCooldownRef.current.delete(`ooh:${normalizedIncomingKey}`);
+                  autoReplyCooldownRef.current.delete(`booking-link:${normalizedIncomingKey}`);
+                  waBookingSessionsRef.current.delete(bookingSessionKey);
+                }
+                if (wasClaimedByHuman) {
+                  waBookingSessionsRef.current.delete(bookingSessionKey);
                 }
 
                 let autoReplyText: string | null = null;
@@ -3836,6 +3851,21 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 let autoReplyDedupeKey = '';
                 let autoRouteSectorId: string | undefined;
                 let waitingForHumanAgent = false;
+                let bookingHandled = false;
+                let createdBookingAppointment: AppointmentItem | null = null;
+
+                const companyFeatures = resolveCompanyFeatures(currentComp);
+                const publicBookingUrl = companyFeatures.publicBookingLink
+                  ? buildPublicBookingUrl(targetCid)
+                  : null;
+                const bookingWelcomeHint =
+                  companyFeatures.scheduling && companyFeatures.whatsappSelfBooking && publicBookingUrl
+                    ? `\n\n📅 _Para agendar um horário automaticamente, digite *agendar* ou acesse:_ ${publicBookingUrl}`
+                    : companyFeatures.scheduling && companyFeatures.whatsappSelfBooking
+                    ? `\n\n📅 _Para agendar um horário automaticamente por aqui, digite *agendar*._`
+                    : companyFeatures.scheduling && publicBookingUrl
+                    ? `\n\n📅 _Agende seu horário online:_ ${publicBookingUrl}`
+                    : '';
 
                 const aiAgentCfg = currentComp.chatbot.aiAgent;
                 const isAiAgentEnabled = Boolean(aiAgentCfg?.enabled);
@@ -3859,7 +3889,76 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   mergedConv?.aiTriageStatus === 'transferido' ||
                   mergedConv?.aiTriageStatus === 'pausado';
 
+                // 24/7 WhatsApp Self-Booking & Online Booking Link handler (when enabled by company plan)
                 if (
+                  companyFeatures.scheduling &&
+                  (companyFeatures.whatsappSelfBooking || companyFeatures.publicBookingLink) &&
+                  !wasClaimedByHuman &&
+                  mergedConv &&
+                  mergedConv.status !== 'finalizada' &&
+                  trimmedIncoming
+                ) {
+                  const matchedContactForBook = preview.nextContacts.find(
+                    (ct) => ct.id === mergedConv.contactId
+                  );
+                  const bookClientName =
+                    matchedContactForBook?.name || msg.pushName || msg.phone;
+                  const existingBookingSession =
+                    waBookingSessionsRef.current.get(bookingSessionKey) || null;
+
+                  // For link-only mode (no conversational flow), apply a 15-min cooldown per contact
+                  const linkOnlyMode =
+                    !companyFeatures.whatsappSelfBooking && companyFeatures.publicBookingLink;
+                  const linkCooldownKey = `booking-link:${normalizedIncomingKey}`;
+                  const linkCooldownOk =
+                    !linkOnlyMode ||
+                    Date.now() - (autoReplyCooldownRef.current.get(linkCooldownKey) || 0) >
+                      15 * 60 * 1000;
+
+                  if (linkCooldownOk) {
+                    const turnResult = processWhatsAppBookingTurn({
+                      company: currentComp,
+                      existingSession: existingBookingSession,
+                      incomingText: trimmedIncoming,
+                      clientName: bookClientName,
+                      clientPhone: msg.phone,
+                      contactId: mergedConv.contactId,
+                      publicBookingUrl,
+                      whatsappSelfBookingEnabled: companyFeatures.whatsappSelfBooking,
+                      publicBookingLinkEnabled: companyFeatures.publicBookingLink,
+                    });
+
+                    if (turnResult.handled && turnResult.replyText) {
+                      bookingHandled = true;
+                      if (turnResult.nextSession) {
+                        waBookingSessionsRef.current.set(
+                          bookingSessionKey,
+                          turnResult.nextSession
+                        );
+                      } else {
+                        waBookingSessionsRef.current.delete(bookingSessionKey);
+                      }
+                      if (linkOnlyMode) {
+                        autoReplyCooldownRef.current.set(linkCooldownKey, Date.now());
+                      }
+                      autoReplyText = turnResult.replyText;
+                      autoReplySenderName = companyFeatures.whatsappSelfBooking
+                        ? 'Autoagendamento WhatsApp'
+                        : 'Agendamento Online';
+                      autoReplyDedupeKey = `auto-book-${msg.id}`;
+                      if (turnResult.cancelledByUser) {
+                        waitingForHumanAgent = true;
+                      }
+                      if (turnResult.createdAppointment) {
+                        createdBookingAppointment = turnResult.createdAppointment;
+                      }
+                    }
+                  }
+                }
+
+                if (bookingHandled) {
+                  // Handled by self-booking engine; skip generic OOH / AI / welcome menu for this turn
+                } else if (
                   !hoursEval.isOpen &&
                   currentComp.businessHours.outOfHoursEnabled &&
                   currentComp.chatbot.trigger !== 'fora_horario'
@@ -4213,8 +4312,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                           }
                         );
                         autoReplyText = menuLines
-                          ? `${welcomeText}\n\n${menuLines}`
-                          : welcomeText;
+                          ? `${welcomeText}\n\n${menuLines}${bookingWelcomeHint}`
+                          : `${welcomeText}${bookingWelcomeHint}`;
                         autoReplySenderName = 'Atendimento automático (Boas-vindas)';
                         autoReplyDedupeKey = `auto-welcome-${msg.id}`;
                       }
@@ -4224,6 +4323,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
                 if (autoReplyText) {
                   const finalTextToSend = autoReplyText;
+                  const newAppt = createdBookingAppointment;
                   const autoChatMsg = {
                     id: `wa-auto-${msg.id}`,
                     sender: 'agent' as const,
@@ -4234,6 +4334,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     timestampMs: Date.now(),
                     read: true,
                   };
+                  const bookingSysMsg = newAppt
+                    ? {
+                        id: `sys-book-${newAppt.id}`,
+                        sender: 'system' as const,
+                        type: 'system' as const,
+                        text: `Agendamento confirmado automaticamente pelo WhatsApp: ${newAppt.serviceName} com ${newAppt.professionalName} em ${formatIsoDateBr(newAppt.date)} às ${newAppt.timeSlot}.`,
+                        timestamp: timeStr,
+                        timestampMs: Date.now() + 1,
+                      }
+                    : null;
 
                   hasPendingLocalWorkspaceEditRef.current = true;
                   isApplyingRemoteRef.current = false;
@@ -4246,15 +4356,18 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       const alreadyLogged = c.messages.some(
                         (m) => m.id === autoChatMsg.id
                       );
+                      const nextMsgs = alreadyLogged
+                        ? c.messages
+                        : bookingSysMsg
+                        ? [...c.messages, autoChatMsg, bookingSysMsg]
+                        : [...c.messages, autoChatMsg];
                       return {
                         ...c,
                         sectorId: autoRouteSectorId || c.sectorId,
                         unanswered: waitingForHumanAgent,
                         lastMessage: finalTextToSend,
                         lastMessageTime: timeStr,
-                        messages: alreadyLogged
-                          ? c.messages
-                          : [...c.messages, autoChatMsg],
+                        messages: nextMsgs,
                       };
                     });
                     const routedConv = autoRouteSectorId
@@ -4280,16 +4393,42 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                             source: 'whatsapp',
                           })
                         : comp.deals;
+                    const prevAppts = Array.isArray(comp.appointments)
+                      ? comp.appointments
+                      : [];
+                    const nextAppointments =
+                      newAppt && !prevAppts.some((a) => a.id === newAppt.id)
+                        ? [newAppt, ...prevAppts]
+                        : prevAppts;
                     return {
                       ...comp,
                       conversations: nextConversations,
                       deals: nextDeals,
+                      appointments: nextAppointments,
                       whatsapp: {
                         ...comp.whatsapp,
                         messagesToday: comp.whatsapp.messagesToday + 1,
                       },
                     };
                   });
+
+                  if (newAppt) {
+                    setNotifications((prev) =>
+                      [
+                        {
+                          id: `notif-book-${newAppt.id}`,
+                          type: 'followup' as const,
+                          title: `Novo agendamento via WhatsApp`,
+                          description: `${newAppt.clientName} · ${newAppt.serviceName} (${formatIsoDateBr(newAppt.date)} às ${newAppt.timeSlot})`,
+                          time: timeStr,
+                          read: false,
+                          targetSection: 'agendamentos' as const,
+                          targetId: newAppt.id,
+                        },
+                        ...prev,
+                      ].slice(0, 20)
+                    );
+                  }
 
                   void sendWhatsAppMessage(
                     msg.phone,

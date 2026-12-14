@@ -631,6 +631,7 @@ export interface AppointmentItem {
   date: string; // YYYY-MM-DD
   timeSlot: string; // HH:mm
   status: AppointmentStatus;
+  source?: 'manual' | 'whatsapp_bot' | 'public_link';
   notes?: string;
   createdAt: string;
   updatedAt?: string;
@@ -643,6 +644,14 @@ export interface SchedulingConfig {
   slotIntervalMinutes: 30 | 60;
   activeDays: number[]; // 0 = Dom, 1 = Seg, ..., 6 = Sáb
   timeSlots: string[]; // e.g. ['08:00', '09:00', ..., '18:00']
+  /** Serviços exibidos no autoagendamento (WhatsApp e Link Online) */
+  services?: string[];
+  /** Profissionais exibidos no autoagendamento (se vazio, usa equipe da empresa) */
+  professionals?: string[];
+  /** Mensagem opcional de boas-vindas na página pública de agendamento */
+  publicWelcomeMessage?: string;
+  /** Palavras-chave extras que iniciam o autoagendamento no WhatsApp */
+  bookingTriggerKeywords?: string[];
 }
 
 export const DEFAULT_SCHEDULING_CONFIG: SchedulingConfig = {
@@ -724,6 +733,10 @@ export type SaasPlanId = 'starter' | 'profissional' | 'enterprise';
 export interface CompanyFeatureFlags {
   /** Agenda por dia e horário */
   scheduling: boolean;
+  /** Autoagendamento interativo direto na conversa do WhatsApp */
+  whatsappSelfBooking: boolean;
+  /** Link exclusivo de agendamento online pelo celular/web */
+  publicBookingLink: boolean;
   /** Conexão de Instagram Direct e Facebook Messenger */
   socialChannels: boolean;
   /** Agente de IA / automação nas mensagens de Instagram e Facebook */
@@ -737,16 +750,22 @@ export const DEFAULT_PLAN_FEATURES: Record<
   Omit<CompanyFeatureFlags, 'scheduling'>
 > = {
   starter: {
+    whatsappSelfBooking: false,
+    publicBookingLink: false,
     socialChannels: false,
     socialAiTriage: false,
     socialKanbanSync: false,
   },
   profissional: {
+    whatsappSelfBooking: true,
+    publicBookingLink: true,
     socialChannels: true,
     socialAiTriage: false,
     socialKanbanSync: true,
   },
   enterprise: {
+    whatsappSelfBooking: true,
+    publicBookingLink: true,
     socialChannels: true,
     socialAiTriage: true,
     socialKanbanSync: true,
@@ -770,6 +789,18 @@ export function resolveCompanyFeatures(
       ? company.hasScheduling
       : !(company?.disabledSections || []).includes('agendamentos');
 
+  const whatsappSelfBooking =
+    scheduling &&
+    (typeof raw?.whatsappSelfBooking === 'boolean'
+      ? raw.whatsappSelfBooking
+      : isLaema);
+
+  const publicBookingLink =
+    scheduling &&
+    (typeof raw?.publicBookingLink === 'boolean'
+      ? raw.publicBookingLink
+      : isLaema);
+
   const socialChannels =
     typeof raw?.socialChannels === 'boolean' ? raw.socialChannels : isLaema;
 
@@ -783,6 +814,8 @@ export function resolveCompanyFeatures(
 
   return {
     scheduling,
+    whatsappSelfBooking,
+    publicBookingLink,
     socialChannels,
     socialAiTriage,
     socialKanbanSync,

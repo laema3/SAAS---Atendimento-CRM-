@@ -18,6 +18,7 @@ import pino from 'pino';
 import QRCode from 'qrcode';
 import { registerAiRoutes } from './server/aiAssistant.ts';
 import { registerMetaRoutes } from './server/metaIntegration.ts';
+import { registerPublicBookingRoutes } from './server/publicBooking.ts';
 import {
   type MetaCloudPublicStatus,
   type MetaCloudStoredConfig,
@@ -4132,6 +4133,39 @@ async function bootstrap(): Promise<void> {
 
   // --- Meta (Instagram Direct & Facebook Messenger) routes ---
   registerMetaRoutes(app, requireSameOriginClient, DATA_DIR);
+
+  // --- Public Self-Booking Link routes (per companyId, gated by features.publicBookingLink) ---
+  registerPublicBookingRoutes(
+    app,
+    DATA_DIR,
+    BASE_AUTH_DIR,
+    async (companyId: string, phone: string, text: string) => {
+      const tenant = await getOrInitWaTenant(companyId);
+      if (tenant.getProvider() === 'meta_cloud') {
+        const metaRes = await sendMetaCloudMessage(tenant.metaCloudConfig, DATA_DIR, {
+          phone,
+          text,
+        });
+        return Boolean(metaRes.ok);
+      }
+      if (!tenant.sock || tenant.state.status !== 'connected') {
+        return false;
+      }
+      const target = await tenant.resolveSendTargetJid(tenant.sock, phone);
+      if (!target) return false;
+      await tenant.sock.sendMessage(target.jid, { text });
+      tenant.state.messagesToday += 1;
+      return true;
+    },
+    (companyId: string) => {
+      const t = waTenants.get(sanitizeCompanyId(companyId));
+      if (!t) return false;
+      if (t.getProvider() === 'meta_cloud') {
+        return Boolean(t.metaCloudConfig.verified);
+      }
+      return t.state.status === 'connected';
+    }
+  );
 
   // --- AI Assistant routes (Audio Transcription + Conversation Summary via Gemini) ---
   registerAiRoutes(
