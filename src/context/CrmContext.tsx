@@ -3874,17 +3874,19 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     ? `\n\n📅 _Agende seu horário online:_ ${publicBookingUrl}`
                     : '';
 
+                const chatbotEnabled = currentComp.chatbot.enabled !== false;
                 const aiAgentCfg = currentComp.chatbot.aiAgent;
-                const isAiAgentEnabled = Boolean(aiAgentCfg?.enabled);
+                const isAiAgentEnabled = Boolean(chatbotEnabled && aiAgentCfg?.enabled);
                 const hasOnlineAgent = currentComp.users.some(
                   (u) => u.status === 'online'
                 );
                 const triggerAllowsBot =
-                  currentComp.chatbot.trigger === 'sempre' ||
-                  (currentComp.chatbot.trigger === 'sem_atendente' &&
-                    !hasOnlineAgent) ||
-                  (currentComp.chatbot.trigger === 'fora_horario' &&
-                    !hoursEval.isOpen);
+                  chatbotEnabled &&
+                  (currentComp.chatbot.trigger === 'sempre' ||
+                    (currentComp.chatbot.trigger === 'sem_atendente' &&
+                      !hasOnlineAgent) ||
+                    (currentComp.chatbot.trigger === 'fora_horario' &&
+                      !hoursEval.isOpen));
 
                 const mergedConv = preview.nextConversations.find(
                   (c) =>
@@ -5120,6 +5122,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               existingConvBefore?.aiTriageStatus === 'pausado');
 
           if (
+            currentComp.chatbot?.enabled !== false &&
             aiAgentCfg?.enabled &&
             !wasClaimedByHuman &&
             !aiAlreadyFinishedOrPaused
@@ -5315,6 +5318,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
           } else if (
             currentComp.chatbot &&
+            currentComp.chatbot.enabled !== false &&
             (currentComp.chatbot.trigger === 'sempre' ||
               (currentComp.chatbot.trigger === 'sem_atendente' &&
                 !wasClaimedByHuman) ||

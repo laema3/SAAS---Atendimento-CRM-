@@ -443,6 +443,7 @@ export interface ChatbotOption {
 }
 
 export interface ChatbotConfig {
+  enabled?: boolean;
   trigger: 'fora_horario' | 'sem_atendente' | 'sempre';
   welcomeMessage: string;
   options: ChatbotOption[];

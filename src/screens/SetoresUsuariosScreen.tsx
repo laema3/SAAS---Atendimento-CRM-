@@ -54,6 +54,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
 
   const [screenTab, setScreenTab] = useState<'setores_usuarios' | 'monitor_chat'>('setores_usuarios');
   const [internalText, setInternalText] = useState('');
+  const [internalRecipientId, setInternalRecipientId] = useState<string>('all');
 
   const isAdminOrMaster =
     activeUser.role === 'master' || activeUser.role === 'administrativo';
@@ -699,26 +700,53 @@ export const SetoresUsuariosScreen: React.FC = () => {
 
           {/* Internal Team Chat */}
           <div className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-xs space-y-4">
-            <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
               <h3 className="font-display font-bold text-base text-slate-900 flex items-center gap-2">
                 <MessageSquare className="w-5 h-5 text-[#6D28D9]" />
                 Chat Interno da Equipe
               </h3>
-              <span className="text-xs text-slate-500">
-                Comunicação direta entre o Master e todos os atendentes
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-slate-500">Enviar para:</span>
+                <select
+                  value={internalRecipientId}
+                  onChange={(e) => setInternalRecipientId(e.target.value)}
+                  className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
+                >
+                  <option value="all">📢 Todos da Equipe (Geral)</option>
+                  {activeCompany.users
+                    .filter((u) => u.id !== activeUser.id)
+                    .map((u) => (
+                      <option key={u.id} value={u.id}>
+                        👤 {u.name} ({u.role === 'master' ? 'Master' : u.role === 'administrativo' ? 'Admin' : 'Atendente'})
+                      </option>
+                    ))}
+                </select>
+              </div>
             </div>
 
             <div className="h-[360px] overflow-y-auto space-y-3 p-3 bg-slate-50/70 rounded-xl border border-slate-200/70">
-              {(!activeCompany.internalMessages || activeCompany.internalMessages.length === 0) ? (
-                <div className="h-full flex flex-col items-center justify-center text-center p-6 text-slate-400">
-                  <MessageSquare className="w-8 h-8 mb-2 opacity-50" />
-                  <p className="text-xs font-semibold text-slate-600">Nenhuma mensagem interna ainda.</p>
-                  <p className="text-[11px] text-slate-400 mt-0.5">Envie uma mensagem para alinhar informações com a equipe.</p>
-                </div>
-              ) : (
-                activeCompany.internalMessages.map((m) => {
+              {(() => {
+                const visibleMsgs = (activeCompany.internalMessages || []).filter((m) => {
+                  if (!m.recipientId || m.recipientId === 'all') return true;
+                  if (m.senderId === activeUser.id || m.recipientId === activeUser.id) return true;
+                  if (activeUser.role === 'master' || activeUser.role === 'administrativo') return true;
+                  return false;
+                });
+
+                if (visibleMsgs.length === 0) {
+                  return (
+                    <div className="h-full flex flex-col items-center justify-center text-center p-6 text-slate-400">
+                      <MessageSquare className="w-8 h-8 mb-2 opacity-50" />
+                      <p className="text-xs font-semibold text-slate-600">Nenhuma mensagem interna ainda.</p>
+                      <p className="text-[11px] text-slate-400 mt-0.5">Envie uma mensagem em grupo ou escolha um atendente em particular.</p>
+                    </div>
+                  );
+                }
+
+                return visibleMsgs.map((m) => {
                   const isMe = m.senderId === activeUser.id;
+                  const isPrivate = m.recipientId && m.recipientId !== 'all';
+                  const recipientObj = isPrivate ? activeCompany.users.find(u => u.id === m.recipientId) : null;
                   return (
                     <div
                       key={m.id}
@@ -728,6 +756,11 @@ export const SetoresUsuariosScreen: React.FC = () => {
                         <span className="text-[11px] font-bold text-slate-700">
                           {m.senderName}
                         </span>
+                        {isPrivate && (
+                          <span className="px-2 py-0.5 rounded bg-purple-100 text-[#6D28D9] text-[10px] font-semibold">
+                            🔒 Privado para {m.recipientId === activeUser.id ? 'você' : recipientObj?.name || m.recipientName || 'Colega'}
+                          </span>
+                        )}
                         <span className="text-[10px] text-slate-400 tabular-nums">
                           {m.timestamp}
                         </span>
@@ -743,17 +776,23 @@ export const SetoresUsuariosScreen: React.FC = () => {
                       </div>
                     </div>
                   );
-                })
-              )}
+                });
+              })()}
             </div>
 
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 if (!internalText.trim()) return;
-                sendInternalMessage(internalText);
+                const recipientObj = internalRecipientId === 'all' ? null : activeCompany.users.find(u => u.id === internalRecipientId);
+                sendInternalMessage(internalText, internalRecipientId, recipientObj ? recipientObj.name : 'Equipe');
                 setInternalText('');
-                showToast('Mensagem enviada para a equipe.', 'success');
+                showToast(
+                  internalRecipientId === 'all'
+                    ? 'Mensagem enviada para toda a equipe.'
+                    : `Mensagem privada enviada para ${recipientObj?.name || 'o atendente'}.`,
+                  'success'
+                );
               }}
               className="flex items-center gap-2 pt-1"
             >
@@ -761,7 +800,11 @@ export const SetoresUsuariosScreen: React.FC = () => {
                 type="text"
                 value={internalText}
                 onChange={(e) => setInternalText(e.target.value)}
-                placeholder="Digite uma mensagem para a equipe..."
+                placeholder={
+                  internalRecipientId === 'all'
+                    ? 'Digite uma mensagem para toda a equipe...'
+                    : `Digite uma mensagem privada para ${activeCompany.users.find(u => u.id === internalRecipientId)?.name || 'o atendente'}...`
+                }
                 className="flex-1 rounded-xl border border-slate-300 px-4 py-2.5 text-xs sm:text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
               />
               <button

@@ -484,6 +484,32 @@ export const ChatbotScreen: React.FC = () => {
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* Left Config Column */}
         <div className="xl:col-span-8 space-y-5">
+          {/* Master Enable/Disable Toggle Card */}
+          <div className="bg-white border border-slate-200/80 rounded-[12px] p-5 flex items-center justify-between gap-4 shadow-2xs">
+            <div className="flex items-center gap-3">
+              <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${draft.enabled !== false ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>
+                <Bot className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-display font-bold text-sm text-slate-900">
+                  Status do Atendimento Automático / Robô / IA
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {draft.enabled !== false
+                    ? 'Ativado: O sistema responde automaticamente com IA ou menu antes de um atendente humano assumir.'
+                    : 'Desativado: O atendimento automático e a IA estão desligados. Todas as mensagens entram direto para os operadores humanos.'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDraft((prev) => ({ ...prev, enabled: prev.enabled === false ? true : false }))}
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${draft.enabled !== false ? 'bg-emerald-600' : 'bg-slate-300'}`}
+            >
+              <span className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${draft.enabled !== false ? 'translate-x-5' : 'translate-x-0'}`} />
+            </button>
+          </div>
+
           {/* Primary Mode Selector: AI Agent vs Numbered Menu */}
           <div className="bg-white border border-slate-200/80 rounded-[12px] p-5">
             <div className="flex items-center justify-between gap-2 mb-3">
