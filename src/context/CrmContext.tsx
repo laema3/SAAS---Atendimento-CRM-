@@ -79,16 +79,23 @@ import {
   evaluateConversationAutoClose,
   formatCurrentTime,
   formatDateTimeNow,
+  getBrowserNotificationPermission,
   getConversationLatestTimestampMs,
   interpolateTemplate,
+  isAppMinimizedOrBackground,
   isConversationLatestLifecycleClosed,
   isConversationVisibleToUser,
   parseDueDateTimeMs,
   parseMessageTimestampMs,
   playNotificationChime,
+  registerAudioUnlockListeners,
+  requestBrowserNotificationPermission,
+  setOsAppBadge,
+  setTabFaviconBadge,
   sliceMessagesSinceLastClosure,
   sortUsersAlphabetically,
   triggerBrowserAlert,
+  unlockNotificationAudio,
 } from '../utils/crmHelpers';
 import {
   cancelAutoFollowUp,
@@ -362,9 +369,15 @@ interface CrmContextValue {
   login: (emailOrName: string, pass: string) => boolean;
   logout: () => void;
   notifications: NotificationItem[];
-  addNotification: (notif: Omit<NotificationItem, 'id' | 'read'>) => void;
+  addNotification: (
+    notif: Omit<NotificationItem, 'id' | 'read'>,
+    opts?: { forceDesktopAlert?: boolean }
+  ) => void;
   markNotificationRead: (id: string) => void;
   markAllNotificationsRead: () => void;
+  browserNotifPermission: NotificationPermission | 'unsupported';
+  enableBackgroundAlerts: () => Promise<NotificationPermission | 'unsupported'>;
+  testAttentionAlert: () => Promise<void>;
   selectedConversationId: string | null;
   setSelectedConversationId: (id: string | null) => void;
   draftInboxMessage: string;
@@ -1309,6 +1322,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [notifications, setNotifications] = useState<NotificationItem[]>(
     initial.notifications
   );
+  const [browserNotifPermission, setBrowserNotifPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() => getBrowserNotificationPermission());
+  const [isAppInBackground, setIsAppInBackground] = useState<boolean>(() =>
+    isAppMinimizedOrBackground()
+  );
+  const [hasUnseenBackgroundAlert, setHasUnseenBackgroundAlert] =
+    useState<boolean>(false);
+  const [latestBackgroundTitle, setLatestBackgroundTitle] =
+    useState<string>('Nova mensagem!');
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(
     initial.company.conversations[0]?.id ?? null
   );
@@ -2933,7 +2956,6 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const latestMsg = newlyReceivedForMe[newlyReceivedForMe.length - 1];
           const isPrivate = latestMsg.recipientId && latestMsg.recipientId !== 'all';
           window.setTimeout(() => {
-            playNotificationChime();
             addNotification({
               type: 'mensagem',
               title: isPrivate
@@ -4296,6 +4318,18 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     ...prev,
                   ].slice(0, 20)
                 );
+                const latestEv = notifiableEvents[notifiableEvents.length - 1];
+                const alertTitle =
+                  notifiableEvents.length > 1
+                    ? `${notifiableEvents.length} novas mensagens no WhatsApp`
+                    : `WhatsApp de ${latestEv.msg.pushName || latestEv.msg.phone}`;
+                dispatchAttentionAlert({
+                  title: alertTitle,
+                  description: latestEv.msg.text.slice(0, 120) || 'Nova mensagem recebida',
+                  tag: `wa-${latestEv.convId}`,
+                  targetSection: 'caixa',
+                  targetId: latestEv.convId,
+                });
               }
 
               const hoursEval = evaluateBusinessHours(currentComp.businessHours);
@@ -4656,13 +4690,15 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                           });
 
                           if (didTransfer) {
+                            const transferTitle = `IA transferiu para ${aiRes.targetSectorName || 'Setor'}`;
+                            const transferDesc = `${contactDisplayName}: ${(aiRes.reason || replyText).slice(0, 85)}`;
                             setNotifications((prev) =>
                               [
                                 {
                                   id: `notif-ai-tr-${msg.id}`,
                                   type: 'transferencia' as const,
-                                  title: `IA transferiu para ${aiRes.targetSectorName || 'Setor'}`,
-                                  description: `${contactDisplayName}: ${(aiRes.reason || replyText).slice(0, 85)}`,
+                                  title: transferTitle,
+                                  description: transferDesc,
                                   time: nowTime,
                                   read: false,
                                   targetSection: 'caixa' as const,
@@ -4671,6 +4707,15 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                                 ...prev,
                               ].slice(0, 20)
                             );
+                            if (activeCompanyRef.current.settings.notifyTransfer !== false) {
+                              dispatchAttentionAlert({
+                                title: transferTitle,
+                                description: transferDesc,
+                                tag: `tr-${convId}`,
+                                targetSection: 'caixa',
+                                targetId: convId,
+                              });
+                            }
                           }
 
                           void sendWhatsAppMessage(
@@ -5563,6 +5608,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               ...prev,
             ].slice(0, 20)
           );
+          dispatchAttentionAlert({
+            title: `${channelLabel} de ${msg.senderName}`,
+            description: msg.text.slice(0, 120) || 'Nova mensagem recebida',
+            tag: `meta-${msg.channel}-${msg.senderId}`,
+            targetSection: 'caixa',
+          });
 
           // Skip all automatic replies / AI triage if disabled via company checkbox
           if (!currentFeatures.socialAiTriage) {
@@ -6093,14 +6144,224 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setActiveCompany((prev) => updater(prev));
   };
 
-  const addNotification = (notif: Omit<NotificationItem, 'id' | 'read'>) => {
+  const dispatchAttentionAlert = useCallback(
+    (params: {
+      title: string;
+      description: string;
+      tag?: string;
+      targetSection?: SectionId;
+      targetId?: string;
+      forceDesktopAlert?: boolean;
+    }) => {
+      const settings = activeCompanyRef.current.settings;
+      const inBackground = isAppMinimizedOrBackground();
+      if (settings.notifySound !== false) {
+        playNotificationChime(
+          inBackground || params.forceDesktopAlert ? 'urgent' : 'normal'
+        );
+      }
+      if (inBackground) {
+        setLatestBackgroundTitle(params.title);
+        setHasUnseenBackgroundAlert(true);
+      }
+      if (settings.notifyBrowser !== false) {
+        triggerBrowserAlert(params.title, params.description, {
+          tag: params.tag,
+          icon: activeCompanyRef.current.logoUrl || '/api/brand/favicon',
+          forceWhenVisible: params.forceDesktopAlert,
+          onClick: () => {
+            if (params.targetSection) {
+              setActiveSection(params.targetSection);
+            }
+            if (params.targetSection === 'caixa' && params.targetId) {
+              setSelectedConversationId(params.targetId);
+            }
+          },
+        });
+      }
+    },
+    []
+  );
+
+  // Unlock Web Audio on first user interaction and track window minimized/background state
+  useEffect(() => {
+    const cleanupAudio = registerAudioUnlockListeners();
+    const syncVisibility = () => {
+      const hidden = isAppMinimizedOrBackground();
+      setIsAppInBackground(hidden);
+      setBrowserNotifPermission(getBrowserNotificationPermission());
+      if (!hidden) {
+        setHasUnseenBackgroundAlert(false);
+      }
+    };
+    document.addEventListener('visibilitychange', syncVisibility);
+    window.addEventListener('focus', syncVisibility);
+    window.addEventListener('blur', syncVisibility);
+    return () => {
+      cleanupAudio();
+      document.removeEventListener('visibilitychange', syncVisibility);
+      window.removeEventListener('focus', syncVisibility);
+      window.removeEventListener('blur', syncVisibility);
+    };
+  }, []);
+
+  // Flash browser tab title + pulsing favicon badge + OS taskbar badge when minimized/in background
+  useEffect(() => {
+    const baseTitle = `${activeCompany.name || 'LAEMA - Soluções Digitais'} | CRM para WhatsApp`;
+
+    if (!isAuthenticated) {
+      document.title = baseTitle;
+      setTabFaviconBadge(0);
+      setOsAppBadge(0);
+      return;
+    }
+
+    const unansweredVisibleCount = activeCompany.conversations.filter(
+      (c) =>
+        c.status !== 'finalizada' &&
+        (c.unanswered || c.unreadCount > 0) &&
+        isConversationVisibleToUser(
+          c,
+          activeUser,
+          activeSectorId,
+          activeCompany.sectors
+        )
+    ).length;
+    const unreadNotifsCount = notifications.filter((n) => !n.read).length;
+    const alertCount = Math.max(unansweredVisibleCount, unreadNotifsCount);
+
+    setOsAppBadge(alertCount);
+
+    const shouldFlashInBackground =
+      isAppInBackground && (hasUnseenBackgroundAlert || alertCount > 0);
+
+    if (!shouldFlashInBackground) {
+      document.title =
+        alertCount > 0 ? `(${alertCount}) ${baseTitle}` : baseTitle;
+      setTabFaviconBadge(alertCount, false);
+      return;
+    }
+
+    const badgeNum = Math.max(1, alertCount);
+    let flashPhase = true;
+    const applyFlashFrame = () => {
+      if (flashPhase) {
+        document.title = `(${badgeNum}) 🔔 ${latestBackgroundTitle || 'Nova mensagem!'} — ${activeCompany.name}`;
+        setTabFaviconBadge(badgeNum, true);
+      } else {
+        document.title = `(${badgeNum}) 💬 Aguardando atendimento — ${activeCompany.name}`;
+        setTabFaviconBadge(badgeNum, false);
+      }
+      flashPhase = !flashPhase;
+    };
+
+    applyFlashFrame();
+    const intervalId = window.setInterval(applyFlashFrame, 1100);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [
+    isAuthenticated,
+    isAppInBackground,
+    hasUnseenBackgroundAlert,
+    latestBackgroundTitle,
+    notifications,
+    activeCompany.conversations,
+    activeCompany.sectors,
+    activeCompany.name,
+    activeUser,
+    activeSectorId,
+  ]);
+
+  const enableBackgroundAlerts = useCallback(async () => {
+    unlockNotificationAudio();
+    const perm = await requestBrowserNotificationPermission();
+    setBrowserNotifPermission(perm);
+    if (perm === 'granted') {
+      updateActiveCompany((comp) => ({
+        ...comp,
+        settings: {
+          ...comp.settings,
+          notifyBrowser: true,
+          notifySound: true,
+        },
+      }));
+      playNotificationChime('urgent');
+      triggerBrowserAlert(
+        'Alertas em segundo plano ativados!',
+        'Quando o navegador ou app estiver minimizado, você receberá aviso na tela, som e aba piscando.',
+        {
+          tag: 'laema-alerts-enabled',
+          icon: activeCompanyRef.current.logoUrl || '/api/brand/favicon',
+          forceWhenVisible: true,
+        }
+      );
+      showToast(
+        'Alertas com navegador/app minimizado ativados com sucesso!',
+        'success'
+      );
+    } else if (perm === 'denied') {
+      showToast(
+        'As notificações estão bloqueadas no navegador. Clique no cadeado ao lado do endereço do site e permita Notificações.',
+        'warning'
+      );
+    } else if (perm === 'unsupported') {
+      showToast(
+        'Este navegador não suporta pop-ups do sistema, mas o som e a aba piscando continuarão funcionando.',
+        'info'
+      );
+    }
+    return perm;
+  }, [showToast]);
+
+  const addNotification = (
+    notif: Omit<NotificationItem, 'id' | 'read'>,
+    opts?: { forceDesktopAlert?: boolean }
+  ) => {
     const newNotif: NotificationItem = {
       ...notif,
       id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       read: false,
     };
     setNotifications((prev) => [newNotif, ...prev].slice(0, 20));
+    dispatchAttentionAlert({
+      title: notif.title,
+      description: notif.description,
+      tag: newNotif.id,
+      targetSection: notif.targetSection,
+      targetId: notif.targetId,
+      forceDesktopAlert: opts?.forceDesktopAlert,
+    });
   };
+
+  const testAttentionAlert = useCallback(async () => {
+    unlockNotificationAudio();
+    let perm = getBrowserNotificationPermission();
+    if (perm === 'default') {
+      perm = await requestBrowserNotificationPermission();
+      setBrowserNotifPermission(perm);
+    }
+    addNotification(
+      {
+        type: 'mensagem',
+        title: `Nova mensagem — ${activeCompanyRef.current.name}`,
+        description:
+          'Teste de alerta! Com o navegador minimizado, você verá este aviso na tela, ouvirá o som e a aba piscará.',
+        time: 'agora',
+        targetSection: 'caixa',
+        targetId: activeCompanyRef.current.conversations[0]?.id,
+      },
+      { forceDesktopAlert: true }
+    );
+    if (perm === 'denied') {
+      showToast(
+        'Som tocado! Para ver o aviso fora do navegador quando minimizado, libere "Notificações" no cadeado do navegador.',
+        'warning'
+      );
+    } else {
+      showToast('Alerta de teste disparado!', 'success');
+    }
+  }, [showToast]);
 
   const markNotificationRead = (id: string) => {
     setNotifications((prev) =>
@@ -6110,6 +6371,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const markAllNotificationsRead = () => {
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    setHasUnseenBackgroundAlert(false);
   };
 
   const logAudit = (action: string, target: string) => {
@@ -7067,6 +7329,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addNotification,
         markNotificationRead,
         markAllNotificationsRead,
+        browserNotifPermission,
+        enableBackgroundAlerts,
+        testAttentionAlert,
         selectedConversationId,
         setSelectedConversationId,
         draftInboxMessage,

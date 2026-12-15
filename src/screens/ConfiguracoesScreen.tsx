@@ -89,7 +89,9 @@ export const ConfiguracoesScreen: React.FC = () => {
     activeCompany,
     activeUser,
     updateActiveCompany,
-    addNotification,
+    browserNotifPermission,
+    enableBackgroundAlerts,
+    testAttentionAlert,
     logAudit,
     showToast,
     configInitialTab,
@@ -2139,30 +2141,69 @@ export const ConfiguracoesScreen: React.FC = () => {
           {/* 6. Notificações */}
           {tab === 'notificacoes' && (
             <div className="space-y-4 max-w-xl">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <h3 className="font-display font-bold text-base text-slate-900">
                   Alertas e notificações
                 </h3>
                 <button
                   type="button"
-                  onClick={() =>
-                    addNotification({
-                      type: 'mensagem',
-                      title: 'Teste de alerta sonoro Laema',
-                      description: 'Som e notificação do navegador funcionando corretamente.',
-                      time: 'agora',
-                      targetSection: 'configuracoes',
-                    })
-                  }
-                  className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  onClick={() => void testAttentionAlert()}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
                   Testar alerta agora
                 </button>
               </div>
+
+              {/* Minimized / Background Attention Status Card */}
+              <div className="p-4 rounded-[12px] border border-violet-200 bg-violet-50/60 space-y-2.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900 flex items-center gap-2">
+                      <Bell className="w-4 h-4 text-[#6D28D9] shrink-0" />
+                      Chamar atenção com navegador ou app minimizado
+                    </div>
+                    <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">
+                      Quando o navegador ou aplicativo estiver minimizado ou em outra aba, o sistema dispara aviso sonoro reforçado, notificação na tela do computador/celular, selo no ícone da barra de tarefas e aba piscando até você voltar.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-violet-200/60">
+                  {browserNotifPermission === 'granted' ? (
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700">
+                      <CheckCircle2 className="w-4 h-4" />
+                      Permissão concedida — alertas em segundo plano ativos
+                    </span>
+                  ) : browserNotifPermission === 'denied' ? (
+                    <span className="text-xs font-medium text-amber-800">
+                      Bloqueado no navegador: clique no cadeado ao lado da URL, altere &ldquo;Notificações&rdquo; para Permitir e atualize a página.
+                    </span>
+                  ) : browserNotifPermission === 'unsupported' ? (
+                    <span className="text-xs text-slate-600">
+                      Pop-up do sistema indisponível neste navegador (som e aba piscando continuam ativos).
+                    </span>
+                  ) : (
+                    <>
+                      <span className="text-xs font-medium text-slate-700">
+                        Clique ao lado para liberar avisos na área de trabalho quando minimizado:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void enableBackgroundAlerts()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold cursor-pointer"
+                      >
+                        <Bell className="w-3.5 h-3.5" />
+                        Ativar alertas minimizado
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
               {(
                 [
-                  ['notifySound', 'Alerta sonoro ao receber mensagem ou transferência'],
-                  ['notifyBrowser', 'Notificação no navegador / celular'],
+                  ['notifySound', 'Alerta sonoro ao receber mensagem ou transferência (reforçado quando minimizado)'],
+                  ['notifyBrowser', 'Notificação na tela do computador/celular quando o navegador estiver minimizado'],
                   ['notifyTransfer', 'Aviso imediato de conversa transferida para mim'],
                   ['notifyDailyEmail', 'Resumo diário de atendimentos e boletos por e-mail'],
                 ] as const
@@ -2175,12 +2216,16 @@ export const ConfiguracoesScreen: React.FC = () => {
                   <input
                     type="checkbox"
                     checked={activeCompany.settings[key]}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const checked = e.target.checked;
                       updateActiveCompany((comp) => ({
                         ...comp,
-                        settings: { ...comp.settings, [key]: e.target.checked },
-                      }))
-                    }
+                        settings: { ...comp.settings, [key]: checked },
+                      }));
+                      if (key === 'notifyBrowser' && checked && browserNotifPermission === 'default') {
+                        void enableBackgroundAlerts();
+                      }
+                    }}
                     className="w-4 h-4 accent-[#6D28D9]"
                   />
                 </label>

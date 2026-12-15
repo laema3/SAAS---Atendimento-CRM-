@@ -262,31 +262,245 @@ export function computeFollowUpGroup(
   return 'hoje';
 }
 
-export function playNotificationChime(): void {
+let sharedAudioCtx: AudioContext | null = null;
+let audioUnlockRegistered = false;
+let originalFaviconHref: string | null = null;
+
+function getOrCreateAudioContext(): AudioContext | null {
   try {
     const AudioCtx =
       window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(784, ctx.currentTime); // G5
-    osc.frequency.exponentialRampToValueAtTime(1046.5, ctx.currentTime + 0.12); // C6
-    gain.gain.setValueAtTime(0.08, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.28);
+      (window as unknown as { webkitAudioContext: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!sharedAudioCtx) {
+      sharedAudioCtx = new AudioCtx();
+    }
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+export function unlockNotificationAudio(): void {
+  const ctx = getOrCreateAudioContext();
+  if (ctx && ctx.state === 'suspended') {
+    void ctx.resume().catch(() => {});
+  }
+}
+
+export function registerAudioUnlockListeners(): () => void {
+  if (audioUnlockRegistered || typeof window === 'undefined') {
+    return () => {};
+  }
+  audioUnlockRegistered = true;
+  const onInteract = () => {
+    unlockNotificationAudio();
+  };
+  window.addEventListener('pointerdown', onInteract, { passive: true });
+  window.addEventListener('keydown', onInteract, { passive: true });
+  return () => {
+    window.removeEventListener('pointerdown', onInteract);
+    window.removeEventListener('keydown', onInteract);
+    audioUnlockRegistered = false;
+  };
+}
+
+export function playNotificationChime(
+  emphasis: 'normal' | 'urgent' = 'normal'
+): void {
+  try {
+    const ctx = getOrCreateAudioContext();
+    if (!ctx) return;
+
+    const playBurst = (startOffsetSec: number, gainPeak: number) => {
+      const t0 = ctx.currentTime + startOffsetSec;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(784, t0); // G5
+      osc.frequency.exponentialRampToValueAtTime(1046.5, t0 + 0.12); // C6
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.linearRampToValueAtTime(gainPeak, t0 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.28);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.3);
+    };
+
+    const triggerSound = () => {
+      if (emphasis === 'urgent') {
+        playBurst(0, 0.14);
+        playBurst(0.22, 0.16);
+      } else {
+        playBurst(0, 0.09);
+      }
+    };
+
+    if (ctx.state === 'suspended') {
+      void ctx
+        .resume()
+        .then(triggerSound)
+        .catch(() => {});
+    } else {
+      triggerSound();
+    }
+
+    if (emphasis === 'urgent' && typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+      try {
+        navigator.vibrate([180, 80, 180]);
+      } catch {
+        // Ignore vibrate failures
+      }
+    }
   } catch {
     // Ignore autoplay restriction silently
   }
 }
 
-export function triggerBrowserAlert(_title: string, _body: string): void {
-  // Pop-up notifications disabled by user preference; notifications appear only in the conversation list and top-right bell icon.
+export function isAppMinimizedOrBackground(): boolean {
+  if (typeof document === 'undefined') return false;
+  return document.visibilityState !== 'visible' || !document.hasFocus();
+}
+
+export function getBrowserNotificationPermission():
+  | NotificationPermission
+  | 'unsupported' {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return 'unsupported';
+  }
+  return window.Notification.permission;
+}
+
+export async function requestBrowserNotificationPermission(): Promise<
+  NotificationPermission | 'unsupported'
+> {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return 'unsupported';
+  }
+  unlockNotificationAudio();
+  if (window.Notification.permission === 'granted') {
+    return 'granted';
+  }
+  try {
+    const result = await window.Notification.requestPermission();
+    return result;
+  } catch {
+    return window.Notification.permission;
+  }
+}
+
+export interface BrowserAlertOptions {
+  tag?: string;
+  icon?: string;
+  forceWhenVisible?: boolean;
+  onClick?: () => void;
+}
+
+export function triggerBrowserAlert(
+  title: string,
+  body: string,
+  options?: BrowserAlertOptions
+): boolean {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return false;
+  }
+  if (window.Notification.permission !== 'granted') {
+    return false;
+  }
+  const inBackground = isAppMinimizedOrBackground();
+  if (!inBackground && !options?.forceWhenVisible) {
+    return false;
+  }
+  try {
+    const notifOptions: NotificationOptions & { renotify?: boolean } = {
+      body: body.slice(0, 180),
+      icon: options?.icon || '/api/brand/favicon',
+      badge: '/api/brand/favicon',
+      tag: options?.tag || 'laema-crm-incoming',
+      silent: false,
+      renotify: true,
+    };
+    const notif = new window.Notification(title, notifOptions);
+    notif.onclick = () => {
+      try {
+        window.focus();
+      } catch {
+        // Ignore focus errors in restricted frames
+      }
+      options?.onClick?.();
+      notif.close();
+    };
+    window.setTimeout(() => {
+      try {
+        notif.close();
+      } catch {
+        // Ignore
+      }
+    }, 10_000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function setOsAppBadge(count: number): void {
+  if (typeof navigator === 'undefined') return;
+  const nav = navigator as Navigator & {
+    setAppBadge?: (contents?: number) => Promise<void>;
+    clearAppBadge?: () => Promise<void>;
+  };
+  try {
+    if (count > 0 && typeof nav.setAppBadge === 'function') {
+      void nav.setAppBadge(count).catch(() => {});
+    } else if (count <= 0 && typeof nav.clearAppBadge === 'function') {
+      void nav.clearAppBadge().catch(() => {});
+    }
+  } catch {
+    // Ignore unsupported platforms
+  }
+}
+
+export function setTabFaviconBadge(count: number, highlight = true): void {
+  if (typeof document === 'undefined') return;
+  const link = document.querySelector<HTMLLinkElement>("link[rel='icon']");
+  if (!link) return;
+  if (originalFaviconHref === null) {
+    originalFaviconHref = link.getAttribute('href') || '/api/brand/favicon';
+  }
+  if (count <= 0) {
+    if (link.href !== originalFaviconHref && link.getAttribute('href') !== originalFaviconHref) {
+      link.setAttribute('href', originalFaviconHref);
+    }
+    return;
+  }
+
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 64;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    // Base rounded purple tile
+    ctx.fillStyle = highlight ? '#DC2626' : '#6D28D9';
+    ctx.beginPath();
+    ctx.roundRect(4, 4, 56, 56, 16);
+    ctx.fill();
+
+    // Inner bell/badge count
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = 'bold 34px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const label = count > 9 ? '9+' : String(count);
+    ctx.fillText(label, 32, 34);
+
+    link.setAttribute('href', canvas.toDataURL('image/png'));
+  } catch {
+    // Ignore canvas errors
+  }
 }
 
 export function interpolateTemplate(
