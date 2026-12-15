@@ -345,6 +345,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const unreadInternalCount = useMemo(() => {
     return (activeCompany.internalMessages || []).filter((m) => {
+      if ((m.clearedByUsers || []).includes(activeUser.id)) return false;
       if (m.senderId === activeUser.id) return false;
       const isForMe =
         !m.recipientId || m.recipientId === 'all' || m.recipientId === activeUser.id;

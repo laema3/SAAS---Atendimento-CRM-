@@ -386,7 +386,8 @@ interface CrmContextValue {
     pass: string
   ) => Promise<{ ok: boolean; blocked?: boolean; error?: string; companyName?: string }>;
   sendInternalMessage: (text: string, recipientId?: string, recipientName?: string) => void;
-  markInternalMessagesAsRead: () => void;
+  markInternalMessagesAsRead: (partnerId?: string) => void;
+  clearInternalConversation: (partnerId: string) => void;
 }
 
 const CrmContext = createContext<CrmContextValue | null>(null);
@@ -2009,16 +2010,25 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const mergedReads = Array.from(
         new Set([...(prev.readByUsers || []), ...(m.readByUsers || [])])
       );
+      const mergedCleared = Array.from(
+        new Set([...(prev.clearedByUsers || []), ...(m.clearedByUsers || [])])
+      );
       byId.set(m.id, {
         ...prev,
         ...m,
         read: Boolean(prev.read || m.read),
         ...(mergedReads.length > 0 ? { readByUsers: mergedReads } : {}),
+        ...(mergedCleared.length > 0 ? { clearedByUsers: mergedCleared } : {}),
       });
     };
     for (const m of msgsA) upsert(m);
     for (const m of msgsB) upsert(m);
     return Array.from(byId.values())
+      .filter((m) => {
+        if (!m.recipientId || m.recipientId === 'all') return true;
+        const cleared = m.clearedByUsers || [];
+        return !(m.senderId && cleared.includes(m.senderId) && cleared.includes(m.recipientId));
+      })
       .sort((a, b) => (a.timestampMs || 0) - (b.timestampMs || 0) || a.id.localeCompare(b.id))
       .slice(-300);
   };
@@ -2585,6 +2595,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const newlyReceivedForMe = finalInternalMessages.filter((m) => {
           if (localIds.has(m.id)) return false;
           if (seenInternalMsgIdsRef.current.has(m.id)) return false;
+          if ((m.clearedByUsers || []).includes(currentUid)) return false;
           if (m.senderId === currentUid) return false;
           const isForMe =
             !m.recipientId || m.recipientId === 'all' || m.recipientId === currentUid;
@@ -6536,51 +6547,111 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [activeUser.id, activeUser.name]
   );
 
-  const markInternalMessagesAsRead = useCallback(() => {
-    const currentMsgs = activeCompanyRef.current.internalMessages || [];
-    const hasUnreadForMe = currentMsgs.some((m) => {
-      if (m.senderId === activeUser.id) return false;
-      const isForMe =
-        !m.recipientId || m.recipientId === 'all' || m.recipientId === activeUser.id;
-      if (!isForMe) return false;
-      const isReadByMe = Array.isArray(m.readByUsers)
-        ? m.readByUsers.includes(activeUser.id)
-        : Boolean(m.recipientId && m.recipientId !== 'all' && m.read);
-      return !isReadByMe;
-    });
-    if (!hasUnreadForMe) return;
-
-    lastLocalMutationAtRef.current = Date.now();
-    hasPendingLocalWorkspaceEditRef.current = true;
-    isApplyingRemoteRef.current = false;
-    setActiveCompany((comp) => {
-      let updated = false;
-      const nextMsgs = (comp.internalMessages || []).map((m) => {
-        if (m.senderId === activeUser.id) return m;
-        const isForMe =
-          !m.recipientId || m.recipientId === 'all' || m.recipientId === activeUser.id;
-        if (!isForMe) return m;
-        const readList = Array.isArray(m.readByUsers) ? m.readByUsers : [];
-        const isReadByMe = Array.isArray(m.readByUsers)
-          ? readList.includes(activeUser.id)
-          : Boolean(m.recipientId && m.recipientId !== 'all' && m.read);
-        if (!isReadByMe) {
-          updated = true;
-          return {
-            ...m,
-            readByUsers: Array.from(new Set([...readList, activeUser.id])),
-            read: true,
-          };
+  const markInternalMessagesAsRead = useCallback(
+    (partnerId?: string) => {
+      const matchesPartner = (m: InternalChatMessage) => {
+        if (!partnerId) {
+          return !m.recipientId || m.recipientId === 'all' || m.recipientId === activeUser.id;
         }
-        return m;
-      });
-      if (!updated) return comp;
-      return {
-        ...comp,
-        internalMessages: nextMsgs,
+        if (partnerId === 'all') {
+          return !m.recipientId || m.recipientId === 'all';
+        }
+        return m.senderId === partnerId && m.recipientId === activeUser.id;
       };
-    });
-  }, [activeUser.id]);
+
+      const currentMsgs = activeCompanyRef.current.internalMessages || [];
+      const hasUnreadForMe = currentMsgs.some((m) => {
+        if ((m.clearedByUsers || []).includes(activeUser.id)) return false;
+        if (m.senderId === activeUser.id) return false;
+        if (!matchesPartner(m)) return false;
+        const isReadByMe = Array.isArray(m.readByUsers)
+          ? m.readByUsers.includes(activeUser.id)
+          : Boolean(m.recipientId && m.recipientId !== 'all' && m.read);
+        return !isReadByMe;
+      });
+      if (!hasUnreadForMe) return;
+
+      lastLocalMutationAtRef.current = Date.now();
+      hasPendingLocalWorkspaceEditRef.current = true;
+      isApplyingRemoteRef.current = false;
+      setActiveCompany((comp) => {
+        let updated = false;
+        const nextMsgs = (comp.internalMessages || []).map((m) => {
+          if ((m.clearedByUsers || []).includes(activeUser.id)) return m;
+          if (m.senderId === activeUser.id) return m;
+          if (!matchesPartner(m)) return m;
+          const readList = Array.isArray(m.readByUsers) ? m.readByUsers : [];
+          const isReadByMe = Array.isArray(m.readByUsers)
+            ? readList.includes(activeUser.id)
+            : Boolean(m.recipientId && m.recipientId !== 'all' && m.read);
+          if (!isReadByMe) {
+            updated = true;
+            return {
+              ...m,
+              readByUsers: Array.from(new Set([...readList, activeUser.id])),
+              read: true,
+            };
+          }
+          return m;
+        });
+        if (!updated) return comp;
+        return {
+          ...comp,
+          internalMessages: nextMsgs,
+        };
+      });
+    },
+    [activeUser.id]
+  );
+
+  const clearInternalConversation = useCallback(
+    (partnerId: string) => {
+      const targetId = partnerId || 'all';
+      const belongsToConversation = (m: InternalChatMessage) => {
+        if (targetId === 'all') {
+          return !m.recipientId || m.recipientId === 'all';
+        }
+        return (
+          (m.senderId === activeUser.id && m.recipientId === targetId) ||
+          (m.senderId === targetId && m.recipientId === activeUser.id)
+        );
+      };
+
+      const currentMsgs = activeCompanyRef.current.internalMessages || [];
+      const hasAnyToClear = currentMsgs.some(
+        (m) => belongsToConversation(m) && !(m.clearedByUsers || []).includes(activeUser.id)
+      );
+      if (!hasAnyToClear) return;
+
+      lastLocalMutationAtRef.current = Date.now();
+      hasPendingLocalWorkspaceEditRef.current = true;
+      isApplyingRemoteRef.current = false;
+      setActiveCompany((comp) => {
+        const nextMsgs = (comp.internalMessages || [])
+          .map((m) => {
+            if (!belongsToConversation(m)) return m;
+            const prevCleared = Array.isArray(m.clearedByUsers) ? m.clearedByUsers : [];
+            const prevRead = Array.isArray(m.readByUsers) ? m.readByUsers : [];
+            return {
+              ...m,
+              read: m.senderId === activeUser.id ? m.read : true,
+              readByUsers: Array.from(new Set([...prevRead, activeUser.id])),
+              clearedByUsers: Array.from(new Set([...prevCleared, activeUser.id])),
+            };
+          })
+          .filter((m) => {
+            if (!m.recipientId || m.recipientId === 'all') return true;
+            const cleared = m.clearedByUsers || [];
+            return !(m.senderId && cleared.includes(m.senderId) && cleared.includes(m.recipientId));
+          });
+        return {
+          ...comp,
+          internalMessages: nextMsgs,
+        };
+      });
+    },
+    [activeUser.id]
+  );
 
   return (
     <CrmContext.Provider
@@ -6648,6 +6719,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         smartLogin,
         sendInternalMessage,
         markInternalMessagesAsRead,
+        clearInternalConversation,
       }}
     >
       {children}

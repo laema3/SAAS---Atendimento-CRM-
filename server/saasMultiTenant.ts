@@ -657,16 +657,33 @@ export async function saveCompanyWorkspaceRecord(
         ? (m.readByUsers as string[])
         : [];
       const mergedReads = Array.from(new Set([...prevReads, ...currReads]));
+      const prevCleared = Array.isArray(prev.clearedByUsers)
+        ? (prev.clearedByUsers as string[])
+        : [];
+      const currCleared = Array.isArray(m.clearedByUsers)
+        ? (m.clearedByUsers as string[])
+        : [];
+      const mergedCleared = Array.from(new Set([...prevCleared, ...currCleared]));
       byId.set(m.id, {
         ...prev,
         ...m,
         read: Boolean(prev.read || m.read),
         ...(mergedReads.length > 0 ? { readByUsers: mergedReads } : {}),
+        ...(mergedCleared.length > 0 ? { clearedByUsers: mergedCleared } : {}),
       });
     };
     for (const m of existingInternalMsgs) upsertMsg(m);
     for (const m of incomingMsgs) upsertMsg(m);
     const mergedList = Array.from(byId.values())
+      .filter((m) => {
+        const recId = typeof m.recipientId === 'string' ? m.recipientId : 'all';
+        if (!recId || recId === 'all') return true;
+        const senderId = typeof m.senderId === 'string' ? m.senderId : '';
+        const cleared = Array.isArray(m.clearedByUsers)
+          ? (m.clearedByUsers as string[])
+          : [];
+        return !(senderId && cleared.includes(senderId) && cleared.includes(recId));
+      })
       .sort((a, b) => (Number(a.timestampMs) || 0) - (Number(b.timestampMs) || 0))
       .slice(-300);
     return {

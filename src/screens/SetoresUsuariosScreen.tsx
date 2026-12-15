@@ -51,39 +51,106 @@ export const SetoresUsuariosScreen: React.FC = () => {
     isSuperAdmin,
     sendInternalMessage,
     markInternalMessagesAsRead,
+    clearInternalConversation,
   } = useCrm();
 
-  const unreadInternalCount = useMemo(() => {
-    return (activeCompany.internalMessages || []).filter((m) => {
-      if (m.senderId === activeUser.id) return false;
+  const unreadByPartnerId = useMemo(() => {
+    const counts = new Map<string, number>();
+    let latestUnreadPartner: string | null = null;
+    let latestUnreadTs = -1;
+    for (const m of activeCompany.internalMessages || []) {
+      if ((m.clearedByUsers || []).includes(activeUser.id)) continue;
+      if (m.senderId === activeUser.id) continue;
       const isForMe =
         !m.recipientId || m.recipientId === 'all' || m.recipientId === activeUser.id;
-      if (!isForMe) return false;
+      if (!isForMe) continue;
       const isReadByMe = Array.isArray(m.readByUsers)
         ? m.readByUsers.includes(activeUser.id)
         : Boolean(m.recipientId && m.recipientId !== 'all' && m.read);
-      return !isReadByMe;
-    }).length;
+      if (isReadByMe) continue;
+      const partnerKey =
+        !m.recipientId || m.recipientId === 'all' ? 'all' : m.senderId;
+      counts.set(partnerKey, (counts.get(partnerKey) || 0) + 1);
+      if ((m.timestampMs || 0) >= latestUnreadTs) {
+        latestUnreadTs = m.timestampMs || 0;
+        latestUnreadPartner = partnerKey;
+      }
+    }
+    return { counts, latestUnreadPartner };
   }, [activeCompany.internalMessages, activeUser.id]);
+
+  const unreadInternalCount = useMemo(() => {
+    let total = 0;
+    unreadByPartnerId.counts.forEach((v) => {
+      total += v;
+    });
+    return total;
+  }, [unreadByPartnerId]);
 
   const [screenTab, setScreenTab] = useState<'setores_usuarios' | 'monitor_chat'>(() =>
     unreadInternalCount > 0 ? 'monitor_chat' : 'setores_usuarios'
   );
   const [internalText, setInternalText] = useState('');
-  const [internalRecipientId, setInternalRecipientId] = useState<string>('all');
+  const [internalRecipientId, setInternalRecipientId] = useState<string>(() =>
+    unreadByPartnerId.latestUnreadPartner || 'all'
+  );
+  const [pendingSwitchRecipientId, setPendingSwitchRecipientId] = useState<string | null>(null);
+  const [confirmClearCurrentOnly, setConfirmClearCurrentOnly] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
+
+  const currentConversationMsgs = useMemo(() => {
+    return (activeCompany.internalMessages || []).filter((m) => {
+      if ((m.clearedByUsers || []).includes(activeUser.id)) return false;
+      if (internalRecipientId === 'all') {
+        return !m.recipientId || m.recipientId === 'all';
+      }
+      return (
+        (m.senderId === activeUser.id && m.recipientId === internalRecipientId) ||
+        (m.senderId === internalRecipientId && m.recipientId === activeUser.id)
+      );
+    });
+  }, [activeCompany.internalMessages, activeUser.id, internalRecipientId]);
+
+  const getRecipientDisplayName = (targetId: string): string => {
+    if (targetId === 'all') return 'Todos da Equipe (Geral)';
+    return activeCompany.users.find((u) => u.id === targetId)?.name || 'Colega';
+  };
+
+  const handleRequestSwitchRecipient = (nextId: string) => {
+    if (!nextId || nextId === internalRecipientId) return;
+    if (currentConversationMsgs.length > 0) {
+      setPendingSwitchRecipientId(nextId);
+      setConfirmClearCurrentOnly(false);
+      return;
+    }
+    setInternalRecipientId(nextId);
+  };
+
+  const handleConfirmSwitchAndClear = () => {
+    if (confirmClearCurrentOnly) {
+      clearInternalConversation(internalRecipientId);
+      setConfirmClearCurrentOnly(false);
+      showToast('Conversa apagada com sucesso.', 'info');
+      return;
+    }
+    if (!pendingSwitchRecipientId) return;
+    clearInternalConversation(internalRecipientId);
+    setInternalRecipientId(pendingSwitchRecipientId);
+    setPendingSwitchRecipientId(null);
+    setInternalText('');
+  };
 
   useEffect(() => {
     if (screenTab === 'monitor_chat') {
-      markInternalMessagesAsRead();
+      markInternalMessagesAsRead(internalRecipientId);
     }
-  }, [screenTab, markInternalMessagesAsRead, activeCompany.internalMessages]);
+  }, [screenTab, internalRecipientId, markInternalMessagesAsRead, activeCompany.internalMessages]);
 
   useEffect(() => {
     if (screenTab === 'monitor_chat') {
       chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [screenTab, activeCompany.internalMessages?.length]);
+  }, [screenTab, internalRecipientId, currentConversationMsgs.length]);
 
   const isAdminOrMaster =
     activeUser.role === 'master' || activeUser.role === 'administrativo';
@@ -735,105 +802,148 @@ export const SetoresUsuariosScreen: React.FC = () => {
           {/* Internal Team Chat */}
           <div className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-xs space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
-              <h3 className="font-display font-bold text-base text-slate-900 flex items-center gap-2">
-                <MessageSquare className="w-5 h-5 text-[#6D28D9]" />
-                Chat Interno da Equipe
-              </h3>
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-slate-500">Enviar para:</span>
+              <div>
+                <h3 className="font-display font-bold text-base text-slate-900 flex items-center gap-2">
+                  <MessageSquare className="w-5 h-5 text-[#6D28D9]" />
+                  Chat Interno da Equipe
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Conversa atual:{' '}
+                  <strong className="text-slate-700">
+                    {getRecipientDisplayName(internalRecipientId)}
+                  </strong>
+                  {currentConversationMsgs.length > 0 &&
+                    ' · Trocar de pessoa apaga a conversa anterior'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs text-slate-500">Conversar com:</span>
                 <select
                   value={internalRecipientId}
-                  onChange={(e) => setInternalRecipientId(e.target.value)}
+                  onChange={(e) => handleRequestSwitchRecipient(e.target.value)}
                   className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
                 >
-                  <option value="all">📢 Todos da Equipe (Geral)</option>
+                  <option value="all">
+                    📢 Todos da Equipe (Geral)
+                    {(unreadByPartnerId.counts.get('all') || 0) > 0
+                      ? ` (${unreadByPartnerId.counts.get('all')} nova)`
+                      : ''}
+                  </option>
                   {activeCompany.users
                     .filter((u) => u.id !== activeUser.id)
-                    .map((u) => (
-                      <option key={u.id} value={u.id}>
-                        👤 {u.name} ({u.role === 'master' ? 'Master' : u.role === 'administrativo' ? 'Admin' : 'Atendente'})
-                      </option>
-                    ))}
+                    .map((u) => {
+                      const uUnread = unreadByPartnerId.counts.get(u.id) || 0;
+                      return (
+                        <option key={u.id} value={u.id}>
+                          👤 {u.name} ({u.role === 'master' ? 'Master' : u.role === 'administrativo' ? 'Admin' : 'Atendente'})
+                          {uUnread > 0 ? ` • ${uUnread} não lida${uUnread > 1 ? 's' : ''}` : ''}
+                        </option>
+                      );
+                    })}
                 </select>
+                {currentConversationMsgs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingSwitchRecipientId(null);
+                      setConfirmClearCurrentOnly(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold transition-colors"
+                    title="Apagar conversa atual"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Apagar</span>
+                  </button>
+                )}
               </div>
             </div>
 
+            {/* Unread call pills from other colleagues / general chat */}
+            {Array.from(unreadByPartnerId.counts.entries()).some(
+              ([pid, count]) => pid !== internalRecipientId && count > 0
+            ) && (
+              <div className="flex flex-wrap items-center gap-2 px-3 py-2 rounded-xl bg-red-50/70 border border-red-200/80">
+                <span className="text-[11px] font-bold text-red-700">
+                  Novas mensagens aguardando em outra conversa:
+                </span>
+                {Array.from(unreadByPartnerId.counts.entries())
+                  .filter(([pid, count]) => pid !== internalRecipientId && count > 0)
+                  .map(([pid, count]) => (
+                    <button
+                      key={pid}
+                      type="button"
+                      onClick={() => handleRequestSwitchRecipient(pid)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white border border-red-300 hover:bg-red-50 text-xs font-semibold text-slate-800 shadow-2xs transition-colors"
+                    >
+                      <span>{pid === 'all' ? 'Todos da Equipe' : getRecipientDisplayName(pid)}</span>
+                      <span className="tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded-full text-white bg-red-600 animate-pulse leading-none">
+                        {count}
+                      </span>
+                    </button>
+                  ))}
+              </div>
+            )}
+
             <div className="h-[360px] overflow-y-auto space-y-3 p-3 bg-slate-50/70 rounded-xl border border-slate-200/70">
-              {(() => {
-                const visibleMsgs = (activeCompany.internalMessages || []).filter((m) => {
-                  if (!m.recipientId || m.recipientId === 'all') return true;
-                  if (m.senderId === activeUser.id || m.recipientId === activeUser.id) return true;
-                  if (activeUser.role === 'master' || activeUser.role === 'administrativo') return true;
-                  return false;
-                });
-
-                if (visibleMsgs.length === 0) {
-                  return (
-                    <div className="h-full flex flex-col items-center justify-center text-center p-6 text-slate-400">
-                      <MessageSquare className="w-8 h-8 mb-2 opacity-50" />
-                      <p className="text-xs font-semibold text-slate-600">Nenhuma mensagem interna ainda.</p>
-                      <p className="text-[11px] text-slate-400 mt-0.5">Envie uma mensagem em grupo ou escolha um atendente em particular.</p>
-                    </div>
-                  );
-                }
-
-                return (
-                  <>
-                    {visibleMsgs.map((m) => {
-                      const isMe = m.senderId === activeUser.id;
-                      const isPrivate = m.recipientId && m.recipientId !== 'all';
-                      const recipientObj = isPrivate
-                        ? activeCompany.users.find((u) => u.id === m.recipientId)
-                        : null;
-                      return (
-                        <div
-                          key={m.id}
-                          className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
-                        >
-                          <div className="flex flex-wrap items-center gap-1.5 mb-1 px-1">
-                            <span className="text-[11px] font-bold text-slate-700">
-                              {m.senderName}
+              {currentConversationMsgs.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center text-center p-6 text-slate-400">
+                  <MessageSquare className="w-8 h-8 mb-2 opacity-50" />
+                  <p className="text-xs font-semibold text-slate-600">
+                    Nenhuma mensagem nesta conversa com{' '}
+                    {getRecipientDisplayName(internalRecipientId)}.
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {internalRecipientId === 'all'
+                      ? 'Envie uma mensagem para toda a equipe ou escolha um atendente acima para conversar no privado.'
+                      : 'As conversas individuais ficam separadas. Ao trocar de pessoa, a conversa anterior é apagada mediante confirmação.'}
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {currentConversationMsgs.map((m) => {
+                    const isMe = m.senderId === activeUser.id;
+                    const isPrivate = m.recipientId && m.recipientId !== 'all';
+                    const recipientObj = isPrivate
+                      ? activeCompany.users.find((u) => u.id === m.recipientId)
+                      : null;
+                    return (
+                      <div
+                        key={m.id}
+                        className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5 mb-1 px-1">
+                          <span className="text-[11px] font-bold text-slate-700">
+                            {m.senderName}
+                          </span>
+                          {isPrivate && (
+                            <span className="px-2 py-0.5 rounded bg-purple-100 text-[#6D28D9] text-[10px] font-semibold">
+                              🔒 Privado para{' '}
+                              {m.recipientId === activeUser.id
+                                ? 'você'
+                                : recipientObj?.name || m.recipientName || 'Colega'}
                             </span>
-                            {isPrivate && (
-                              <span className="px-2 py-0.5 rounded bg-purple-100 text-[#6D28D9] text-[10px] font-semibold">
-                                🔒 Privado para{' '}
-                                {m.recipientId === activeUser.id
-                                  ? 'você'
-                                  : recipientObj?.name || m.recipientName || 'Colega'}
-                              </span>
-                            )}
-                            {!isMe && m.senderId && (
-                              <button
-                                type="button"
-                                onClick={() => setInternalRecipientId(m.senderId)}
-                                className="px-1.5 py-0.5 rounded bg-slate-200/70 hover:bg-purple-100 text-slate-600 hover:text-[#6D28D9] text-[10px] font-semibold transition-colors"
-                                title={`Responder no privado para ${m.senderName}`}
-                              >
-                                Responder no privado
-                              </button>
-                            )}
-                            <span className="text-[10px] text-slate-400 tabular-nums">
-                              {m.timestamp}
-                            </span>
-                          </div>
-                          <div
-                            className={`max-w-[85%] sm:max-w-[70%] rounded-2xl px-4 py-2.5 text-xs sm:text-sm shadow-2xs ${
-                              isMe
-                                ? 'bg-[#6D28D9] text-white rounded-tr-xs'
-                                : isPrivate && m.recipientId === activeUser.id
-                                ? 'bg-purple-50 text-slate-900 border border-purple-200 rounded-tl-xs'
-                                : 'bg-white text-slate-800 border border-slate-200/80 rounded-tl-xs'
-                            }`}
-                          >
-                            {m.text}
-                          </div>
+                          )}
+                          <span className="text-[10px] text-slate-400 tabular-nums">
+                            {m.timestamp}
+                          </span>
                         </div>
-                      );
-                    })}
-                    <div ref={chatEndRef} />
-                  </>
-                );
-              })()}
+                        <div
+                          className={`max-w-[85%] sm:max-w-[70%] rounded-2xl px-4 py-2.5 text-xs sm:text-sm shadow-2xs ${
+                            isMe
+                              ? 'bg-[#6D28D9] text-white rounded-tr-xs'
+                              : isPrivate && m.recipientId === activeUser.id
+                              ? 'bg-purple-50 text-slate-900 border border-purple-200 rounded-tl-xs'
+                              : 'bg-white text-slate-800 border border-slate-200/80 rounded-tl-xs'
+                          }`}
+                        >
+                          {m.text}
+                        </div>
+                      </div>
+                    );
+                  })}
+                  <div ref={chatEndRef} />
+                </>
+              )}
             </div>
 
             <form
@@ -1814,6 +1924,68 @@ export const SetoresUsuariosScreen: React.FC = () => {
                 className="flex-1 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-sm font-medium"
               >
                 Sim, excluir
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Confirmação para apagar conversa anterior ao trocar de pessoa no Chat Interno */}
+      {(pendingSwitchRecipientId || confirmClearCurrentOnly) && (
+        <div className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden p-6 space-y-4">
+            <div className="w-12 h-12 rounded-full bg-amber-50 text-amber-600 flex items-center justify-center mx-auto">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <div className="text-center space-y-1.5">
+              <h3 className="font-display font-bold text-base text-slate-900">
+                {confirmClearCurrentOnly
+                  ? 'Apagar conversa atual?'
+                  : 'A conversa anterior será apagada'}
+              </h3>
+              <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                {confirmClearCurrentOnly ? (
+                  <>
+                    Tem certeza que deseja apagar toda a conversa atual com{' '}
+                    <span className="font-semibold text-slate-900">
+                      {getRecipientDisplayName(internalRecipientId)}
+                    </span>
+                    ?
+                  </>
+                ) : (
+                  <>
+                    Você possui uma conversa ativa com{' '}
+                    <span className="font-semibold text-slate-900">
+                      {getRecipientDisplayName(internalRecipientId)}
+                    </span>
+                    . Ao trocar para{' '}
+                    <span className="font-semibold text-[#6D28D9]">
+                      {getRecipientDisplayName(pendingSwitchRecipientId || 'all')}
+                    </span>
+                    , a conversa anterior será apagada para liberar a nova escolha.
+                  </>
+                )}
+              </p>
+            </div>
+            <div className="flex items-center gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingSwitchRecipientId(null);
+                  setConfirmClearCurrentOnly(false);
+                }}
+                className="flex-1 px-4 py-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmSwitchAndClear}
+                className="flex-1 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs sm:text-sm font-semibold shadow-xs"
+              >
+                {confirmClearCurrentOnly
+                  ? 'Sim, apagar conversa'
+                  : 'Apagar e liberar troca'}
               </button>
             </div>
           </div>
