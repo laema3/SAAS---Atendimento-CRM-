@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -44,6 +45,7 @@ import {
   ChannelType,
   ChatMessage,
   Contact,
+  Conversation,
   DEFAULT_CLOSING_CLIENT_MESSAGE,
   DEFAULT_CLOSING_REASONS,
   getMenuSectionLabel,
@@ -95,6 +97,114 @@ const CHANNEL_BADGE_META: Record<
     className: 'bg-blue-50 text-[#1877F2] border-blue-200',
   },
 };
+
+type SlaPulseLevel = 'none' | 'green' | 'blue' | 'red';
+
+function isAutomatedAgentMsg(m: ChatMessage): boolean {
+  if (m.sender !== 'agent') return false;
+  const id = m.id || '';
+  if (
+    id.startsWith('wa-auto-') ||
+    id.startsWith('wa-ai-') ||
+    id.startsWith('meta-auto-') ||
+    id.startsWith('meta-ai-') ||
+    id.startsWith('meta-ooh-')
+  ) {
+    return true;
+  }
+  const sn = (m.senderName || '').toLowerCase();
+  return (
+    sn.startsWith('atendimento automático') ||
+    sn.startsWith('ausência automática') ||
+    sn.startsWith('agendamento automático')
+  );
+}
+
+function getConversationSlaAlert(
+  conv: Conversation,
+  contactCreatedAt: string | undefined,
+  nowMs: number
+): { level: SlaPulseLevel; waitMinutes: number } {
+  if (conv.status === 'finalizada' || conv.aiTriageStatus === 'ativo') {
+    return { level: 'none', waitMinutes: 0 };
+  }
+
+  const nowDate = new Date(nowMs);
+  const startOfTodayMs = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate(),
+    0,
+    0,
+    0,
+    0
+  ).getTime();
+
+  const msgs = Array.isArray(conv.messages) ? conv.messages : [];
+  if (msgs.length === 0) {
+    return { level: 'none', waitMinutes: 0 };
+  }
+
+  const getMsgMs = (m: ChatMessage): number =>
+    typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
+      ? m.timestampMs
+      : parseMessageTimestampMs(m.timestamp, m.id, contactCreatedAt);
+
+  // Regra válida apenas para conversas do dia
+  const latestMsgMs = getMsgMs(msgs[msgs.length - 1]);
+  if (!latestMsgMs || latestMsgMs < startOfTodayMs) {
+    return { level: 'none', waitMinutes: 0 };
+  }
+
+  let lastHumanAgentIdx = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i].sender === 'agent' && !isAutomatedAgentMsg(msgs[i])) {
+      lastHumanAgentIdx = i;
+      break;
+    }
+  }
+
+  const tailAfterHuman = msgs.slice(lastHumanAgentIdx + 1);
+  let waitStartMs = 0;
+
+  for (const m of tailAfterHuman) {
+    if (m.sender === 'client') {
+      const ts = getMsgMs(m);
+      if (ts >= startOfTodayMs && ts <= nowMs + 60_000) {
+        waitStartMs = ts;
+        break;
+      }
+    }
+  }
+
+  if (!waitStartMs && conv.unanswered) {
+    for (let i = tailAfterHuman.length - 1; i >= 0; i--) {
+      const ts = getMsgMs(tailAfterHuman[i]);
+      if (ts >= startOfTodayMs && ts <= nowMs + 60_000) {
+        waitStartMs = ts;
+        break;
+      }
+    }
+  }
+
+  if (!waitStartMs) {
+    return { level: 'none', waitMinutes: 0 };
+  }
+
+  const elapsedMs = nowMs - waitStartMs;
+  const waitMinutes = Math.max(0, Math.floor(elapsedMs / 60_000));
+  if (elapsedMs > 10 * 60 * 1000) {
+    return { level: 'red', waitMinutes };
+  }
+  if (elapsedMs > 5 * 60 * 1000) {
+    return { level: 'blue', waitMinutes };
+  }
+  if (elapsedMs > 3 * 60 * 1000) {
+    return { level: 'green', waitMinutes };
+  }
+
+  return { level: 'none', waitMinutes: 0 };
+}
 
 const getContactAvatarBg = (name: string): string => {
   const map: Record<string, string> = {
@@ -791,6 +901,14 @@ export const CaixaEntradaScreen: React.FC = () => {
   useEffect(() => {
     setVisibleConvLimit(80);
   }, [activeCompany.id, filterTab, channelFilter, searchTerm]);
+
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const resolveContact = (contactId: string) => {
     const existing = contactsIndex.byId.get(contactId);
@@ -2533,17 +2651,28 @@ export const CaixaEntradaScreen: React.FC = () => {
                 contact.createdAt
               );
               const displayLastMessage = newestConvMsg?.text || conv.lastMessage;
+              const slaAlert = getConversationSlaAlert(
+                conv,
+                contact.createdAt,
+                nowMs
+              );
+              const slaCardClass =
+                slaAlert.level === 'red'
+                  ? 'sla-pulse-red'
+                  : slaAlert.level === 'blue'
+                  ? 'sla-pulse-blue'
+                  : slaAlert.level === 'green'
+                  ? 'sla-pulse-green'
+                  : isSelected
+                  ? 'bg-[#DCFCE7] shadow-2xs border border-transparent'
+                  : 'bg-transparent hover:bg-slate-50 border border-transparent';
 
               return (
                 <button
                   key={conv.id}
                   type="button"
                   onClick={() => handleSelectConversation(conv.id)}
-                  className={`w-[calc(100%-16px)] mx-2 my-0.5 text-left p-3 rounded-xl transition-all flex items-start gap-3 ${
-                    isSelected
-                      ? 'bg-[#DCFCE7] shadow-2xs'
-                      : 'bg-transparent hover:bg-slate-50'
-                  }`}
+                  className={`w-[calc(100%-16px)] mx-2 my-1 text-left p-3 rounded-xl transition-all flex items-start gap-3 ${slaCardClass}`}
                 >
                   <ContactAvatar
                     companyId={activeCompany.id || 'laema'}
@@ -2571,6 +2700,20 @@ export const CaixaEntradaScreen: React.FC = () => {
                       {displayLastMessage}
                     </div>
                     <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                      {slaAlert.level !== 'none' && (
+                        <span
+                          className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full text-white tabular-nums shadow-2xs ${
+                            slaAlert.level === 'red'
+                              ? 'bg-red-600'
+                              : slaAlert.level === 'blue'
+                              ? 'bg-blue-600'
+                              : 'bg-emerald-600'
+                          }`}
+                        >
+                          <Clock className="w-2.5 h-2.5" />
+                          {slaAlert.waitMinutes} min sem atendimento
+                        </span>
+                      )}
                       {conv.status !== 'finalizada' &&
                         conv.claimedByAssignee &&
                         conv.assigneeId && (
