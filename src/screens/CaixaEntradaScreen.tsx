@@ -1081,6 +1081,31 @@ export const CaixaEntradaScreen: React.FC = () => {
     return resolveContact(activeConversation.contactId);
   }, [activeConversation, activeCompany.contacts]);
 
+  // Immediately move selection off any conversation that was finalized (manually or automatically by the system)
+  // whenever the user is viewing an open tab (anything other than 'fechadas').
+  useEffect(() => {
+    if (filterTab === 'fechadas' || !selectedConversationId) return;
+    const selectedConv = activeCompany.conversations.find(
+      (c) => c.id === selectedConversationId
+    );
+    if (selectedConv && selectedConv.status === 'finalizada') {
+      const nextOpen =
+        filteredConversations.find(
+          (c) => c.id !== selectedConversationId && c.status !== 'finalizada'
+        ) || null;
+      setSelectedConversationId(nextOpen ? nextOpen.id : null);
+      if (!nextOpen) {
+        setMobileView('list');
+      }
+    }
+  }, [
+    activeCompany.conversations,
+    filteredConversations,
+    filterTab,
+    selectedConversationId,
+    setSelectedConversationId,
+  ]);
+
   // Sort messages inside the active conversation in natural WhatsApp chronological order (oldest at top, latest at bottom right above the input)
   const orderedActiveMessages = useMemo(() => {
     if (!activeConversation) return [];
@@ -1956,12 +1981,14 @@ export const CaixaEntradaScreen: React.FC = () => {
       return;
     }
 
+    const reopenNowMs = Date.now();
     const sysMsg: ChatMessage = {
-      id: `sys-${Date.now()}`,
+      id: `sys-reopen-${reopenNowMs}`,
       sender: 'system',
       type: 'system',
       text: `Conversa reaberta por ${activeUser.name}.`,
-      timestamp: formatCurrentTime(),
+      timestamp: formatCurrentTime(reopenNowMs),
+      timestampMs: reopenNowMs,
     };
     updateActiveCompany((comp) => ({
       ...comp,

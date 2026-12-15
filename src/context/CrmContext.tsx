@@ -81,6 +81,7 @@ import {
   formatDateTimeNow,
   getConversationLatestTimestampMs,
   interpolateTemplate,
+  isConversationLatestLifecycleClosed,
   isConversationVisibleToUser,
   parseDueDateTimeMs,
   parseMessageTimestampMs,
@@ -2587,22 +2588,54 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           restoredFromLocal = true;
         }
         mergedMsgs.sort((a, b) => {
-          const ta = parseMessageTimestampMs(a.timestamp, a.id);
-          const tb = parseMessageTimestampMs(b.timestamp, b.id);
+          const ta = a.timestampMs || parseMessageTimestampMs(a.timestamp, a.id);
+          const tb = b.timestampMs || parseMessageTimestampMs(b.timestamp, b.id);
           return ta - tb;
         });
         const lastMsgObj = mergedMsgs[mergedMsgs.length - 1];
         const preferRemoteMeta =
           (rc.transfersCount || 0) >= (lc.transfersCount || 0);
         const baseConv = preferRemoteMeta ? rc : lc;
-        convMap.set(lc.id, {
-          ...lc,
-          ...baseConv,
-          messages: mergedMsgs,
-          lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
-          lastMessageTime:
-            lastMsgObj?.timestamp || baseConv.lastMessageTime || lc.lastMessageTime,
-        });
+        const closedByLifecycle = isConversationLatestLifecycleClosed(mergedMsgs);
+        const closedSource =
+          lc.status === 'finalizada'
+            ? lc
+            : rc.status === 'finalizada'
+            ? rc
+            : baseConv;
+        const resolvedConv: Conversation = closedByLifecycle
+          ? {
+              ...lc,
+              ...baseConv,
+              status: 'finalizada',
+              unanswered: false,
+              unreadCount: 0,
+              claimedByAssignee: false,
+              aiTriageStatus: undefined,
+              aiTriageTurns: 0,
+              closedAt:
+                closedSource.closedAt || lastMsgObj?.timestamp || baseConv.closedAt,
+              closedBy: closedSource.closedBy || 'Sistema (Automático)',
+              closingReason:
+                closedSource.closingReason || 'Encerrado automaticamente',
+              closingNote: closedSource.closingNote,
+              messages: mergedMsgs,
+              lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
+              lastMessageTime:
+                lastMsgObj?.timestamp || baseConv.lastMessageTime || lc.lastMessageTime,
+            }
+          : {
+              ...lc,
+              ...baseConv,
+              messages: mergedMsgs,
+              lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
+              lastMessageTime:
+                lastMsgObj?.timestamp || baseConv.lastMessageTime || lc.lastMessageTime,
+            };
+        if (resolvedConv.status !== rc.status) {
+          restoredFromLocal = true;
+        }
+        convMap.set(lc.id, resolvedConv);
       }
     }
 
@@ -2803,22 +2836,53 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               mergedMsgs.push(m);
             }
             mergedMsgs.sort((a, b) => {
-              const ta = parseMessageTimestampMs(a.timestamp, a.id);
-              const tb = parseMessageTimestampMs(b.timestamp, b.id);
+              const ta = a.timestampMs || parseMessageTimestampMs(a.timestamp, a.id);
+              const tb = b.timestampMs || parseMessageTimestampMs(b.timestamp, b.id);
               return ta - tb;
             });
             const lastMsgObj = mergedMsgs[mergedMsgs.length - 1];
             const preferRemoteMeta =
               (rc.transfersCount || 0) >= (lc.transfersCount || 0);
             const baseConv = preferRemoteMeta ? rc : lc;
-            convMap.set(rc.id, {
-              ...lc,
-              ...baseConv,
-              messages: mergedMsgs,
-              lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
-              lastMessageTime:
-                lastMsgObj?.timestamp || baseConv.lastMessageTime || lc.lastMessageTime,
-            });
+            const closedByLifecycle = isConversationLatestLifecycleClosed(mergedMsgs);
+            const closedSource =
+              lc.status === 'finalizada'
+                ? lc
+                : rc.status === 'finalizada'
+                ? rc
+                : baseConv;
+            convMap.set(
+              rc.id,
+              closedByLifecycle
+                ? {
+                    ...lc,
+                    ...baseConv,
+                    status: 'finalizada',
+                    unanswered: false,
+                    unreadCount: 0,
+                    claimedByAssignee: false,
+                    aiTriageStatus: undefined,
+                    aiTriageTurns: 0,
+                    closedAt:
+                      closedSource.closedAt || lastMsgObj?.timestamp || baseConv.closedAt,
+                    closedBy: closedSource.closedBy || 'Sistema (Automático)',
+                    closingReason:
+                      closedSource.closingReason || 'Encerrado automaticamente',
+                    closingNote: closedSource.closingNote,
+                    messages: mergedMsgs,
+                    lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
+                    lastMessageTime:
+                      lastMsgObj?.timestamp || baseConv.lastMessageTime || lc.lastMessageTime,
+                  }
+                : {
+                    ...lc,
+                    ...baseConv,
+                    messages: mergedMsgs,
+                    lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
+                    lastMessageTime:
+                      lastMsgObj?.timestamp || baseConv.lastMessageTime || lc.lastMessageTime,
+                  }
+            );
           }
         }
         finalConversations = Array.from(convMap.values()).sort((a, b) => {
@@ -5084,7 +5148,17 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const shouldNotifyClient =
         comp.settings.sendClosingMessageToClient !== false;
 
+      const alreadyClosedHealIds = new Set<string>();
+
       for (const conv of comp.conversations) {
+        if (
+          conv.status !== 'finalizada' &&
+          isConversationLatestLifecycleClosed(conv.messages)
+        ) {
+          alreadyClosedHealIds.add(conv.id);
+          continue;
+        }
+
         const contact = comp.contacts.find((ct) => ct.id === conv.contactId);
         if (!contact) continue;
 
@@ -5134,10 +5208,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       }
 
-      if (toClose.length === 0) return;
+      if (toClose.length === 0 && alreadyClosedHealIds.size === 0) return;
 
       const closedAtTime = formatCurrentTime(nowMs);
       const closeMap = new Map(toClose.map((item) => [item.convId, item]));
+      const allClosedIds = new Set<string>([
+        ...closeMap.keys(),
+        ...alreadyClosedHealIds,
+      ]);
 
       hasPendingLocalWorkspaceEditRef.current = true;
       isApplyingRemoteRef.current = false;
@@ -5158,6 +5236,22 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ...prev,
           deals: nextDeals,
           conversations: prev.conversations.map((c) => {
+            if (alreadyClosedHealIds.has(c.id) && c.status !== 'finalizada') {
+              const lastMsg = c.messages[c.messages.length - 1];
+              return {
+                ...c,
+                status: 'finalizada' as const,
+                unanswered: false,
+                unreadCount: 0,
+                claimedByAssignee: false,
+                aiTriageStatus: undefined,
+                aiTriageTurns: 0,
+                closingReason:
+                  c.closingReason || 'Encerrado automaticamente',
+                closedAt: c.closedAt || lastMsg?.timestamp || closedAtTime,
+                closedBy: c.closedBy || 'Sistema (Automático)',
+              };
+            }
             const item = closeMap.get(c.id);
             if (!item || c.status === 'finalizada') return c;
             const isStale3d = item.closeMode === 'stale_3d';
@@ -5209,6 +5303,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }),
         };
       });
+
+      setSelectedConversationId((prevSelected) =>
+        prevSelected && allClosedIds.has(prevSelected) ? null : prevSelected
+      );
 
       for (const item of toClose) {
         if (!item.shouldSendExternal || !item.closingText) continue;

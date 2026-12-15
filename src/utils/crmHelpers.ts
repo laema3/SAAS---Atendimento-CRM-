@@ -470,22 +470,73 @@ export function isConversationVisibleToUser(
   return true;
 }
 
+export function isClosingLifecycleMessage(m: {
+  id?: string;
+  sender?: string;
+  text?: string;
+}): boolean {
+  const mid = m.id || '';
+  const mtxt = m.text || '';
+  if (
+    mid.startsWith('sys-autoclose-') ||
+    mid.startsWith('msg-autoclose-') ||
+    mid.startsWith('msg-close-') ||
+    mid.startsWith('sys-close-')
+  ) {
+    return true;
+  }
+  if (
+    m.sender === 'system' &&
+    (mtxt.startsWith('Atendimento finalizado') ||
+      mtxt.startsWith('Atendimento fechado'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isReopenLifecycleMessage(m: {
+  id?: string;
+  sender?: string;
+  text?: string;
+}): boolean {
+  const mid = m.id || '';
+  const mtxt = m.text || '';
+  if (mid.startsWith('sys-reopen-')) {
+    return true;
+  }
+  if (m.sender === 'system' && mtxt.startsWith('Conversa reaberta')) {
+    return true;
+  }
+  return false;
+}
+
+export function isConversationLatestLifecycleClosed(
+  messages: Array<{ id?: string; sender?: string; text?: string }>
+): boolean {
+  for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+    const m = messages[idx];
+    if (!m) continue;
+    if (isClosingLifecycleMessage(m)) {
+      return true;
+    }
+    if (isReopenLifecycleMessage(m)) {
+      return false;
+    }
+    if (m.sender === 'client') {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function sliceMessagesSinceLastClosure<
   T extends { id?: string; sender?: string; text?: string }
 >(messages: T[]): T[] {
   let boundaryIdx = -1;
   for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
     const m = messages[idx];
-    const mid = m.id || '';
-    const mtxt = m.text || '';
-    if (
-      mid.startsWith('sys-autoclose-') ||
-      mid.startsWith('msg-autoclose-') ||
-      mid.startsWith('msg-close-') ||
-      (m.sender === 'system' &&
-        (mtxt.startsWith('Atendimento finalizado') ||
-          mtxt.startsWith('Conversa reaberta')))
-    ) {
+    if (isClosingLifecycleMessage(m) || isReopenLifecycleMessage(m)) {
       boundaryIdx = idx;
       break;
     }

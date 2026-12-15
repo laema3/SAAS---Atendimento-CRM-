@@ -59,6 +59,24 @@ export const FollowUpsScreen: React.FC = () => {
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [togglingAutoId, setTogglingAutoId] = useState<string | null>(null);
 
+  // Editar follow-up agendado (com confirmação)
+  const [editingFollowUpId, setEditingFollowUpId] = useState<string | null>(null);
+  const [editingFollowUpContactName, setEditingFollowUpContactName] = useState('');
+  const [pendingFollowUpEditConfirm, setPendingFollowUpEditConfirm] = useState<{
+    id: string;
+    contactName: string;
+    reason: string;
+    dueDate: string;
+    dueTime: string;
+    assigneeId: string;
+    autoSend: boolean;
+    customMessage: string;
+  } | null>(null);
+
+  // Editar modelo de mensagem automática de follow-up (com confirmação)
+  const [isEditingTemplate, setIsEditingTemplate] = useState(false);
+  const [confirmTemplateSaveOpen, setConfirmTemplateSaveOpen] = useState(false);
+
   // Regras automáticas: Adicionar / Editar / Excluir
   const [ruleModalOpen, setRuleModalOpen] = useState(false);
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
@@ -109,6 +127,8 @@ export const FollowUpsScreen: React.FC = () => {
   const openNewModal = () => {
     const hasContacts = activeCompany.contacts.length > 0;
     const defaultContactId = activeCompany.contacts[0]?.id || '';
+    setEditingFollowUpId(null);
+    setEditingFollowUpContactName('');
     setContactMode(hasContacts ? 'select' : 'new');
     setContactSearch('');
     setContactId(defaultContactId);
@@ -124,6 +144,23 @@ export const FollowUpsScreen: React.FC = () => {
     } else {
       setCustomMessage(buildDefaultMessage('Cliente', activeUser.id, true));
     }
+    setModalOpen(true);
+  };
+
+  const openEditFollowUpModal = (item: FollowUpItem) => {
+    setEditingFollowUpId(item.id);
+    setEditingFollowUpContactName(item.contactName);
+    setContactMode('select');
+    setContactId(item.contactId);
+    setReason(item.reason);
+    setDueDate(item.dueDate);
+    setDueTime(item.dueTime);
+    setAssigneeId(item.assigneeId);
+    setAutoSend(Boolean(item.autoSend));
+    setCustomMessage(
+      item.customMessage?.trim() ||
+        buildDefaultMessage(item.contactId, item.assigneeId)
+    );
     setModalOpen(true);
   };
 
@@ -428,21 +465,102 @@ export const FollowUpsScreen: React.FC = () => {
     openConversationForContact(item.contactId, body);
   };
 
-  const handleSaveTemplate = () => {
+  const handleRequestSaveTemplate = () => {
+    if (!templateDraft.trim()) {
+      showToast('Digite o texto do modelo de mensagem antes de salvar.', 'warning');
+      return;
+    }
+    setConfirmTemplateSaveOpen(true);
+  };
+
+  const handleConfirmSaveTemplate = () => {
     updateActiveCompany((comp) => ({
       ...comp,
       settings: {
         ...comp.settings,
-        followupTemplate: templateDraft,
+        followupTemplate: templateDraft.trim(),
       },
     }));
-    showToast('Modelo de mensagem de follow-up salvo.', 'success');
+    setConfirmTemplateSaveOpen(false);
+    setIsEditingTemplate(false);
+    showToast('Modelo de mensagem de follow-up atualizado com sucesso!', 'success');
+  };
+
+  const handleConfirmEditFollowUp = async () => {
+    if (!pendingFollowUpEditConfirm) return;
+    const payload = pendingFollowUpEditConfirm;
+    const existing = activeCompany.followups.find((f) => f.id === payload.id);
+    if (!existing) {
+      setPendingFollowUpEditConfirm(null);
+      return;
+    }
+
+    const updatedItem: FollowUpItem = {
+      ...existing,
+      reason: payload.reason,
+      dueDate: payload.dueDate,
+      dueTime: payload.dueTime,
+      group: computeFollowUpGroup(payload.dueDate, payload.dueTime),
+      assigneeId: payload.assigneeId,
+      autoSend: payload.autoSend,
+      customMessage: payload.customMessage,
+      autoSendStatus: payload.autoSend ? 'agendado' : undefined,
+      autoSendError: undefined,
+    };
+
+    updateActiveCompany((comp) => ({
+      ...comp,
+      followups: comp.followups.map((f) =>
+        f.id === updatedItem.id ? updatedItem : f
+      ),
+    }));
+
+    await cancelFollowUpOnServer(updatedItem.id);
+    if (updatedItem.autoSend) {
+      const res = await scheduleFollowUpOnServer(updatedItem);
+      if (!res.ok) {
+        showToast(
+          res.error ||
+            'Alteração salva, mas não foi possível reagendar o envio automático no servidor.',
+          'warning'
+        );
+      } else {
+        showToast(
+          `Mensagem automática de ${updatedItem.contactName} atualizada e reagendada!`,
+          'success'
+        );
+      }
+    } else {
+      showToast(
+        `Follow-up de ${updatedItem.contactName} atualizado com sucesso!`,
+        'success'
+      );
+    }
+
+    setPendingFollowUpEditConfirm(null);
+    setModalOpen(false);
+    setEditingFollowUpId(null);
+    setEditingFollowUpContactName('');
   };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!reason.trim()) {
       showToast('Por favor, informe o motivo ou ação do follow-up.', 'warning');
+      return;
+    }
+
+    if (editingFollowUpId) {
+      setPendingFollowUpEditConfirm({
+        id: editingFollowUpId,
+        contactName: editingFollowUpContactName || 'Contato',
+        reason: reason.trim(),
+        dueDate,
+        dueTime,
+        assigneeId,
+        autoSend,
+        customMessage: customMessage.trim(),
+      });
       return;
     }
 
@@ -760,6 +878,17 @@ export const FollowUpsScreen: React.FC = () => {
                             {!isDone && (
                               <button
                                 type="button"
+                                onClick={() => openEditFollowUpModal(item)}
+                                title="Editar mensagem e agendamento deste follow-up"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-violet-50 hover:border-violet-300 hover:text-[#6D28D9] text-xs font-medium whitespace-nowrap transition-colors"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                                Editar
+                              </button>
+                            )}
+                            {!isDone && (
+                              <button
+                                type="button"
                                 disabled={isToggling}
                                 onClick={() => void handleToggleAutoSend(item)}
                                 title={
@@ -942,66 +1071,117 @@ export const FollowUpsScreen: React.FC = () => {
 
           {/* Message Template with {nome} and {atendente} */}
           <div className="bg-white border border-slate-200/80 rounded-[12px] p-5 space-y-3">
-            <h3 className="font-display font-bold text-sm text-slate-900">
-              Modelo de mensagem de follow-up
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display font-bold text-sm text-slate-900">
+                Modelo de mensagem de follow-up
+              </h3>
+              {!isEditingTemplate && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTemplateDraft(activeCompany.settings.followupTemplate);
+                    setIsEditingTemplate(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-violet-50 hover:border-violet-300 hover:text-[#6D28D9] text-slate-700 text-xs font-semibold transition-colors"
+                >
+                  <Pencil className="w-3 h-3" />
+                  Editar
+                </button>
+              )}
+            </div>
             <p className="text-xs text-slate-500">
-              Usado automaticamente nos disparos agendados e ao clicar em &ldquo;Enviar agora&rdquo;. Insira variáveis:
+              Usado automaticamente nos disparos agendados e ao clicar em &ldquo;Enviar agora&rdquo;.
             </p>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => insertVar('{nome}')}
-                className="px-2 py-1 rounded-md bg-purple-50 text-[#6D28D9] text-xs font-semibold hover:bg-purple-100"
-              >
-                + {'{nome}'}
-              </button>
-              <button
-                type="button"
-                onClick={() => insertVar('{atendente}')}
-                className="px-2 py-1 rounded-md bg-purple-50 text-[#6D28D9] text-xs font-semibold hover:bg-purple-100"
-              >
-                + {'{atendente}'}
-              </button>
-            </div>
-            <textarea
-              rows={4}
-              value={templateDraft}
-              onChange={(e) => setTemplateDraft(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-[#6D28D9]"
-            />
-            <div className="p-3 rounded-lg bg-[#EFEAE2] border border-slate-200 text-xs text-slate-800">
-              <div className="text-[10px] font-semibold text-slate-500 mb-1">
-                Prévia preenchida
-              </div>
-              {interpolateTemplate(templateDraft, {
-                nome: 'Marina',
-                atendente: activeUser.name.split(' ')[0],
-              })}
-            </div>
-            <button
-              type="button"
-              onClick={handleSaveTemplate}
-              className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold"
-            >
-              <Save className="w-3.5 h-3.5" />
-              Salvar modelo
-            </button>
+            {isEditingTemplate ? (
+              <>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => insertVar('{nome}')}
+                    className="px-2 py-1 rounded-md bg-purple-50 text-[#6D28D9] text-xs font-semibold hover:bg-purple-100"
+                  >
+                    + {'{nome}'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => insertVar('{atendente}')}
+                    className="px-2 py-1 rounded-md bg-purple-50 text-[#6D28D9] text-xs font-semibold hover:bg-purple-100"
+                  >
+                    + {'{atendente}'}
+                  </button>
+                </div>
+                <textarea
+                  rows={4}
+                  value={templateDraft}
+                  onChange={(e) => setTemplateDraft(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-[#6D28D9]"
+                />
+                <div className="p-3 rounded-lg bg-[#EFEAE2] border border-slate-200 text-xs text-slate-800">
+                  <div className="text-[10px] font-semibold text-slate-500 mb-1">
+                    Prévia preenchida
+                  </div>
+                  {interpolateTemplate(templateDraft, {
+                    nome: 'Marina',
+                    atendente: activeUser.name.split(' ')[0],
+                  })}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTemplateDraft(activeCompany.settings.followupTemplate);
+                      setIsEditingTemplate(false);
+                    }}
+                    className="flex-1 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRequestSaveTemplate}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    Salvar modelo
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-800 whitespace-pre-wrap leading-relaxed">
+                  {activeCompany.settings.followupTemplate}
+                </div>
+                <div className="p-3 rounded-lg bg-[#EFEAE2] border border-slate-200 text-xs text-slate-800">
+                  <div className="text-[10px] font-semibold text-slate-500 mb-1">
+                    Prévia preenchida
+                  </div>
+                  {interpolateTemplate(activeCompany.settings.followupTemplate, {
+                    nome: 'Marina',
+                    atendente: activeUser.name.split(' ')[0],
+                  })}
+                </div>
+              </>
+            )}
           </div>
         </div>
       </div>
 
-      {/* Modal: Novo Follow-up */}
+      {/* Modal: Novo / Editar Follow-up */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="bg-white rounded-[12px] border border-slate-200 shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto">
             <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
               <h3 className="font-display font-bold text-base text-slate-900">
-                Agendar novo follow-up
+                {editingFollowUpId
+                  ? 'Editar mensagem automática / follow-up'
+                  : 'Agendar novo follow-up'}
               </h3>
               <button
                 type="button"
-                onClick={() => setModalOpen(false)}
+                onClick={() => {
+                  setModalOpen(false);
+                  setEditingFollowUpId(null);
+                }}
                 className="p-1 text-slate-400 hover:text-slate-700"
               >
                 <X className="w-5 h-5" />
@@ -1014,6 +1194,12 @@ export const FollowUpsScreen: React.FC = () => {
                   Destinatário do follow-up
                 </label>
 
+                {editingFollowUpId ? (
+                  <div className="px-3.5 py-2.5 rounded-lg bg-slate-50 border border-slate-200 text-sm font-semibold text-slate-800">
+                    {editingFollowUpContactName}
+                  </div>
+                ) : (
+                  <>
                 {/* Alternador de Modo */}
                 <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-lg mb-3">
                   <button
@@ -1170,6 +1356,8 @@ export const FollowUpsScreen: React.FC = () => {
                     </div>
                   </div>
                 )}
+                  </>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -1268,7 +1456,10 @@ export const FollowUpsScreen: React.FC = () => {
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setModalOpen(false)}
+                  onClick={() => {
+                    setModalOpen(false);
+                    setEditingFollowUpId(null);
+                  }}
                   className="px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-sm font-medium"
                 >
                   Cancelar
@@ -1277,7 +1468,11 @@ export const FollowUpsScreen: React.FC = () => {
                   type="submit"
                   className="px-4 py-2 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-medium"
                 >
-                  {autoSend ? 'Agendar envio automático' : 'Agendar lembrete'}
+                  {editingFollowUpId
+                    ? 'Salvar alteração'
+                    : autoSend
+                    ? 'Agendar envio automático'
+                    : 'Agendar lembrete'}
                 </button>
               </div>
             </form>
@@ -1446,6 +1641,99 @@ export const FollowUpsScreen: React.FC = () => {
                 className="px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-medium"
               >
                 Sim, excluir regra
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Confirmar alteração de Follow-up agendado */}
+      {pendingFollowUpEditConfirm && (
+        <div className="fixed inset-0 z-[60] bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="bg-white rounded-[12px] border border-slate-200 shadow-2xl w-full max-w-md p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-full bg-violet-100 text-[#6D28D9] shrink-0">
+                <Pencil className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="font-display font-bold text-base text-slate-900">
+                  Confirmar alteração do follow-up?
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Deseja salvar as alterações na mensagem automática agendada para{' '}
+                  <strong className="text-slate-900">
+                    {pendingFollowUpEditConfirm.contactName}
+                  </strong>{' '}
+                  ({pendingFollowUpEditConfirm.dueDate.split('-').reverse().join('/')} às{' '}
+                  {pendingFollowUpEditConfirm.dueTime})?
+                </p>
+              </div>
+            </div>
+
+            {pendingFollowUpEditConfirm.customMessage && (
+              <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800 whitespace-pre-wrap leading-relaxed max-h-40 overflow-y-auto">
+                {pendingFollowUpEditConfirm.customMessage}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setPendingFollowUpEditConfirm(null)}
+                className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50"
+              >
+                Voltar e ajustar
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmEditFollowUp()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Confirmar alteração
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Confirmar alteração do Modelo de Mensagem de Follow-up */}
+      {confirmTemplateSaveOpen && (
+        <div className="fixed inset-0 z-[60] bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="bg-white rounded-[12px] border border-slate-200 shadow-2xl w-full max-w-md p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-full bg-violet-100 text-[#6D28D9] shrink-0">
+                <Pencil className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="font-display font-bold text-base text-slate-900">
+                  Confirmar alteração no modelo automático?
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Esta mensagem passará a ser utilizada nos próximos envios automáticos de follow-up.
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800 whitespace-pre-wrap leading-relaxed max-h-40 overflow-y-auto">
+              {templateDraft.trim()}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setConfirmTemplateSaveOpen(false)}
+                className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50"
+              >
+                Voltar e ajustar
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmSaveTemplate}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Confirmar e salvar
               </button>
             </div>
           </div>

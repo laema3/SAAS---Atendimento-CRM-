@@ -7,6 +7,7 @@ import {
   Clock,
   ListOrdered,
   Moon,
+  Pencil,
   Play,
   Plus,
   PowerOff,
@@ -17,6 +18,7 @@ import {
   Sun,
   Trash2,
   UserCheck,
+  X,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
 import {
@@ -76,6 +78,23 @@ export const ChatbotScreen: React.FC = () => {
   const [simAiTurns, setSimAiTurns] = useState<number>(0);
   const [simTransferredSector, setSimTransferredSector] = useState<string>('');
   const simScrollRef = useRef<HTMLDivElement | null>(null);
+
+  type AutoMsgEditTarget =
+    | { kind: 'welcome'; title: string; subtitle: string; text: string }
+    | { kind: 'transfer'; title: string; subtitle: string; text: string }
+    | {
+        kind: 'option';
+        optionId: string;
+        optionNumber: number;
+        optionLabel: string;
+        title: string;
+        subtitle: string;
+        text: string;
+      };
+
+  const [autoMsgEdit, setAutoMsgEdit] = useState<AutoMsgEditTarget | null>(null);
+  const [autoMsgDraftText, setAutoMsgDraftText] = useState('');
+  const [autoMsgConfirmStep, setAutoMsgConfirmStep] = useState(false);
 
   const aiAgent: AiAgentConfig = getMergedAiAgent(draft, defaultSectorId);
   const isBotEnabled = draft.enabled !== false;
@@ -222,6 +241,66 @@ export const ChatbotScreen: React.FC = () => {
     initSimulator(normalizedDraft, simMode, true);
     logAudit(auditText, activeCompany.name);
     showToast(toastText, tone);
+  };
+
+  const openAutoMsgEditor = (target: AutoMsgEditTarget) => {
+    setAutoMsgEdit(target);
+    setAutoMsgDraftText(target.text);
+    setAutoMsgConfirmStep(false);
+  };
+
+  const closeAutoMsgEditor = () => {
+    setAutoMsgEdit(null);
+    setAutoMsgDraftText('');
+    setAutoMsgConfirmStep(false);
+  };
+
+  const handleRequestAutoMsgConfirm = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!autoMsgEdit) return;
+    if (!autoMsgDraftText.trim()) {
+      showToast('Digite o texto da mensagem automática antes de salvar.', 'warning');
+      return;
+    }
+    setAutoMsgConfirmStep(true);
+  };
+
+  const handleConfirmAutoMsgSave = () => {
+    if (!autoMsgEdit) return;
+    const cleaned = autoMsgDraftText.trim();
+    if (!cleaned) return;
+
+    if (autoMsgEdit.kind === 'welcome') {
+      persistChatbotChange(
+        { ...draft, welcomeMessage: cleaned },
+        'Editou a mensagem automática de boas-vindas',
+        'Mensagem de boas-vindas atualizada e salva!'
+      );
+    } else if (autoMsgEdit.kind === 'transfer') {
+      persistChatbotChange(
+        {
+          ...draft,
+          aiAgent: {
+            ...aiAgent,
+            transferMessageTemplate: cleaned,
+          },
+        },
+        'Editou a mensagem automática de transferência da IA',
+        'Mensagem de transferência atualizada e salva!'
+      );
+    } else if (autoMsgEdit.kind === 'option') {
+      persistChatbotChange(
+        {
+          ...draft,
+          options: draft.options.map((o) =>
+            o.id === autoMsgEdit.optionId ? { ...o, replyText: cleaned } : o
+          ),
+        },
+        `Editou a mensagem automática da opção ${autoMsgEdit.optionNumber}`,
+        `Mensagem automática da opção ${autoMsgEdit.optionNumber} atualizada e salva!`
+      );
+    }
+    closeAutoMsgEditor();
   };
 
   const handleToggleMasterEnabled = () => {
@@ -892,20 +971,35 @@ export const ChatbotScreen: React.FC = () => {
 
               {/* Transfer Message Template */}
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Modelo de mensagem ao transferir para o setor
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Modelo de mensagem ao transferir para o setor
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openAutoMsgEditor({
+                        kind: 'transfer',
+                        title: 'Editar mensagem automática de transferência',
+                        subtitle:
+                          'Use {{setor}} para inserir automaticamente o nome do setor escolhido pela IA.',
+                        text: aiAgent.transferMessageTemplate || '',
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-violet-200 bg-violet-50 hover:bg-violet-100 text-[#6D28D9] text-[11px] font-semibold transition-colors cursor-pointer"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    Editar
+                  </button>
+                </div>
                 <p className="text-[11px] text-slate-500 mb-1.5">
                   Use <code className="px-1 py-0.5 rounded bg-slate-100 text-slate-700">{'{{setor}}'}</code> para inserir automaticamente o nome do setor escolhido pela IA.
                 </p>
-                <textarea
-                  rows={2}
-                  value={aiAgent.transferMessageTemplate}
-                  onChange={(e) =>
-                    updateAiAgent({ transferMessageTemplate: e.target.value })
-                  }
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-violet-500/20 focus:border-[#6D28D9]"
-                />
+                <div className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-800 whitespace-pre-wrap leading-relaxed min-h-[56px]">
+                  {aiAgent.transferMessageTemplate || (
+                    <span className="text-slate-400 italic">Nenhuma mensagem definida.</span>
+                  )}
+                </div>
               </div>
 
               {/* Sector Routing Rules */}
@@ -1107,24 +1201,41 @@ export const ChatbotScreen: React.FC = () => {
 
           {/* Welcome Message (Menu Mode / Fallback) */}
           <div className="bg-white border border-slate-200/80 rounded-[12px] p-5">
-            <label className="block font-display font-bold text-sm text-slate-900 mb-1">
-              {isAiMode
-                ? 'Mensagem de boas-vindas do menu de contingência'
-                : 'Mensagem de boas-vindas'}
-            </label>
-            {isAiMode && (
-              <p className="text-[11px] text-slate-500 mb-2">
-                Usada apenas se a contingência para o menu numerado estiver ativada ou se você voltar para o modo tradicional.
-              </p>
-            )}
-            <textarea
-              rows={3}
-              value={draft.welcomeMessage}
-              onChange={(e) =>
-                setDraft((p) => ({ ...p, welcomeMessage: e.target.value }))
-              }
-              className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500/20 focus:border-sky-600"
-            />
+            <div className="flex items-start justify-between gap-3 mb-2">
+              <div>
+                <label className="block font-display font-bold text-sm text-slate-900">
+                  {isAiMode
+                    ? 'Mensagem de boas-vindas do menu de contingência'
+                    : 'Mensagem de boas-vindas'}
+                </label>
+                {isAiMode && (
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Usada apenas se a contingência para o menu numerado estiver ativada ou se você voltar para o modo tradicional.
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  openAutoMsgEditor({
+                    kind: 'welcome',
+                    title: 'Editar mensagem de boas-vindas',
+                    subtitle:
+                      'Esta mensagem é enviada automaticamente ao cliente no início do atendimento pelo menu.',
+                    text: draft.welcomeMessage || '',
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-violet-50 hover:border-violet-300 hover:text-[#6D28D9] text-slate-700 text-xs font-semibold transition-colors cursor-pointer shrink-0"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                Editar
+              </button>
+            </div>
+            <div className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-800 whitespace-pre-wrap leading-relaxed min-h-[72px]">
+              {draft.welcomeMessage || (
+                <span className="text-slate-400 italic">Nenhuma mensagem definida.</span>
+              )}
+            </div>
           </div>
 
           {/* Numbered Options */}
@@ -1230,17 +1341,38 @@ export const ChatbotScreen: React.FC = () => {
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                      Mensagem de resposta automática
-                    </label>
-                    <textarea
-                      rows={2}
-                      value={opt.replyText}
-                      onChange={(e) =>
-                        handleUpdateOption(opt.id, { replyText: e.target.value })
-                      }
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-800"
-                    />
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="block text-[11px] font-medium text-slate-500">
+                        Mensagem de resposta automática
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openAutoMsgEditor({
+                            kind: 'option',
+                            optionId: opt.id,
+                            optionNumber: opt.number,
+                            optionLabel: opt.label,
+                            title: `Editar mensagem automática — Opção ${opt.number}`,
+                            subtitle: opt.label
+                              ? `Enviada automaticamente quando o cliente escolher "${opt.label}".`
+                              : 'Enviada automaticamente quando o cliente escolher esta opção.',
+                            text: opt.replyText || '',
+                          })
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-violet-50 hover:border-violet-300 hover:text-[#6D28D9] text-slate-700 text-[11px] font-semibold transition-colors cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        Editar
+                      </button>
+                    </div>
+                    <div className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 whitespace-pre-wrap leading-relaxed min-h-[48px]">
+                      {opt.replyText || (
+                        <span className="text-slate-400 italic">
+                          Nenhuma mensagem cadastrada. Clique em Editar para definir.
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
               ))}
@@ -1534,6 +1666,106 @@ export const ChatbotScreen: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Modal: Editar Mensagem Automática com Confirmação */}
+      {autoMsgEdit && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="bg-white rounded-[14px] border border-slate-200 shadow-2xl w-full max-w-lg overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-violet-100 text-[#6D28D9] flex items-center justify-center shrink-0">
+                  <Pencil className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="font-display font-bold text-sm text-slate-900 truncate">
+                    {autoMsgConfirmStep ? 'Confirmar alteração' : autoMsgEdit.title}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    {autoMsgEdit.subtitle}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closeAutoMsgEditor}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                aria-label="Fechar"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {!autoMsgConfirmStep ? (
+              <form onSubmit={handleRequestAutoMsgConfirm} className="p-5 space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Texto da mensagem automática
+                  </label>
+                  <textarea
+                    rows={5}
+                    required
+                    value={autoMsgDraftText}
+                    onChange={(e) => setAutoMsgDraftText(e.target.value)}
+                    placeholder="Digite o texto corrigido da mensagem automática..."
+                    className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-violet-500/20 focus:border-[#6D28D9]"
+                    autoFocus
+                  />
+                </div>
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={closeAutoMsgEditor}
+                    className="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    Salvar alteração
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="p-5 space-y-4">
+                <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="text-xs text-amber-900 leading-relaxed">
+                    <strong>Confirme a alteração:</strong> esta mensagem será usada imediatamente nos próximos atendimentos automáticos desta empresa.
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] font-semibold text-slate-500 mb-1.5">
+                    Prévia da nova mensagem:
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-800 whitespace-pre-wrap leading-relaxed max-h-48 overflow-y-auto">
+                    {autoMsgDraftText.trim()}
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setAutoMsgConfirmStep(false)}
+                    className="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
+                  >
+                    Voltar e ajustar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleConfirmAutoMsgSave}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Confirmar e salvar
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

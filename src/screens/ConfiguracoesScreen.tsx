@@ -14,6 +14,7 @@ import {
   LayoutGrid,
   Mail,
   Moon,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -23,6 +24,7 @@ import {
   Tag,
   Trash2,
   Upload,
+  X,
   Zap,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
@@ -294,6 +296,38 @@ export const ConfiguracoesScreen: React.FC = () => {
   const [qrShortcut, setQrShortcut] = useState('/');
   const [qrTitle, setQrTitle] = useState('');
   const [qrContent, setQrContent] = useState('');
+
+  // Edit + Confirmation state for automatic messages, quick replies, and templates
+  const [editingOutOfHoursMsg, setEditingOutOfHoursMsg] = useState(false);
+  const [editingClosingMsg, setEditingClosingMsg] = useState(false);
+  const [closingMsgDraft, setClosingMsgDraft] = useState(
+    activeCompany.settings.closingMessageTemplate ?? DEFAULT_CLOSING_CLIENT_MESSAGE
+  );
+  const [editingQuickReply, setEditingQuickReply] = useState<{
+    id: string;
+    shortcut: string;
+    title: string;
+    content: string;
+  } | null>(null);
+  const [editingTemplate, setEditingTemplate] = useState<{
+    id: string;
+    name: string;
+    content: string;
+  } | null>(null);
+  const [pendingAutoMsgConfirm, setPendingAutoMsgConfirm] = useState<{
+    title: string;
+    description: string;
+    previewText: string;
+    onConfirm: () => void;
+  } | null>(null);
+
+  useEffect(() => {
+    setClosingMsgDraft(
+      activeCompany.settings.closingMessageTemplate ?? DEFAULT_CLOSING_CLIENT_MESSAGE
+    );
+    setEditingClosingMsg(false);
+    setEditingOutOfHoursMsg(false);
+  }, [activeCompany.id, activeCompany.settings.closingMessageTemplate]);
 
   // LGPD target contact
   const [lgpdContactId, setLgpdContactId] = useState(
@@ -1560,35 +1594,125 @@ export const ConfiguracoesScreen: React.FC = () => {
                   </button>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] text-slate-500">Variáveis:</span>
-                  <button
-                    type="button"
-                    onClick={() => insertOutHoursVar('{empresa}')}
-                    className="px-2 py-1 rounded-md bg-purple-50 text-[#6D28D9] text-[11px] font-semibold hover:bg-purple-100"
-                  >
-                    + {'{empresa}'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => insertOutHoursVar('{horario_retorno}')}
-                    className="px-2 py-1 rounded-md bg-purple-50 text-[#6D28D9] text-[11px] font-semibold hover:bg-purple-100"
-                  >
-                    + {'{horario_retorno}'}
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  {editingOutOfHoursMsg ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-slate-500">Variáveis:</span>
+                      <button
+                        type="button"
+                        onClick={() => insertOutHoursVar('{empresa}')}
+                        className="px-2 py-1 rounded-md bg-purple-50 text-[#6D28D9] text-[11px] font-semibold hover:bg-purple-100"
+                      >
+                        + {'{empresa}'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => insertOutHoursVar('{horario_retorno}')}
+                        className="px-2 py-1 rounded-md bg-purple-50 text-[#6D28D9] text-[11px] font-semibold hover:bg-purple-100"
+                      >
+                        + {'{horario_retorno}'}
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="text-[11px] text-slate-500">
+                      Clique em Editar para alterar o texto da mensagem automática.
+                    </span>
+                  )}
+
+                  {!editingOutOfHoursMsg ? (
+                    <button
+                      type="button"
+                      onClick={() => setEditingOutOfHoursMsg(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-violet-50 hover:border-violet-300 hover:text-[#6D28D9] text-slate-700 text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                      Editar
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHoursDraft((p) => ({
+                            ...p,
+                            outOfHoursMessage:
+                              activeCompany.businessHours.outOfHoursMessage,
+                          }));
+                          setEditingOutOfHoursMsg(false);
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cleaned = hoursDraft.outOfHoursMessage.trim();
+                          if (!cleaned) {
+                            showToast(
+                              'Digite o texto da mensagem fora do horário antes de salvar.',
+                              'warning'
+                            );
+                            return;
+                          }
+                          setPendingAutoMsgConfirm({
+                            title: 'Confirmar alteração da mensagem fora do horário?',
+                            description:
+                              'Esta mensagem automática passará a ser enviada aos clientes que chamarem fora do expediente.',
+                            previewText: cleaned,
+                            onConfirm: () => {
+                              const nextHours: BusinessHoursConfig = {
+                                ...hoursDraft,
+                                outOfHoursMessage: cleaned,
+                              };
+                              setHoursDraft(nextHours);
+                              updateActiveCompany((comp) => ({
+                                ...comp,
+                                businessHours: nextHours,
+                              }));
+                              logAudit(
+                                'Editou mensagem automática fora do horário',
+                                activeCompany.name
+                              );
+                              setEditingOutOfHoursMsg(false);
+                              showToast(
+                                'Mensagem automática fora do horário atualizada e salva!',
+                                'success'
+                              );
+                            },
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold cursor-pointer"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        Salvar mensagem
+                      </button>
+                    </div>
+                  )}
                 </div>
 
-                <textarea
-                  rows={3}
-                  value={hoursDraft.outOfHoursMessage}
-                  onChange={(e) =>
-                    setHoursDraft((p) => ({
-                      ...p,
-                      outOfHoursMessage: e.target.value,
-                    }))
-                  }
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:border-[#6D28D9]"
-                />
+                {editingOutOfHoursMsg ? (
+                  <textarea
+                    rows={3}
+                    value={hoursDraft.outOfHoursMessage}
+                    onChange={(e) =>
+                      setHoursDraft((p) => ({
+                        ...p,
+                        outOfHoursMessage: e.target.value,
+                      }))
+                    }
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:border-[#6D28D9]"
+                    autoFocus
+                  />
+                ) : (
+                  <div className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-800 whitespace-pre-wrap leading-relaxed min-h-[72px]">
+                    {hoursDraft.outOfHoursMessage || (
+                      <span className="text-slate-400 italic">
+                        Nenhuma mensagem definida.
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 <label className="flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer">
                   <input
@@ -1962,7 +2086,7 @@ export const ConfiguracoesScreen: React.FC = () => {
                     key={qr.id}
                     className="p-3.5 rounded-lg border border-slate-200 flex items-start justify-between gap-3"
                   >
-                    <div>
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <span className="text-xs font-bold text-[#6D28D9]">
                           {qr.shortcut}
@@ -1971,20 +2095,41 @@ export const ConfiguracoesScreen: React.FC = () => {
                           · {qr.title}
                         </span>
                       </div>
-                      <p className="text-xs text-slate-600 mt-1">{qr.content}</p>
+                      <p className="text-xs text-slate-600 mt-1 whitespace-pre-wrap">
+                        {qr.content}
+                      </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateActiveCompany((comp) => ({
-                          ...comp,
-                          quickReplies: comp.quickReplies.filter((x) => x.id !== qr.id),
-                        }))
-                      }
-                      className="text-slate-400 hover:text-red-600 shrink-0"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingQuickReply({
+                            id: qr.id,
+                            shortcut: qr.shortcut,
+                            title: qr.title,
+                            content: qr.content,
+                          })
+                        }
+                        title="Editar resposta rápida"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-violet-50 hover:border-violet-300 text-slate-600 hover:text-[#6D28D9] text-[11px] font-semibold transition-colors cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        Editar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateActiveCompany((comp) => ({
+                            ...comp,
+                            quickReplies: comp.quickReplies.filter((x) => x.id !== qr.id),
+                          }))
+                        }
+                        title="Excluir resposta rápida"
+                        className="p-1.5 text-slate-400 hover:text-red-600 rounded-md cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -2209,45 +2354,43 @@ export const ConfiguracoesScreen: React.FC = () => {
           {/* 8. Modelos de mensagens */}
           {tab === 'modelos' && (
             <div className="space-y-4">
-              <h3 className="font-display font-bold text-base text-slate-900">
-                Modelos de mensagens prontos
-              </h3>
+              <div>
+                <h3 className="font-display font-bold text-base text-slate-900">
+                  Modelos de mensagens prontos
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Clique em Editar em qualquer modelo para corrigir ou atualizar o texto com confirmação.
+                </p>
+              </div>
               <div className="space-y-4">
                 {templatesDraft.map((tpl) => (
                   <div
                     key={tpl.id}
                     className="p-4 rounded-[10px] bg-[#F4F6F8] border border-slate-200/80 space-y-2"
                   >
-                    <div className="text-xs font-bold text-slate-900">{tpl.name}</div>
-                    <textarea
-                      rows={2}
-                      value={tpl.content}
-                      onChange={(e) =>
-                        setTemplatesDraft((prev) =>
-                          prev.map((t) =>
-                            t.id === tpl.id ? { ...t, content: e.target.value } : t
-                          )
-                        )
-                      }
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800"
-                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-bold text-slate-900">{tpl.name}</div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingTemplate({
+                            id: tpl.id,
+                            name: tpl.name,
+                            content: tpl.content,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-violet-50 hover:border-violet-300 hover:text-[#6D28D9] text-slate-700 text-[11px] font-semibold transition-colors cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        Editar
+                      </button>
+                    </div>
+                    <div className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 whitespace-pre-wrap leading-relaxed min-h-[48px]">
+                      {tpl.content}
+                    </div>
                   </div>
                 ))}
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  updateActiveCompany((comp) => ({
-                    ...comp,
-                    templates: templatesDraft,
-                  }));
-                  showToast('Modelos de mensagens salvos na nuvem!', 'success');
-                }}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-sm font-medium"
-              >
-                <Save className="w-4 h-4" />
-                Salvar todos os modelos
-              </button>
             </div>
           )}
           {/* 9. Personalização de Menu e Módulos por Usuário (Exclusivo Master) */}
@@ -2703,55 +2846,405 @@ export const ConfiguracoesScreen: React.FC = () => {
                 </div>
 
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] text-slate-500">
                       Variáveis disponíveis:{' '}
                       <code className="px-1 py-0.5 rounded bg-slate-100 text-slate-700">{'{{nome}}'}</code>{' '}
                       <code className="px-1 py-0.5 rounded bg-slate-100 text-slate-700">{'{{empresa}}'}</code>{' '}
                       <code className="px-1 py-0.5 rounded bg-slate-100 text-slate-700">{'{{motivo}}'}</code>
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        updateActiveCompany((comp) => ({
-                          ...comp,
-                          settings: {
-                            ...comp.settings,
-                            closingMessageTemplate: DEFAULT_CLOSING_CLIENT_MESSAGE,
-                          },
-                        }));
-                        showToast('Mensagem padrão de finalização restaurada.', 'info');
-                      }}
-                      className="text-[11px] font-semibold text-[#6D28D9] hover:text-[#5B21B6]"
-                    >
-                      Restaurar padrão
-                    </button>
+                    <div className="flex items-center gap-2">
+                      {!editingClosingMsg ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setClosingMsgDraft(
+                                activeCompany.settings.closingMessageTemplate ??
+                                  DEFAULT_CLOSING_CLIENT_MESSAGE
+                              );
+                              setEditingClosingMsg(true);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-violet-50 hover:border-violet-300 hover:text-[#6D28D9] text-slate-700 text-xs font-semibold transition-colors cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            Editar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPendingAutoMsgConfirm({
+                                title: 'Restaurar mensagem padrão de finalização?',
+                                description:
+                                  'A mensagem automática atual de encerramento será substituída pelo texto padrão do sistema.',
+                                previewText: DEFAULT_CLOSING_CLIENT_MESSAGE,
+                                onConfirm: () => {
+                                  setClosingMsgDraft(DEFAULT_CLOSING_CLIENT_MESSAGE);
+                                  updateActiveCompany((comp) => ({
+                                    ...comp,
+                                    settings: {
+                                      ...comp.settings,
+                                      closingMessageTemplate:
+                                        DEFAULT_CLOSING_CLIENT_MESSAGE,
+                                    },
+                                  }));
+                                  logAudit(
+                                    'Restaurou mensagem padrão automática de finalização',
+                                    activeCompany.name
+                                  );
+                                  showToast(
+                                    'Mensagem padrão de finalização restaurada.',
+                                    'info'
+                                  );
+                                },
+                              });
+                            }}
+                            className="text-[11px] font-semibold text-[#6D28D9] hover:text-[#5B21B6] cursor-pointer"
+                          >
+                            Restaurar padrão
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setClosingMsgDraft(
+                                activeCompany.settings.closingMessageTemplate ??
+                                  DEFAULT_CLOSING_CLIENT_MESSAGE
+                              );
+                              setEditingClosingMsg(false);
+                            }}
+                            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
+                          >
+                            Cancelar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const cleaned = closingMsgDraft.trim();
+                              if (!cleaned) {
+                                showToast(
+                                  'Digite a mensagem automática de finalização antes de salvar.',
+                                  'warning'
+                                );
+                                return;
+                              }
+                              setPendingAutoMsgConfirm({
+                                title: 'Confirmar alteração da mensagem de finalização?',
+                                description:
+                                  'Esta mensagem automática passará a ser enviada ao cliente ao finalizar um atendimento ou no encerramento automático.',
+                                previewText: cleaned,
+                                onConfirm: () => {
+                                  setClosingMsgDraft(cleaned);
+                                  updateActiveCompany((comp) => ({
+                                    ...comp,
+                                    settings: {
+                                      ...comp.settings,
+                                      closingMessageTemplate: cleaned,
+                                    },
+                                  }));
+                                  logAudit(
+                                    'Editou mensagem automática de finalização',
+                                    activeCompany.name
+                                  );
+                                  setEditingClosingMsg(false);
+                                  showToast(
+                                    'Mensagem automática de finalização salva com sucesso!',
+                                    'success'
+                                  );
+                                },
+                              });
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold cursor-pointer"
+                          >
+                            <Save className="w-3.5 h-3.5" />
+                            Salvar mensagem
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
-                  <textarea
-                    rows={3}
-                    value={
-                      activeCompany.settings.closingMessageTemplate ??
-                      DEFAULT_CLOSING_CLIENT_MESSAGE
-                    }
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      updateActiveCompany((comp) => ({
-                        ...comp,
-                        settings: {
-                          ...comp.settings,
-                          closingMessageTemplate: val,
-                        },
-                      }));
-                    }}
-                    placeholder={DEFAULT_CLOSING_CLIENT_MESSAGE}
-                    className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/20 focus:border-[#6D28D9]"
-                  />
+                  {editingClosingMsg ? (
+                    <textarea
+                      rows={3}
+                      value={closingMsgDraft}
+                      onChange={(e) => setClosingMsgDraft(e.target.value)}
+                      placeholder={DEFAULT_CLOSING_CLIENT_MESSAGE}
+                      className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/20 focus:border-[#6D28D9]"
+                      autoFocus
+                    />
+                  ) : (
+                    <div className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-800 whitespace-pre-wrap leading-relaxed min-h-[72px]">
+                      {activeCompany.settings.closingMessageTemplate ??
+                        DEFAULT_CLOSING_CLIENT_MESSAGE}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
           )}
         </div>
       </div>
+
+      {/* Modal: Editar Resposta Rápida */}
+      {editingQuickReply && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="bg-white rounded-[14px] border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Pencil className="w-4 h-4 text-[#6D28D9]" />
+                <h3 className="font-display font-bold text-sm text-slate-900">
+                  Editar resposta rápida
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingQuickReply(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const shortcut = editingQuickReply.shortcut.trim().startsWith('/')
+                  ? editingQuickReply.shortcut.trim()
+                  : `/${editingQuickReply.shortcut.trim()}`;
+                const title = editingQuickReply.title.trim() || shortcut;
+                const content = editingQuickReply.content.trim();
+                if (!content) {
+                  showToast('Informe o conteúdo da resposta rápida.', 'warning');
+                  return;
+                }
+                const targetId = editingQuickReply.id;
+                setPendingAutoMsgConfirm({
+                  title: 'Confirmar alteração da resposta rápida?',
+                  description: `Deseja salvar as alterações do atalho "${shortcut}" (${title})?`,
+                  previewText: content,
+                  onConfirm: () => {
+                    updateActiveCompany((comp) => ({
+                      ...comp,
+                      quickReplies: comp.quickReplies.map((x) =>
+                        x.id === targetId
+                          ? { ...x, shortcut, title, content }
+                          : x
+                      ),
+                    }));
+                    logAudit(`Editou resposta rápida ${shortcut}`, activeCompany.name);
+                    setEditingQuickReply(null);
+                    showToast('Resposta rápida atualizada com sucesso!', 'success');
+                  },
+                });
+              }}
+              className="p-5 space-y-3.5"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Atalho
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={editingQuickReply.shortcut}
+                    onChange={(e) =>
+                      setEditingQuickReply((prev) =>
+                        prev ? { ...prev, shortcut: e.target.value } : null
+                      )
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Título descritivo
+                  </label>
+                  <input
+                    type="text"
+                    value={editingQuickReply.title}
+                    onChange={(e) =>
+                      setEditingQuickReply((prev) =>
+                        prev ? { ...prev, title: e.target.value } : null
+                      )
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Conteúdo da mensagem
+                </label>
+                <textarea
+                  rows={4}
+                  required
+                  value={editingQuickReply.content}
+                  onChange={(e) =>
+                    setEditingQuickReply((prev) =>
+                      prev ? { ...prev, content: e.target.value } : null
+                    )
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-800"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setEditingQuickReply(null)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  Salvar alteração
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Editar Modelo de Mensagem */}
+      {editingTemplate && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="bg-white rounded-[14px] border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Pencil className="w-4 h-4 text-[#6D28D9]" />
+                <h3 className="font-display font-bold text-sm text-slate-900">
+                  Editar modelo — {editingTemplate.name}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingTemplate(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const content = editingTemplate.content.trim();
+                if (!content) {
+                  showToast('Digite o texto do modelo antes de salvar.', 'warning');
+                  return;
+                }
+                const targetId = editingTemplate.id;
+                const targetName = editingTemplate.name;
+                setPendingAutoMsgConfirm({
+                  title: `Confirmar alteração do modelo "${targetName}"?`,
+                  description:
+                    'O texto atualizado ficará disponível imediatamente para todos os usuários desta empresa.',
+                  previewText: content,
+                  onConfirm: () => {
+                    const nextTemplates = templatesDraft.map((t) =>
+                      t.id === targetId ? { ...t, content } : t
+                    );
+                    setTemplatesDraft(nextTemplates);
+                    updateActiveCompany((comp) => ({
+                      ...comp,
+                      templates: nextTemplates,
+                    }));
+                    logAudit(`Editou modelo de mensagem "${targetName}"`, activeCompany.name);
+                    setEditingTemplate(null);
+                    showToast('Modelo de mensagem atualizado com sucesso!', 'success');
+                  },
+                });
+              }}
+              className="p-5 space-y-3.5"
+            >
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Texto do modelo
+                </label>
+                <textarea
+                  rows={4}
+                  required
+                  value={editingTemplate.content}
+                  onChange={(e) =>
+                    setEditingTemplate((prev) =>
+                      prev ? { ...prev, content: e.target.value } : null
+                    )
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-800"
+                  autoFocus
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setEditingTemplate(null)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  Salvar alteração
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Confirmação de Alteração em Mensagem Automática */}
+      {pendingAutoMsgConfirm && (
+        <div className="fixed inset-0 z-[60] bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="bg-white rounded-[14px] border border-slate-200 shadow-2xl w-full max-w-md p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-full bg-amber-100 text-amber-700 shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="font-display font-bold text-base text-slate-900">
+                  {pendingAutoMsgConfirm.title}
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  {pendingAutoMsgConfirm.description}
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800 whitespace-pre-wrap leading-relaxed max-h-44 overflow-y-auto">
+              {pendingAutoMsgConfirm.previewText}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setPendingAutoMsgConfirm(null)}
+                className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
+              >
+                Voltar e ajustar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const fn = pendingAutoMsgConfirm.onConfirm;
+                  setPendingAutoMsgConfirm(null);
+                  fn();
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Confirmar e salvar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
