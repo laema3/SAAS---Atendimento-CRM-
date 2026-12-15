@@ -43,6 +43,7 @@ import {
   sortUsersAlphabetically,
 } from '../utils/crmHelpers';
 import { APP_RELEASE_DATE, APP_VERSION } from '../version';
+import { PWAInstallButton } from './PWAInstallButton';
 
 export interface NavItemDef {
   id: SectionId;
@@ -164,6 +165,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     browserNotifPermission,
     enableBackgroundAlerts,
     testAttentionAlert,
+    testMinimizedAlertDelayed,
     setSelectedConversationId,
     toast,
     showToast,
@@ -786,6 +788,9 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               </span>
             </button>
 
+            {/* Install Desktop/Mobile App (PWA) for Windows Taskbar Red Badge */}
+            <PWAInstallButton compact />
+
             {/* Notification Bell + Dropdown */}
             <div className="relative" ref={notifRef}>
               <button
@@ -839,9 +844,22 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                   {/* Background / Minimized Window Alert Activation Bar */}
                   <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-100 flex items-center justify-between gap-2">
                     {browserNotifPermission === 'granted' ? (
-                      <div className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-700">
-                        <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
-                        <span>Alertas com navegador minimizado ativos</span>
+                      <div className="flex items-center justify-between gap-2 w-full">
+                        <div className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-700">
+                          <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                          <span>Alertas minimizado ativos</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNotifOpen(false);
+                            void testMinimizedAlertDelayed();
+                          }}
+                          className="text-[11px] font-semibold text-[#6D28D9] hover:underline shrink-0 cursor-pointer"
+                          title="Dispara um alerta em 5 segundos para testar com o navegador minimizado"
+                        >
+                          Testar (5s)
+                        </button>
                       </div>
                     ) : browserNotifPermission === 'denied' ? (
                       <div className="text-[11px] text-amber-800 leading-snug">

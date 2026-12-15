@@ -75,6 +75,7 @@ import {
 } from '../data/seedData';
 import {
   buildClosingClientMessage,
+  createBackgroundSafeInterval,
   evaluateBusinessHours,
   evaluateConversationAutoClose,
   formatCurrentTime,
@@ -378,6 +379,7 @@ interface CrmContextValue {
   browserNotifPermission: NotificationPermission | 'unsupported';
   enableBackgroundAlerts: () => Promise<NotificationPermission | 'unsupported'>;
   testAttentionAlert: () => Promise<void>;
+  testMinimizedAlertDelayed: () => Promise<void>;
   selectedConversationId: string | null;
   setSelectedConversationId: (id: string | null) => void;
   draftInboxMessage: string;
@@ -3256,7 +3258,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     syncFromBackendServer(true);
-    const pollTimer = window.setInterval(() => syncFromBackendServer(false), 5000);
+    const stopPollTimer = createBackgroundSafeInterval(
+      () => syncFromBackendServer(false),
+      5000
+    );
     const handleVisibility = () => {
       if (!document.hidden) syncFromBackendServer(false);
     };
@@ -3264,7 +3269,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     return () => {
       cancelled = true;
-      window.clearInterval(pollTimer);
+      stopPollTimer();
       document.removeEventListener('visibilitychange', handleVisibility);
       if (unsubConfig) unsubConfig();
       if (unsubWorkspace) unsubWorkspace();
@@ -5150,12 +5155,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     void syncBaileys();
-    const intervalId = window.setInterval(() => {
+    const stopBaileysTimer = createBackgroundSafeInterval(() => {
       void syncBaileys();
     }, 5000);
     return () => {
       active = false;
-      window.clearInterval(intervalId);
+      stopBaileysTimer();
     };
   }, [activeCompany.id, isAuthenticated]);
 
@@ -6002,12 +6007,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     void syncMeta();
-    const metaInterval = window.setInterval(() => {
+    const stopMetaTimer = createBackgroundSafeInterval(() => {
       void syncMeta();
     }, 15000);
     return () => {
       active = false;
-      window.clearInterval(metaInterval);
+      stopMetaTimer();
     };
   }, [activeCompany.id, isAuthenticated]);
 
@@ -6167,8 +6172,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (settings.notifyBrowser !== false) {
         triggerBrowserAlert(params.title, params.description, {
           tag: params.tag,
-          icon: activeCompanyRef.current.logoUrl || '/api/brand/favicon',
+          icon: activeCompanyRef.current.logoUrl || '/pwa-192x192.png',
           forceWhenVisible: params.forceDesktopAlert,
+          targetSection: params.targetSection,
+          targetId: params.targetId,
           onClick: () => {
             if (params.targetSection) {
               setActiveSection(params.targetSection);
@@ -6183,7 +6190,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     []
   );
 
-  // Unlock Web Audio on first user interaction and track window minimized/background state
+  // Unlock Web Audio on first user interaction, track window minimized/background state,
+  // and handle clicks on Service Worker desktop notifications.
   useEffect(() => {
     const cleanupAudio = registerAudioUnlockListeners();
     const syncVisibility = () => {
@@ -6194,14 +6202,33 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setHasUnseenBackgroundAlert(false);
       }
     };
+    const handleSwMessage = (event: MessageEvent) => {
+      const data = event.data as
+        | { type?: string; targetSection?: SectionId; targetId?: string | null }
+        | undefined;
+      if (data?.type === 'LAEMA_NOTIFICATION_CLICK') {
+        if (data.targetSection) {
+          setActiveSection(data.targetSection);
+        }
+        if (data.targetSection === 'caixa' && data.targetId) {
+          setSelectedConversationId(data.targetId);
+        }
+      }
+    };
     document.addEventListener('visibilitychange', syncVisibility);
     window.addEventListener('focus', syncVisibility);
     window.addEventListener('blur', syncVisibility);
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
     return () => {
       cleanupAudio();
       document.removeEventListener('visibilitychange', syncVisibility);
       window.removeEventListener('focus', syncVisibility);
       window.removeEventListener('blur', syncVisibility);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
     };
   }, []);
 
@@ -6361,6 +6388,41 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } else {
       showToast('Alerta de teste disparado!', 'success');
     }
+  }, [showToast]);
+
+  const testMinimizedAlertDelayed = useCallback(async () => {
+    unlockNotificationAudio();
+    let perm = getBrowserNotificationPermission();
+    if (perm === 'default') {
+      perm = await requestBrowserNotificationPermission();
+      setBrowserNotifPermission(perm);
+    }
+    if (perm === 'denied') {
+      showToast(
+        'Notificações bloqueadas no navegador. Libere no cadeado da URL para receber avisos com a janela minimizada.',
+        'warning'
+      );
+      return;
+    }
+    showToast(
+      'Minimize o navegador agora! O alerta será disparado em 5 segundos.',
+      'info'
+    );
+    const stopOnce = createBackgroundSafeInterval(() => {
+      stopOnce();
+      addNotification(
+        {
+          type: 'mensagem',
+          title: `🔔 Nova mensagem — ${activeCompanyRef.current.name}`,
+          description:
+            'Teste com navegador minimizado concluído! Clique aqui para voltar direto para a conversa.',
+          time: 'agora',
+          targetSection: 'caixa',
+          targetId: activeCompanyRef.current.conversations[0]?.id,
+        },
+        { forceDesktopAlert: true }
+      );
+    }, 5000);
   }, [showToast]);
 
   const markNotificationRead = (id: string) => {
@@ -7332,6 +7394,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         browserNotifPermission,
         enableBackgroundAlerts,
         testAttentionAlert,
+        testMinimizedAlertDelayed,
         selectedConversationId,
         setSelectedConversationId,
         draftInboxMessage,

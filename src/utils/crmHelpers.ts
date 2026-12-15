@@ -395,7 +395,70 @@ export interface BrowserAlertOptions {
   tag?: string;
   icon?: string;
   forceWhenVisible?: boolean;
+  targetSection?: string;
+  targetId?: string;
   onClick?: () => void;
+}
+
+/**
+ * Unthrottled interval backed by an inline Web Worker so Chrome/Edge do NOT
+ * freeze 5-second message polling when the browser window is minimized.
+ */
+export function createBackgroundSafeInterval(
+  callback: () => void,
+  intervalMs: number
+): () => void {
+  if (typeof window === 'undefined') {
+    return () => {};
+  }
+  try {
+    if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined') {
+      const workerCode = `
+        let timer = null;
+        self.onmessage = function(e) {
+          if (e.data && e.data.type === 'start') {
+            if (timer) clearInterval(timer);
+            timer = setInterval(function() { self.postMessage('tick'); }, e.data.ms);
+          } else if (e.data && e.data.type === 'stop') {
+            if (timer) { clearInterval(timer); timer = null; }
+          }
+        };
+      `;
+      const blob = new Blob([workerCode], { type: 'application/javascript' });
+      const blobUrl = URL.createObjectURL(blob);
+      const worker = new Worker(blobUrl);
+      worker.onmessage = () => {
+        callback();
+      };
+      worker.postMessage({ type: 'start', ms: intervalMs });
+      return () => {
+        try {
+          worker.postMessage({ type: 'stop' });
+          worker.terminate();
+          URL.revokeObjectURL(blobUrl);
+        } catch {
+          // Ignore cleanup errors
+        }
+      };
+    }
+  } catch {
+    // Fallback to standard interval when CSP blocks blob workers
+  }
+  const id = window.setInterval(callback, intervalMs);
+  return () => window.clearInterval(id);
+}
+
+function resolveNotificationPngIcon(icon?: string): string {
+  if (!icon) return '/pwa-192x192.png';
+  const lower = icon.toLowerCase();
+  if (
+    lower.endsWith('.svg') ||
+    lower.includes('image/svg+xml') ||
+    lower.includes('/api/brand/favicon')
+  ) {
+    return '/pwa-192x192.png';
+  }
+  return icon;
 }
 
 export function triggerBrowserAlert(
@@ -413,36 +476,72 @@ export function triggerBrowserAlert(
   if (!inBackground && !options?.forceWhenVisible) {
     return false;
   }
-  try {
-    const notifOptions: NotificationOptions & { renotify?: boolean } = {
-      body: body.slice(0, 180),
-      icon: options?.icon || '/api/brand/favicon',
-      badge: '/api/brand/favicon',
-      tag: options?.tag || 'laema-crm-incoming',
-      silent: false,
-      renotify: true,
-    };
-    const notif = new window.Notification(title, notifOptions);
-    notif.onclick = () => {
-      try {
-        window.focus();
-      } catch {
-        // Ignore focus errors in restricted frames
-      }
-      options?.onClick?.();
-      notif.close();
-    };
-    window.setTimeout(() => {
-      try {
+
+  const safeIcon = resolveNotificationPngIcon(options?.icon);
+  const notifOptions: NotificationOptions & {
+    renotify?: boolean;
+    vibrate?: number[];
+  } = {
+    body: body.slice(0, 180),
+    icon: safeIcon,
+    badge: '/pwa-192x192.png',
+    tag: options?.tag || `laema-crm-${Date.now()}`,
+    silent: false,
+    renotify: true,
+    requireInteraction: inBackground,
+    vibrate: [200, 100, 200],
+    data: {
+      targetSection: options?.targetSection || 'caixa',
+      targetId: options?.targetId || null,
+    },
+  };
+
+  const showViaWindow = () => {
+    try {
+      const notif = new window.Notification(title, notifOptions);
+      notif.onclick = () => {
+        try {
+          window.focus();
+        } catch {
+          // Ignore focus errors in restricted frames
+        }
+        options?.onClick?.();
         notif.close();
-      } catch {
-        // Ignore
+      };
+      if (!inBackground) {
+        window.setTimeout(() => {
+          try {
+            notif.close();
+          } catch {
+            // Ignore
+          }
+        }, 8_000);
       }
-    }, 10_000);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // Prefer active Service Worker registration.showNotification() because Windows/Chrome/Android
+  // deliver SW notifications reliably even when the browser window is completely minimized.
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    void navigator.serviceWorker
+      .getRegistration()
+      .then((reg) => {
+        if (reg && reg.active) {
+          return reg.showNotification(title, notifOptions);
+        }
+        showViaWindow();
+        return undefined;
+      })
+      .catch(() => {
+        showViaWindow();
+      });
     return true;
-  } catch {
-    return false;
   }
+
+  return showViaWindow();
 }
 
 export function setOsAppBadge(count: number): void {

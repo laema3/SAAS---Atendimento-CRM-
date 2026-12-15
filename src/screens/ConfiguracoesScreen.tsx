@@ -50,6 +50,7 @@ import {
   evaluateBusinessHours,
   interpolateTemplate,
 } from '../utils/crmHelpers';
+import { PWAInstallButton } from '../components/PWAInstallButton';
 
 type ConfigTab =
   | 'empresa'
@@ -92,6 +93,7 @@ export const ConfiguracoesScreen: React.FC = () => {
     browserNotifPermission,
     enableBackgroundAlerts,
     testAttentionAlert,
+    testMinimizedAlertDelayed,
     logAudit,
     showToast,
     configInitialTab,
@@ -2145,17 +2147,27 @@ export const ConfiguracoesScreen: React.FC = () => {
                 <h3 className="font-display font-bold text-base text-slate-900">
                   Alertas e notificações
                 </h3>
-                <button
-                  type="button"
-                  onClick={() => void testAttentionAlert()}
-                  className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                >
-                  Testar alerta agora
-                </button>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => void testAttentionAlert()}
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Testar agora
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void testMinimizedAlertDelayed()}
+                    className="px-3 py-1.5 rounded-lg border border-violet-300 bg-violet-50 text-xs font-semibold text-[#6D28D9] hover:bg-violet-100 cursor-pointer"
+                    title="Dá 5 segundos para você minimizar o navegador e ver a notificação chegar na área de trabalho"
+                  >
+                    Testar minimizado (5s)
+                  </button>
+                </div>
               </div>
 
               {/* Minimized / Background Attention Status Card */}
-              <div className="p-4 rounded-[12px] border border-violet-200 bg-violet-50/60 space-y-2.5">
+              <div className="p-4 rounded-[12px] border border-violet-200 bg-violet-50/60 space-y-3">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="text-xs font-bold text-slate-900 flex items-center gap-2">
@@ -2163,7 +2175,7 @@ export const ConfiguracoesScreen: React.FC = () => {
                       Chamar atenção com navegador ou app minimizado
                     </div>
                     <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">
-                      Quando o navegador ou aplicativo estiver minimizado ou em outra aba, o sistema dispara aviso sonoro reforçado, notificação na tela do computador/celular, selo no ícone da barra de tarefas e aba piscando até você voltar.
+                      Quando o navegador ou aplicativo estiver minimizado, o sistema dispara aviso sonoro reforçado, notificação fixa na tela do Windows/celular (mesmo minimizado) e aba piscando até você voltar.
                     </p>
                   </div>
                 </div>
@@ -2197,6 +2209,19 @@ export const ConfiguracoesScreen: React.FC = () => {
                       </button>
                     </>
                   )}
+                </div>
+
+                {/* Taskbar Badge via Installed App (PWA) */}
+                <div className="p-3 rounded-lg bg-white border border-violet-200/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="text-[11px] text-slate-600 leading-relaxed">
+                    <strong className="text-slate-900 block mb-0.5">
+                      Quer o selo vermelho com número direto no ícone da barra de tarefas do Windows?
+                    </strong>
+                    O Google Chrome só permite exibir o selo vermelho na barra de tarefas quando o CRM está instalado como aplicativo próprio. Instale com 1 clique ao lado.
+                  </div>
+                  <div className="shrink-0">
+                    <PWAInstallButton />
+                  </div>
                 </div>
               </div>
 
