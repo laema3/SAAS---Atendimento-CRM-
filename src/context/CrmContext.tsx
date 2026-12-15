@@ -217,6 +217,85 @@ function mergeWhatsAppContactsIntoList(
 const STORAGE_KEY = 'laema_crm_individual_v1';
 const CONFIG_BACKUP_STORAGE_KEY = 'laema_crm_config_backup_v1';
 const COMPANY_CACHE_STORAGE_PREFIX = 'laema_crm_company_cache_v1_';
+const AUTH_SESSION_STORAGE_KEY = 'laema_crm_auth_session_v1';
+
+const VALID_SECTION_IDS: ReadonlySet<SectionId> = new Set<SectionId>([
+  'painel',
+  'caixa',
+  'agendamentos',
+  'chatbot',
+  'followups',
+  'funil',
+  'contatos',
+  'cobrancas',
+  'relatorios',
+  'setores',
+  'whatsapp',
+  'canais_sociais',
+  'redes_sociais',
+  'configuracoes',
+]);
+
+interface PersistedAuthSession {
+  authenticated: boolean;
+  companyId: string;
+  userId: string;
+  activeSection: SectionId;
+  isSuperAdmin: boolean;
+  saasAdminToken: string | null;
+  homeSession: HomeModuleSession | null;
+  savedAt: number;
+}
+
+function loadPersistedAuthSession(): PersistedAuthSession | null {
+  try {
+    const raw = localStorage.getItem(AUTH_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedAuthSession>;
+    if (!parsed || parsed.authenticated !== true || typeof parsed.companyId !== 'string') {
+      return null;
+    }
+    const cleanCompanyId = parsed.companyId.trim();
+    if (!cleanCompanyId) return null;
+    const rawSection = parsed.activeSection;
+    const activeSection: SectionId =
+      rawSection && VALID_SECTION_IDS.has(rawSection) ? rawSection : 'painel';
+    return {
+      authenticated: true,
+      companyId: cleanCompanyId,
+      userId: typeof parsed.userId === 'string' ? parsed.userId : '',
+      activeSection,
+      isSuperAdmin: Boolean(parsed.isSuperAdmin),
+      saasAdminToken:
+        typeof parsed.saasAdminToken === 'string' && parsed.saasAdminToken.trim()
+          ? parsed.saasAdminToken
+          : null,
+      homeSession:
+        parsed.homeSession && typeof parsed.homeSession === 'object'
+          ? (parsed.homeSession as HomeModuleSession)
+          : null,
+      savedAt: Number(parsed.savedAt) || Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedAuthSession(session: PersistedAuthSession): void {
+  try {
+    localStorage.setItem(AUTH_SESSION_STORAGE_KEY, JSON.stringify(session));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearPersistedAuthSession(): void {
+  try {
+    localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function getCompanyCacheStorageKey(companyId: string): string {
   return `${COMPANY_CACHE_STORAGE_PREFIX}${(companyId || 'laema').trim() || 'laema'}`;
@@ -1062,7 +1141,13 @@ function loadInitialState(): {
   notifications: NotificationItem[];
   configUpdatedAt: number;
   workspaceUpdatedAt: number;
+  isAuthenticated: boolean;
+  isSuperAdmin: boolean;
+  saasAdminToken: string | null;
+  homeSession: HomeModuleSession | null;
+  activeSection: SectionId;
 } {
+  const persistedAuth = loadPersistedAuthSession();
   let parsedCompany: Partial<CompanyWorkspace> | null = null;
   let parsedActiveUserId = INITIAL_COMPANY.users[0].id;
   let parsedNotifications = INITIAL_NOTIFICATIONS;
@@ -1083,6 +1168,53 @@ function loadInitialState(): {
     }
   } catch {
     // Ignore parse error on full workspace
+  }
+
+  // If an authenticated session points to a different company than STORAGE_KEY (e.g. instant F5 after login/switch),
+  // prefer that company's dedicated browser cache or create a clean shell so PostgreSQL sync hydrates it immediately.
+  if (persistedAuth?.authenticated && persistedAuth.companyId) {
+    if (!parsedCompany || parsedCompany.id !== persistedAuth.companyId) {
+      const cachedTarget = loadCachedCompanyFromBrowser(persistedAuth.companyId);
+      if (cachedTarget) {
+        parsedCompany = cachedTarget;
+      } else if (persistedAuth.companyId === INITIAL_COMPANY.id) {
+        parsedCompany = INITIAL_COMPANY;
+        configUpdatedAt = 0;
+        workspaceUpdatedAt = 0;
+      } else {
+        const fallbackUser: TeamUser = persistedAuth.homeSession
+          ? {
+              id: persistedAuth.homeSession.userId,
+              name: persistedAuth.homeSession.name,
+              email: persistedAuth.homeSession.email,
+              role: persistedAuth.homeSession.role,
+              sectorIds: ['sec-comercial'],
+              status: 'online',
+              initials: persistedAuth.homeSession.initials,
+              avatarBg: persistedAuth.homeSession.avatarBg,
+              allowedSections: persistedAuth.homeSession.allowedSections,
+              linkedCompanyIds: persistedAuth.homeSession.linkedCompanyIds,
+              passwordProtectedSections:
+                persistedAuth.homeSession.passwordProtectedSections,
+            }
+          : {
+              ...INITIAL_COMPANY.users[0],
+              id: persistedAuth.userId || `usr-master-${persistedAuth.companyId}`,
+            };
+        parsedCompany = {
+          ...INITIAL_COMPANY,
+          id: persistedAuth.companyId,
+          contacts: [],
+          conversations: [],
+          users: [fallbackUser],
+        };
+        configUpdatedAt = 0;
+        workspaceUpdatedAt = 0;
+      }
+    }
+    if (persistedAuth.userId) {
+      parsedActiveUserId = persistedAuth.userId;
+    }
   }
 
   try {
@@ -1112,6 +1244,20 @@ function loadInitialState(): {
     // Ignore parse error on config backup
   }
 
+  let restoredSection: SectionId = 'painel';
+  if (persistedAuth?.authenticated) {
+    const candidate = persistedAuth.activeSection;
+    const isProtected = Boolean(
+      persistedAuth.homeSession?.passwordProtectedSections?.includes(candidate)
+    );
+    const isBlockedSuperAdminRoute =
+      candidate === 'redes_sociais' &&
+      (persistedAuth.companyId !== 'laema' || !persistedAuth.isSuperAdmin);
+    if (VALID_SECTION_IDS.has(candidate) && !isProtected && !isBlockedSuperAdminRoute) {
+      restoredSection = candidate;
+    }
+  }
+
   if (parsedCompany) {
     const upgradedCompany = upgradeToLSGuaratoWorkspace(parsedCompany);
     const mappedActiveId =
@@ -1131,6 +1277,11 @@ function loadInitialState(): {
       notifications: parsedNotifications,
       configUpdatedAt,
       workspaceUpdatedAt,
+      isAuthenticated: Boolean(persistedAuth?.authenticated),
+      isSuperAdmin: Boolean(persistedAuth?.authenticated && persistedAuth.isSuperAdmin),
+      saasAdminToken: persistedAuth?.authenticated ? persistedAuth.saasAdminToken : null,
+      homeSession: persistedAuth?.authenticated ? persistedAuth.homeSession : null,
+      activeSection: restoredSection,
     };
   }
 
@@ -1140,6 +1291,11 @@ function loadInitialState(): {
     notifications: INITIAL_NOTIFICATIONS,
     configUpdatedAt: 0,
     workspaceUpdatedAt: 0,
+    isAuthenticated: Boolean(persistedAuth?.authenticated),
+    isSuperAdmin: Boolean(persistedAuth?.authenticated && persistedAuth.isSuperAdmin),
+    saasAdminToken: persistedAuth?.authenticated ? persistedAuth.saasAdminToken : null,
+    homeSession: persistedAuth?.authenticated ? persistedAuth.homeSession : null,
+    activeSection: restoredSection,
   };
 }
 
@@ -1147,7 +1303,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const initial = useMemo(() => loadInitialState(), []);
   const [activeCompany, setActiveCompany] = useState<CompanyWorkspace>(initial.company);
   const [activeUserId, setActiveUserIdState] = useState<string>(initial.activeUserId);
-  const [activeSection, setActiveSectionState] = useState<SectionId>('painel');
+  const [activeSection, setActiveSectionState] = useState<SectionId>(initial.activeSection);
   const [configInitialTab, setConfigInitialTab] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<NotificationItem[]>(
     initial.notifications
@@ -1157,14 +1313,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
   const [draftInboxMessage, setDraftInboxMessage] = useState<string>('');
   const [toast, setToast] = useState<ToastMessage | null>(null);
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
-  const [isSuperAdmin, setIsSuperAdmin] = useState<boolean>(false);
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(initial.isAuthenticated);
+  const [isSuperAdmin, setIsSuperAdmin] = useState<boolean>(initial.isSuperAdmin);
   const [saasCompanies, setSaasCompanies] = useState<SaasCompanySummary[]>([]);
   const [saasSegments, setSaasSegments] = useState<SaasSegmentItem[]>(DEFAULT_SAAS_SEGMENTS);
-  const [homeSession, setHomeSession] = useState<HomeModuleSession | null>(null);
+  const [homeSession, setHomeSession] = useState<HomeModuleSession | null>(initial.homeSession);
   const [unlockedProtectedSections, setUnlockedProtectedSections] = useState<SectionId[]>([]);
   const [activeSectorId, setActiveSectorId] = useState<string>('');
-  const saasAdminTokenRef = useRef<string | null>(null);
+  const saasAdminTokenRef = useRef<string | null>(initial.saasAdminToken);
 
   const getSaasAdminHeaders = (includeJson = false): Record<string, string> => {
     const headers: Record<string, string> = {
@@ -1240,7 +1396,34 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   useEffect(() => {
     void refreshSaasSegments();
+    if (initial.isAuthenticated && initial.isSuperAdmin && initial.saasAdminToken) {
+      void refreshSaasCompanies(initial.saasAdminToken);
+    }
   }, []);
+
+  useEffect(() => {
+    if (!isAuthenticated) {
+      clearPersistedAuthSession();
+      return;
+    }
+    savePersistedAuthSession({
+      authenticated: true,
+      companyId: activeCompany.id || 'laema',
+      userId: activeUserId,
+      activeSection,
+      isSuperAdmin,
+      saasAdminToken: saasAdminTokenRef.current,
+      homeSession,
+      savedAt: Date.now(),
+    });
+  }, [
+    isAuthenticated,
+    activeCompany.id,
+    activeUserId,
+    activeSection,
+    isSuperAdmin,
+    homeSession,
+  ]);
 
   const switchActiveCompanyById = async (targetCompanyId: string): Promise<boolean> => {
     if (!isSuperAdmin || !saasAdminTokenRef.current) {
@@ -1314,12 +1497,23 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       setActiveCompany(nextComp);
       activeCompanyRef.current = nextComp;
+      const nextActiveUserId = masterUser ? masterUser.id : activeUserId;
       if (masterUser) {
         setActiveUserIdState(masterUser.id);
       }
       setUnlockedProtectedSections([]);
       setSelectedConversationId(nextComp.conversations[0]?.id ?? null);
       setNotifications([]);
+      savePersistedAuthSession({
+        authenticated: true,
+        companyId: nextComp.id,
+        userId: nextActiveUserId,
+        activeSection,
+        isSuperAdmin,
+        saasAdminToken: saasAdminTokenRef.current,
+        homeSession,
+        savedAt: Date.now(),
+      });
       showToast(`Ambiente ativo: ${nextComp.name}`, 'info');
       return true;
     } catch {
@@ -1417,8 +1611,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       seenIncomingIdsRef.current.clear();
       lastAutoSyncedContactsCountRef.current = -1;
 
+      let nextHomeSession = homeSession;
       if (data.authorizedUser) {
-        setHomeSession({
+        nextHomeSession = {
           homeCompanyId: originCompanyId,
           userId: String(data.authorizedUser.id || originUserId),
           email: String(data.authorizedUser.email || originEmail),
@@ -1437,11 +1632,13 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             : homeSession?.passwordProtectedSections ||
               activeUser.passwordProtectedSections ||
               [],
-        });
+        };
+        setHomeSession(nextHomeSession);
       }
 
       setActiveCompany(targetWorkspace);
       activeCompanyRef.current = targetWorkspace;
+      let resolvedUserId = activeUserId;
       if (resolvedId === originCompanyId) {
         const homeUser = targetWorkspace.users.find(
           (u) =>
@@ -1449,15 +1646,30 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             u.email.toLowerCase() === originEmail.toLowerCase()
         );
         if (homeUser) {
+          resolvedUserId = homeUser.id;
           setActiveUserIdState(homeUser.id);
         }
       }
       setUnlockedProtectedSections([]);
       setSelectedConversationId(targetWorkspace.conversations[0]?.id ?? null);
       setNotifications([]);
-      if (activeSection === 'redes_sociais' && resolvedId !== 'laema') {
-        setActiveSectionState('painel');
+      const nextSection =
+        activeSection === 'redes_sociais' && resolvedId !== 'laema'
+          ? 'painel'
+          : activeSection;
+      if (nextSection !== activeSection) {
+        setActiveSectionState(nextSection);
       }
+      savePersistedAuthSession({
+        authenticated: true,
+        companyId: targetWorkspace.id,
+        userId: resolvedUserId,
+        activeSection: nextSection,
+        isSuperAdmin,
+        saasAdminToken: saasAdminTokenRef.current,
+        homeSession: nextHomeSession,
+        savedAt: Date.now(),
+      });
       if (isSuperAdmin && saasAdminTokenRef.current) {
         void refreshSaasCompanies();
       }
@@ -1605,8 +1817,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               u.email.toLowerCase() === (data.user.email || '').toLowerCase()
           ) || data.user;
 
-        setActiveUserIdState(loggedUser.id);
-        setHomeSession({
+        const nextHomeSession: HomeModuleSession = {
           homeCompanyId: targetId,
           userId: loggedUser.id,
           email: loggedUser.email,
@@ -1621,7 +1832,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           passwordProtectedSections: Array.isArray(loggedUser.passwordProtectedSections)
             ? loggedUser.passwordProtectedSections
             : [],
-        });
+        };
+        setActiveUserIdState(loggedUser.id);
+        setHomeSession(nextHomeSession);
         setUnlockedProtectedSections([]);
         const nextIsSuperAdmin = Boolean(data.isSuperAdmin);
         const nextToken =
@@ -1632,6 +1845,26 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setIsSuperAdmin(nextIsSuperAdmin);
         setIsAuthenticated(true);
         setSelectedConversationId(targetWorkspace.conversations[0]?.id ?? null);
+        savePersistedAuthSession({
+          authenticated: true,
+          companyId: targetWorkspace.id,
+          userId: loggedUser.id,
+          activeSection,
+          isSuperAdmin: nextIsSuperAdmin,
+          saasAdminToken: nextToken,
+          homeSession: nextHomeSession,
+          savedAt: Date.now(),
+        });
+        try {
+          localStorage.setItem(
+            getCompanyCacheStorageKey(targetWorkspace.id),
+            JSON.stringify({
+              company: sanitizeWorkspaceForCloud(targetWorkspace, 120_000),
+              configUpdatedAt: Number(data.configUpdatedAt) || nowTs,
+              workspaceUpdatedAt: nowTs,
+            })
+          );
+        } catch {}
         if (nextIsSuperAdmin && nextToken) {
           void refreshSaasCompanies(nextToken);
         } else {
@@ -1668,8 +1901,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             error: `O acesso da empresa "${activeCompany.name}" está temporariamente bloqueado.`,
           };
         }
-        setActiveUserIdState(found.id);
-        setHomeSession({
+        const nextHomeSession: HomeModuleSession = {
           homeCompanyId: activeCompany.id,
           userId: found.id,
           email: found.email,
@@ -1684,12 +1916,24 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           passwordProtectedSections: Array.isArray(found.passwordProtectedSections)
             ? found.passwordProtectedSections
             : [],
-        });
+        };
+        setActiveUserIdState(found.id);
+        setHomeSession(nextHomeSession);
         setUnlockedProtectedSections([]);
         saasAdminTokenRef.current = null;
         setIsSuperAdmin(false);
         setSaasCompanies([]);
         setIsAuthenticated(true);
+        savePersistedAuthSession({
+          authenticated: true,
+          companyId: activeCompany.id,
+          userId: found.id,
+          activeSection,
+          isSuperAdmin: false,
+          saasAdminToken: null,
+          homeSession: nextHomeSession,
+          savedAt: Date.now(),
+        });
         void refreshSaasSegments();
         showToast(`Bem-vindo, ${found.name}! (${activeCompany.name})`, 'success');
         return { ok: true, companyName: activeCompany.name };
@@ -1712,8 +1956,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (found) {
       const userPass = found.password || '123456';
       if (pass === userPass) {
-        setActiveUserIdState(found.id);
-        setHomeSession({
+        const nextHomeSession: HomeModuleSession = {
           homeCompanyId: activeCompany.id,
           userId: found.id,
           email: found.email,
@@ -1728,12 +1971,24 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           passwordProtectedSections: Array.isArray(found.passwordProtectedSections)
             ? found.passwordProtectedSections
             : [],
-        });
+        };
+        setActiveUserIdState(found.id);
+        setHomeSession(nextHomeSession);
         setUnlockedProtectedSections([]);
         saasAdminTokenRef.current = null;
         setIsSuperAdmin(false);
         setSaasCompanies([]);
         setIsAuthenticated(true);
+        savePersistedAuthSession({
+          authenticated: true,
+          companyId: activeCompany.id,
+          userId: found.id,
+          activeSection,
+          isSuperAdmin: false,
+          saasAdminToken: null,
+          homeSession: nextHomeSession,
+          savedAt: Date.now(),
+        });
         void refreshSaasSegments();
         showToast(`Bem-vindo, ${found.name}!`, 'success');
         return true;
@@ -1753,6 +2008,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         },
       }).catch(() => {});
     }
+    clearPersistedAuthSession();
     setIsAuthenticated(false);
     setIsSuperAdmin(false);
     setSaasCompanies([]);
@@ -3139,6 +3395,33 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         : prev
     );
   }, [activeCompany.id, activeCompany.users, homeSession]);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    if (
+      activeCompany.saasStatus === 'bloqueado' &&
+      !isSuperAdmin &&
+      !(activeCompany.id === 'laema' && activeUser?.role === 'master')
+    ) {
+      clearPersistedAuthSession();
+      setIsAuthenticated(false);
+      setIsSuperAdmin(false);
+      setSaasCompanies([]);
+      setHomeSession(null);
+      setUnlockedProtectedSections([]);
+      showToast(
+        `O acesso da empresa "${activeCompany.name}" está temporariamente bloqueado.`,
+        'warning'
+      );
+    }
+  }, [
+    isAuthenticated,
+    activeCompany.id,
+    activeCompany.name,
+    activeCompany.saasStatus,
+    activeUser?.role,
+    isSuperAdmin,
+  ]);
 
   // Only the SaaS Master (LAEMA master) can view or switch between SaaS companies.
   // Users, admins, and masters of other companies strictly see only their own company.

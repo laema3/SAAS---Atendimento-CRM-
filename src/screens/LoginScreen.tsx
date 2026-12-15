@@ -30,14 +30,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToHome }) => {
     setBlockedError(null);
     setLoginError(null);
 
-    if (!email.trim() || !password) {
+    const cleanEmail = email.trim();
+    const cleanPassword = password;
+
+    if (!cleanEmail || !cleanPassword) {
       setLoginError('Preencha o e-mail e a senha para entrar.');
       return;
     }
 
+    if (showPassword) {
+      setShowPassword(false);
+    }
+
     setSubmitting(true);
     try {
-      const res = await smartLogin(email.trim(), password);
+      const res = await smartLogin(cleanEmail, cleanPassword);
       if (!res.ok) {
         if (res.blocked) {
           setBlockedError(
@@ -48,6 +55,30 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToHome }) => {
           setLoginError(
             res.error || 'E-mail ou senha incorretos. Verifique os dados informados.'
           );
+        }
+      } else {
+        try {
+          const win = window as Window & {
+            PasswordCredential?: new (data: {
+              id: string;
+              password: string;
+              name?: string;
+            }) => Credential;
+          };
+          if (
+            typeof win.PasswordCredential === 'function' &&
+            navigator.credentials &&
+            typeof navigator.credentials.store === 'function'
+          ) {
+            const cred = new win.PasswordCredential({
+              id: cleanEmail,
+              password: cleanPassword,
+              name: res.companyName ? `${cleanEmail} (${res.companyName})` : cleanEmail,
+            });
+            await navigator.credentials.store(cred);
+          }
+        } catch {
+          // Ignore if browser or context does not support Credential Management API
         }
       }
     } finally {
@@ -105,9 +136,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToHome }) => {
           </div>
         )}
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+        <form
+          method="post"
+          action="/login"
+          autoComplete="on"
+          onSubmit={(e) => void handleSubmit(e)}
+          className="space-y-4"
+        >
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+            <label
+              htmlFor="login-email"
+              className="block text-xs font-semibold text-slate-700 mb-1.5"
+            >
               E-mail de acesso
             </label>
             <div className="relative">
@@ -115,7 +155,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToHome }) => {
                 <Mail className="w-4 h-4" />
               </span>
               <input
+                id="login-email"
+                name="username"
                 type="email"
+                inputMode="email"
+                autoComplete="username"
                 required
                 value={email}
                 onChange={(e) => {
@@ -129,7 +173,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToHome }) => {
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+            <label
+              htmlFor="login-password"
+              className="block text-xs font-semibold text-slate-700 mb-1.5"
+            >
               Senha
             </label>
             <div className="relative">
@@ -137,7 +184,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToHome }) => {
                 <Lock className="w-4 h-4" />
               </span>
               <input
+                id="login-password"
+                name="password"
                 type={showPassword ? 'text' : 'password'}
+                autoComplete="current-password"
                 required
                 value={password}
                 onChange={(e) => {
