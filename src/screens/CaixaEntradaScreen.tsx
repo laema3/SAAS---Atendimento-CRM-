@@ -31,6 +31,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  Smartphone,
   Sparkles,
   Tag,
   User,
@@ -48,7 +49,9 @@ import {
   Conversation,
   DEFAULT_CLOSING_CLIENT_MESSAGE,
   DEFAULT_CLOSING_REASONS,
+  getCompanyWhatsAppLines,
   getMenuSectionLabel,
+  isWhatsAppLineConnected,
   resolveCompanyFeatures,
 } from '../types/crm';
 import {
@@ -962,19 +965,41 @@ export const CaixaEntradaScreen: React.FC = () => {
     [activeCompany.sectors, activeSectorId]
   );
 
-  // Filter inbox conversations by active module (all attendants can see open/claimed conversations and assume if needed)
+  const companyLines = useMemo(
+    () => getCompanyWhatsAppLines(activeCompany),
+    [activeCompany]
+  );
+
+  const lineByIdMap = useMemo(
+    () => new Map(companyLines.map((l) => [l.id, l])),
+    [companyLines]
+  );
+
+  const canFilterByLine =
+    (activeUser.role === 'master' || activeUser.role === 'administrativo') &&
+    companyLines.length > 1;
+
+  const [lineFilter, setLineFilter] = useState<string>('todas');
+
+  useEffect(() => {
+    setLineFilter('todas');
+  }, [activeCompany.id]);
+
+  // Filter inbox conversations by active module and vendor WhatsApp line portfolio
   const permittedConversations = useMemo(() => {
     return activeCompany.conversations.filter((conv) =>
       isConversationVisibleToUser(
         conv,
         activeUser,
         activeSectorId,
-        activeCompany.sectors
+        activeCompany.sectors,
+        activeCompany.whatsappConnections
       )
     );
   }, [
     activeCompany.conversations,
     activeCompany.sectors,
+    activeCompany.whatsappConnections,
     activeSectorId,
     activeUser,
   ]);
@@ -986,6 +1011,11 @@ export const CaixaEntradaScreen: React.FC = () => {
       const convChannel: ChannelType = conv.channel || contact.channel || 'whatsapp';
       if (channelFilter !== 'todos' && convChannel !== channelFilter) {
         return false;
+      }
+
+      if (canFilterByLine && lineFilter !== 'todas') {
+        const convLineId = conv.connectionId || 'default';
+        if (convLineId !== lineFilter) return false;
       }
 
       // Tab Filtering Rules
@@ -1053,6 +1083,8 @@ export const CaixaEntradaScreen: React.FC = () => {
     permittedConversations,
     contactsIndex,
     channelFilter,
+    canFilterByLine,
+    lineFilter,
     filterTab,
     activeUser.id,
     searchTerm,
@@ -1356,11 +1388,27 @@ export const CaixaEntradaScreen: React.FC = () => {
 
     const contactName = newCallName.trim();
     const contactPhone = newCallPhone.trim();
+    const targetLine =
+      (canFilterByLine && lineFilter !== 'todas'
+        ? lineByIdMap.get(lineFilter)
+        : undefined) ||
+      companyLines.find((l) => l.assignedUserId === activeUser.id) ||
+      companyLines[0];
+    const targetConnId = targetLine?.id || 'default';
+    const targetConnLabel = targetLine?.label || 'Linha Principal';
+
+    const cleanPhoneDigits = contactPhone.replace(/\D/g, '');
     const existingContact = activeCompany.contacts.find(
-      (c) => c.phone.replace(/\D/g, '') === contactPhone.replace(/\D/g, '')
+      (c) =>
+        c.phone.replace(/\D/g, '') === cleanPhoneDigits &&
+        (companyLines.length <= 1 || (c.connectionId || 'default') === targetConnId)
     );
     const contactId = existingContact ? existingContact.id : `ct-${Date.now()}`;
-    const foundConv = activeCompany.conversations.find((c) => c.contactId === contactId);
+    const foundConv = activeCompany.conversations.find(
+      (c) =>
+        c.contactId === contactId &&
+        (companyLines.length <= 1 || (c.connectionId || 'default') === targetConnId)
+    );
     const convId = foundConv ? foundConv.id : `conv-${Date.now()}`;
 
     updateActiveCompany((comp) => {
@@ -1375,21 +1423,32 @@ export const CaixaEntradaScreen: React.FC = () => {
           propertyType: 'Geral',
           tags: ['Orçamento'],
           assigneeId: activeUser.id,
+          connectionId: targetConnId,
           notes: 'Criado via CRIAR CHAMADA',
           createdAt: new Date().toLocaleDateString('pt-BR'),
           channel: newCallChannel,
         });
       }
 
-      const existingConv = comp.conversations.find((c) => c.contactId === contactId);
+      const existingConv = comp.conversations.find(
+        (c) =>
+          c.contactId === contactId &&
+          (companyLines.length <= 1 || (c.connectionId || 'default') === targetConnId)
+      );
       let nextConversations = [...comp.conversations];
       if (!existingConv) {
         nextConversations.unshift({
           id: convId,
           contactId,
-          sectorId: newCallSectorId || comp.sectors[0]?.id || 'sec-comercial',
+          sectorId:
+            newCallSectorId ||
+            targetLine?.sectorId ||
+            comp.sectors[0]?.id ||
+            'sec-comercial',
           assigneeId: activeUser.id,
           claimedByAssignee: true,
+          connectionId: targetConnId,
+          connectionLabel: targetConnLabel,
           status: 'aberta',
           unreadCount: 0,
           unanswered: false,
@@ -1405,7 +1464,9 @@ export const CaixaEntradaScreen: React.FC = () => {
               id: `m-${Date.now()}`,
               sender: 'system',
               type: 'system',
-              text: `Conversa/chamada iniciada manualmente por ${activeUser.name}`,
+              text: `Conversa/chamada iniciada manualmente por ${activeUser.name}${
+                companyLines.length > 1 ? ` · Linha: ${targetConnLabel}` : ''
+              }`,
               timestamp: formatCurrentTime(),
             },
           ],
@@ -1500,7 +1561,13 @@ export const CaixaEntradaScreen: React.FC = () => {
           m.type === 'image' || m.type === 'video' || m.type === 'audio' || m.type === 'pdf'
             ? m.type
             : undefined;
-        void storeMessageMediaOnServer(m.id, m.mediaUrl, m.fileName, mType);
+        void storeMessageMediaOnServer(
+          m.id,
+          m.mediaUrl,
+          m.fileName,
+          mType,
+          activeConversation.connectionId
+        );
       }
     }
 
@@ -1644,13 +1711,17 @@ export const CaixaEntradaScreen: React.FC = () => {
         );
       }
     } else if (
-      activeCompany.whatsapp.status === 'conectado' &&
+      isWhatsAppLineConnected(activeCompany, activeConversation.connectionId) &&
       activeContact?.phone
     ) {
       const result = await sendWhatsAppMessage(
         activeContact.phone,
         outboundTextForClient,
-        activeContact.whatsappJid
+        activeContact.whatsappJid,
+        undefined,
+        undefined,
+        undefined,
+        activeConversation.connectionId
       );
       if (result.ok && result.jid && result.jid !== activeContact.whatsappJid) {
         updateActiveCompany((comp) => ({
@@ -1786,10 +1857,16 @@ export const CaixaEntradaScreen: React.FC = () => {
       appendMessage(msg, false);
 
       // Persist sent media on the server (Memory + Disk + PostgreSQL) so it never gets lost on reload or sync
-      void storeMessageMediaOnServer(msgId, dataUrl, file.name || undefined, kind);
+      void storeMessageMediaOnServer(
+        msgId,
+        dataUrl,
+        file.name || undefined,
+        kind,
+        activeConversation.connectionId
+      );
 
       if (
-        activeCompany.whatsapp.status === 'conectado' &&
+        isWhatsAppLineConnected(activeCompany, activeConversation.connectionId) &&
         activeContact?.phone
       ) {
         const sendRes = await sendWhatsAppMessage(
@@ -1802,7 +1879,9 @@ export const CaixaEntradaScreen: React.FC = () => {
             mediaType: kind,
             fileName: file.name || undefined,
             clientMsgId: msgId,
-          }
+          },
+          undefined,
+          activeConversation.connectionId
         );
         if (!sendRes.ok) {
           showToast(
@@ -1926,7 +2005,11 @@ export const CaixaEntradaScreen: React.FC = () => {
     void sendWhatsAppMessage(
       activeContact.phone,
       clientNoticeText,
-      activeContact.whatsappJid
+      activeContact.whatsappJid,
+      undefined,
+      undefined,
+      undefined,
+      activeConversation.connectionId
     );
 
     addNotification({
@@ -2156,14 +2239,17 @@ export const CaixaEntradaScreen: React.FC = () => {
           closingTextToClient
         );
       } else if (
-        activeCompany.whatsapp.status === 'conectado' &&
+        isWhatsAppLineConnected(activeCompany, activeConversation.connectionId) &&
         activeContact.phone
       ) {
         void sendWhatsAppMessage(
           activeContact.phone,
           closingTextToClient,
           activeContact.whatsappJid,
-          `close-manual-${finishedConvId}-${nowMs}`
+          `close-manual-${finishedConvId}-${nowMs}`,
+          undefined,
+          undefined,
+          activeConversation.connectionId
         );
       }
     }
@@ -2285,13 +2371,17 @@ export const CaixaEntradaScreen: React.FC = () => {
         clientClaimNoticeText
       );
     } else if (
-      activeCompany.whatsapp.status === 'conectado' &&
+      isWhatsAppLineConnected(activeCompany, activeConversation.connectionId) &&
       activeContact.phone
     ) {
       void sendWhatsAppMessage(
         activeContact.phone,
         clientClaimNoticeText,
-        activeContact.whatsappJid
+        activeContact.whatsappJid,
+        undefined,
+        undefined,
+        undefined,
+        activeConversation.connectionId
       );
     }
 
@@ -2603,6 +2693,35 @@ export const CaixaEntradaScreen: React.FC = () => {
             </div>
           )}
 
+          {/* Manager WhatsApp Line Filter (Multi-Vendedores) */}
+          {canFilterByLine && (
+            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-purple-50/70 border border-purple-200/70">
+              <Smartphone className="w-3.5 h-3.5 text-[#6D28D9] shrink-0" />
+              <select
+                value={lineFilter}
+                onChange={(e) => setLineFilter(e.target.value)}
+                aria-label="Filtrar por linha WhatsApp"
+                className="flex-1 bg-transparent text-[11px] font-bold text-slate-800 focus:outline-none truncate cursor-pointer"
+              >
+                <option value="todas">
+                  Todas as linhas ({companyLines.length})
+                </option>
+                {companyLines.map((ln) => {
+                  const vendor = activeCompany.users.find(
+                    (u) => u.id === ln.assignedUserId
+                  );
+                  return (
+                    <option key={ln.id} value={ln.id}>
+                      {ln.status === 'conectado' ? '● ' : '○ '}
+                      {ln.label}
+                      {vendor ? ` (${vendor.name.split(' ')[0]})` : ''}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+          )}
+
           <div className="flex items-center gap-2">
             <div className="relative flex-1">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -2727,7 +2846,10 @@ export const CaixaEntradaScreen: React.FC = () => {
                     phone={contact.phone}
                     jid={contact.whatsappJid}
                     avatarUrl={contact.avatarUrl}
-                    whatsappConnected={activeCompany.whatsapp.status === 'conectado'}
+                    whatsappConnected={isWhatsAppLineConnected(
+                      activeCompany,
+                      conv.connectionId
+                    )}
                     sizeClass="w-10 h-10"
                     textSizeClass="text-xs"
                   />
@@ -2790,6 +2912,23 @@ export const CaixaEntradaScreen: React.FC = () => {
                         <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
                           <Sparkles className="w-2.5 h-2.5" />
                           Transferido pela IA
+                        </span>
+                      )}
+                      {companyLines.length > 1 && (
+                        <span
+                          className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-purple-50 text-purple-800 border border-purple-200/80 max-w-[160px] truncate"
+                          title={`Linha WhatsApp: ${
+                            lineByIdMap.get(conv.connectionId || 'default')?.label ||
+                            conv.connectionLabel ||
+                            'Linha Principal'
+                          }`}
+                        >
+                          <Smartphone className="w-2.5 h-2.5 shrink-0" />
+                          <span className="truncate">
+                            {lineByIdMap.get(conv.connectionId || 'default')?.label ||
+                              conv.connectionLabel ||
+                              'Linha Principal'}
+                          </span>
                         </span>
                       )}
                       {primaryTag && (
@@ -2859,7 +2998,10 @@ export const CaixaEntradaScreen: React.FC = () => {
                     phone={activeContact.phone}
                     jid={activeContact.whatsappJid}
                     avatarUrl={activeContact.avatarUrl}
-                    whatsappConnected={activeCompany.whatsapp.status === 'conectado'}
+                    whatsappConnected={isWhatsAppLineConnected(
+                      activeCompany,
+                      activeConversation.connectionId
+                    )}
                     sizeClass="w-10 h-10"
                     textSizeClass="text-xs"
                   />
@@ -2873,6 +3015,15 @@ export const CaixaEntradaScreen: React.FC = () => {
                     </h2>
                     <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
                       <span>Setor {activeSector?.name || 'Comercial'}</span>
+                      {companyLines.length > 1 && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-50 text-purple-800 border border-purple-200">
+                          <Smartphone className="w-2.5 h-2.5" />
+                          {lineByIdMap.get(activeConversation.connectionId || 'default')
+                            ?.label ||
+                            activeConversation.connectionLabel ||
+                            'Linha Principal'}
+                        </span>
+                      )}
                       {activeConversation.status !== 'finalizada' &&
                         activeConversation.claimedByAssignee &&
                         activeConversation.assigneeId && (

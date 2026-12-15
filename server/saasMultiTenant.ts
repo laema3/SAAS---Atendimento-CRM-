@@ -41,9 +41,28 @@ const SAAS_REGISTRY_PG_KEY = 'saas_companies_registry';
 export function sanitizeCompanyId(raw?: unknown): string {
   if (typeof raw !== 'string') return DEFAULT_COMPANY_ID;
   const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '');
-  if (cleaned.length < 2 || cleaned.length > 64) return DEFAULT_COMPANY_ID;
+  if (cleaned.length < 2 || cleaned.length > 96) return DEFAULT_COMPANY_ID;
   if (/^dedet/i.test(cleaned)) return LS_GUARATO_COMPANY_ID;
   return cleaned;
+}
+
+export function sanitizeConnectionId(raw?: unknown): string {
+  if (typeof raw !== 'string') return 'default';
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 36);
+  if (!cleaned || cleaned === 'default') return 'default';
+  return cleaned;
+}
+
+export function buildWhatsAppSessionKey(
+  rawCompanyId: string,
+  rawConnectionId?: unknown
+): string {
+  const companyId = sanitizeCompanyId(rawCompanyId);
+  const connectionId = sanitizeConnectionId(rawConnectionId);
+  if (connectionId === 'default') {
+    return companyId;
+  }
+  return `${companyId}__${connectionId}`;
 }
 
 function safeTimingEqual(a: string, b: string): boolean {
@@ -207,6 +226,29 @@ export function extractCompanyIdFromReq(req: Request): string {
     return sanitizeCompanyId(body.workspace.id);
   }
   return DEFAULT_COMPANY_ID;
+}
+
+export function extractConnectionIdFromReq(req: Request): string {
+  const fromHeader = req.get('x-connection-id');
+  if (fromHeader && fromHeader.trim()) {
+    return sanitizeConnectionId(fromHeader);
+  }
+  const fromQuery = req.query?.connectionId;
+  if (typeof fromQuery === 'string' && fromQuery.trim()) {
+    return sanitizeConnectionId(fromQuery);
+  }
+  const body = req.body as { connectionId?: unknown } | undefined;
+  if (typeof body?.connectionId === 'string' && body.connectionId.trim()) {
+    return sanitizeConnectionId(body.connectionId);
+  }
+  return 'default';
+}
+
+export function extractWhatsAppSessionKeyFromReq(req: Request): string {
+  return buildWhatsAppSessionKey(
+    extractCompanyIdFromReq(req),
+    extractConnectionIdFromReq(req)
+  );
 }
 
 export interface CompanyStoragePaths {

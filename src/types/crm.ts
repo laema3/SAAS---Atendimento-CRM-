@@ -336,6 +336,7 @@ export interface Contact {
   channel?: ChannelType;
   channelHandle?: string;
   externalRecipientId?: string;
+  connectionId?: string;
   source?: 'manual' | 'whatsapp' | 'instagram' | 'facebook';
   createdAt: string;
 }
@@ -374,6 +375,8 @@ export interface Conversation {
   id: string;
   contactId: string;
   channel?: ChannelType;
+  connectionId?: string;
+  connectionLabel?: string;
   sectorId: string;
   assigneeId: string; // empty string = fila / qualquer do setor
   claimedByAssignee?: boolean;
@@ -565,6 +568,61 @@ export interface WhatsAppConnectionInfo {
   device: string;
 }
 
+export interface WhatsAppConnectionLine {
+  id: string; // 'default' for primary line, or unique id like 'line-1734...'
+  label: string; // e.g. "Linha Principal", "Vendedor 1 - João"
+  assignedUserId?: string; // TeamUser.id linked to this smartphone/line
+  sectorId?: string; // Default sector for chats arriving on this line
+  restrictVisibilityToAssignee?: boolean; // When true (default for assigned lines), only this vendor + Master/Admin see chats from this number
+  status: 'conectado' | 'desconectado';
+  provider?: WaProviderType;
+  number: string;
+  lastSync: string;
+  messagesToday: number;
+  device: string;
+}
+
+export function getCompanyWhatsAppLines(
+  company: Pick<CompanyWorkspace, 'whatsapp' | 'whatsappConnections' | 'sectors'>
+): WhatsAppConnectionLine[] {
+  const existing = Array.isArray(company.whatsappConnections)
+    ? company.whatsappConnections.filter((l) => l && typeof l.id === 'string' && l.id.trim())
+    : [];
+  const defaultExisting = existing.find((l) => l.id === 'default');
+  const defaultLine: WhatsAppConnectionLine = {
+    id: 'default',
+    label: defaultExisting?.label || 'Linha Principal',
+    assignedUserId: defaultExisting?.assignedUserId || '',
+    sectorId: defaultExisting?.sectorId || company.sectors?.[0]?.id || '',
+    restrictVisibilityToAssignee:
+      typeof defaultExisting?.restrictVisibilityToAssignee === 'boolean'
+        ? defaultExisting.restrictVisibilityToAssignee
+        : Boolean(defaultExisting?.assignedUserId),
+    status: company.whatsapp?.status || defaultExisting?.status || 'desconectado',
+    provider: company.whatsapp?.provider || defaultExisting?.provider || 'baileys',
+    number: company.whatsapp?.number || defaultExisting?.number || '',
+    lastSync: company.whatsapp?.lastSync || defaultExisting?.lastSync || '',
+    messagesToday:
+      typeof company.whatsapp?.messagesToday === 'number'
+        ? company.whatsapp.messagesToday
+        : defaultExisting?.messagesToday || 0,
+    device: company.whatsapp?.device || defaultExisting?.device || '',
+  };
+  const extras = existing.filter((l) => l.id !== 'default');
+  return [defaultLine, ...extras];
+}
+
+export function isWhatsAppLineConnected(
+  company: Pick<CompanyWorkspace, 'whatsapp' | 'whatsappConnections' | 'sectors'>,
+  connectionId?: string
+): boolean {
+  const lines = getCompanyWhatsAppLines(company);
+  const targetId = (connectionId || 'default').trim() || 'default';
+  const target = lines.find((l) => l.id === targetId);
+  if (target) return target.status === 'conectado';
+  return company.whatsapp?.status === 'conectado';
+}
+
 export interface CompanySettingsData {
   followupStaleDays: number;
   followupAutoHours: string;
@@ -686,6 +744,7 @@ export interface CompanyWorkspace {
   schedulingConfig?: SchedulingConfig;
   appointments?: AppointmentItem[];
   whatsapp: WhatsAppConnectionInfo;
+  whatsappConnections?: WhatsAppConnectionLine[];
   businessHours: BusinessHoursConfig;
   sectors: Sector[];
   users: TeamUser[];

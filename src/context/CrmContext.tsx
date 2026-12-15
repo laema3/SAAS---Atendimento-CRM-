@@ -50,6 +50,7 @@ import {
   SectionId,
   TeamUser,
   UserRole,
+  WhatsAppConnectionLine,
   ALL_MENU_SECTIONS,
   DEFAULT_CLOSING_CLIENT_MESSAGE,
   DEFAULT_CLOSING_REASONS,
@@ -58,7 +59,9 @@ import {
   DEFAULT_ATENDENTE_SECTIONS,
   DEFAULT_SAAS_SEGMENTS,
   LAEMA_MASTER_PASS_REV,
+  getCompanyWhatsAppLines,
   isSectionAllowedForUser,
+  isWhatsAppLineConnected,
   resolveCompanyFeatures,
 } from '../types/crm';
 import {
@@ -107,6 +110,7 @@ import {
   getIncomingWhatsAppMessagesBatch,
   getScheduledFollowUps,
   getWhatsAppContacts,
+  getWhatsAppLinesStatus,
   getWhatsAppStatus,
   IncomingBaileysMessage,
   scheduleAutoFollowUp,
@@ -409,14 +413,15 @@ interface CrmContextValue {
   // WhatsApp Contacts Sync
   waContactsCount: number;
   syncContactsFromWhatsApp: (
-    forceServerResync?: boolean
+    forceServerResync?: boolean,
+    connectionId?: string
   ) => Promise<{ added: number; total: number; error?: string }>;
-  clearAndResyncContacts: () => Promise<{
+  clearAndResyncContacts: (connectionId?: string) => Promise<{
     total: number;
     resynced: boolean;
     error?: string;
   }>;
-  syncOldConversations: () => Promise<{
+  syncOldConversations: (connectionId?: string) => Promise<{
     ok: boolean;
     total?: number;
     importedMessages?: number;
@@ -2221,6 +2226,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     | 'disabledSections'
     | 'closingReasons'
     | 'invites'
+    | 'whatsappConnections'
   >;
 
   const extractCompanyConfig = (comp: CompanyWorkspace): CompanyConfigPayload => {
@@ -2253,6 +2259,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? comp.closingReasons
           : DEFAULT_CLOSING_REASONS,
       invites: comp.invites,
+      whatsappConnections: Array.isArray(comp.whatsappConnections)
+        ? comp.whatsappConnections
+        : undefined,
     };
   };
 
@@ -2958,7 +2967,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 conv,
                 activeUserRef.current,
                 activeSectorIdRef.current,
-                prev.sectors
+                prev.sectors,
+                prev.whatsappConnections
               )
             ) {
               continue;
@@ -3727,6 +3737,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const pageBootTsRef = useRef<number>(Date.now());
   const lastIncomingTsRef = useRef<number>(0);
+  const lastIncomingTsByLineRef = useRef<Map<string, number>>(new Map());
   const lastMetaIncomingTsRef = useRef<number>(Date.now());
   const seenIncomingIdsRef = useRef<Set<string>>(new Set());
   const seenAlertedClientMsgIdsRef = useRef<Set<string>>(new Set());
@@ -3739,6 +3750,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const autoCloseTriggeredRef = useRef<Set<string>>(new Set());
   const activeCompanyRef = useRef<CompanyWorkspace>(activeCompany);
   const lastAutoSyncedContactsCountRef = useRef<number>(-1);
+  const lastAutoSyncedContactsByLineRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     activeCompanyRef.current = activeCompany;
@@ -3746,12 +3758,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   useEffect(() => {
     lastIncomingTsRef.current = 0;
+    lastIncomingTsByLineRef.current.clear();
     seenIncomingIdsRef.current.clear();
     seenAlertedClientMsgIdsRef.current.clear();
     waBookingSessionsRef.current.clear();
     aiTriageInFlightRef.current.clear();
     autoCloseTriggeredRef.current.clear();
     lastAutoSyncedContactsCountRef.current = -1;
+    lastAutoSyncedContactsByLineRef.current.clear();
   }, [activeCompany.id]);
 
   // Persist to localStorage automatically (debounced so large workspaces NEVER block clicks/rendering)
@@ -3846,7 +3860,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const batchMergeWhatsAppMessages = (
     comp: CompanyWorkspace,
     incomingMsgs: IncomingBaileysMessage[],
-    options?: { silentHistory?: boolean; liveCutoffTs?: number }
+    options?: {
+      silentHistory?: boolean;
+      liveCutoffTs?: number;
+      lineMeta?: {
+        connectionId: string;
+        connectionLabel: string;
+        assignedUserId?: string;
+        sectorId?: string;
+      };
+    }
   ): {
     nextContacts: Contact[];
     nextConversations: Conversation[];
@@ -3866,6 +3889,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   } => {
     const silentHistory = Boolean(options?.silentHistory);
     const liveCutoffTs = options?.liveCutoffTs ?? 0;
+    const targetConnId = options?.lineMeta?.connectionId || 'default';
+    const targetConnLabel = options?.lineMeta?.connectionLabel || 'Linha Principal';
+    const targetAssignedUserId = options?.lineMeta?.assignedUserId || '';
+    const targetSectorId = options?.lineMeta?.sectorId || comp.sectors[0]?.id || '';
 
     const nextContacts = [...comp.contacts];
     const nextConversations = comp.conversations.map((c) => ({
@@ -3902,6 +3929,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     for (let i = 0; i < nextConversations.length; i += 1) {
       const cv = nextConversations[i];
+      const cvConnId = cv.connectionId || 'default';
+      if (cvConnId !== targetConnId) continue;
       convIdxById.set(cv.id, i);
       if (cv.contactId && !convIdxByContactId.has(cv.contactId)) {
         convIdxByContactId.set(cv.contactId, i);
@@ -4002,10 +4031,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           nicheValue: 'Atendimento WhatsApp',
           propertyType: 'WhatsApp',
           tags: [silentHistory ? 'WhatsApp' : 'Novo lead'],
-          assigneeId: '',
+          assigneeId: targetAssignedUserId,
+          connectionId: targetConnId,
           notes: silentHistory
-            ? 'Contato sincronizado a partir do histórico do WhatsApp.'
-            : 'Contato criado automaticamente a partir de mensagem recebida no WhatsApp.',
+            ? `Contato sincronizado a partir do histórico do WhatsApp (${targetConnLabel}).`
+            : `Contato criado automaticamente a partir de mensagem recebida no WhatsApp (${targetConnLabel}).`,
           whatsappJid: replyJid,
           source: 'whatsapp',
           createdAt: new Date(msg.timestamp || Date.now()).toLocaleDateString('pt-BR'),
@@ -4018,11 +4048,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (rawDigits) contactIdxByRawDigits.set(rawDigits, newIdx);
       }
 
+      const expectedConvId =
+        targetConnId === 'default'
+          ? `conv-wa-${deterministicKey}`
+          : `conv-wa-${targetConnId}-${deterministicKey}`;
+
       let convIdx: number | undefined;
-      if (convIdxByContactId.has(resolvedContact.id)) {
+      if (convIdxById.has(expectedConvId)) {
+        convIdx = convIdxById.get(expectedConvId);
+      } else if (convIdxByContactId.has(resolvedContact.id)) {
         convIdx = convIdxByContactId.get(resolvedContact.id);
-      } else if (convIdxById.has(`conv-wa-${deterministicKey}`)) {
-        convIdx = convIdxById.get(`conv-wa-${deterministicKey}`);
       } else if (normalizedIncomingKey && convIdxByPhoneKey.has(normalizedIncomingKey)) {
         convIdx = convIdxByPhoneKey.get(normalizedIncomingKey);
       }
@@ -4095,8 +4130,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (isLiveRealtimeMsg) {
           conv.status = 'aberta';
           if (wasFinished) {
-            conv.sectorId = comp.sectors[0]?.id || conv.sectorId;
-            conv.assigneeId = '';
+            conv.sectorId = targetSectorId || conv.sectorId;
+            conv.assigneeId = targetAssignedUserId || '';
             conv.claimedByAssignee = false;
             conv.aiTriageStatus = undefined;
             conv.aiTriageTurns = 0;
@@ -4108,6 +4143,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             conv.closedBy = undefined;
             conv.startedAt = timeStr;
           }
+          conv.connectionId = targetConnId;
+          conv.connectionLabel = targetConnLabel;
           conv.unreadCount = (conv.unreadCount || 0) + 1;
           conv.unanswered = true;
           liveMessagesDelta += 1;
@@ -4126,10 +4163,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         touchedConvIdxs.add(convIdx);
       } else {
         const newConv: Conversation = {
-          id: `conv-wa-${deterministicKey}`,
+          id: expectedConvId,
           contactId: resolvedContact.id,
-          sectorId: comp.sectors[0]?.id || '',
-          assigneeId: '',
+          connectionId: targetConnId,
+          connectionLabel: targetConnLabel,
+          sectorId: targetSectorId,
+          assigneeId: targetAssignedUserId,
           status: 'aberta',
           unanswered: !isFromMeMsg,
           unreadCount: isLiveRealtimeMsg ? 1 : 0,
@@ -4231,186 +4270,280 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       syncInFlight = true;
       setActiveWhatsAppCompanyId(targetCid);
       try {
-        const snapshot = await getWhatsAppStatus();
+        const configuredLines = getCompanyWhatsAppLines(activeCompanyRef.current);
+        const lineIds = configuredLines.map((l) => l.id);
+        const linesStatusMap = await getWhatsAppLinesStatus(lineIds);
         if (!active || activeCompanyRef.current.id !== targetCid) return;
 
-        const isConnectedNow = snapshot.status === 'connected';
-        const nextProvider = snapshot.provider === 'meta_cloud' ? 'meta_cloud' : 'baileys';
+        const defaultSnap = linesStatusMap['default'] || (await getWhatsAppStatus('default'));
+        const isDefaultConnected = defaultSnap?.status === 'connected';
+        const defaultProvider =
+          defaultSnap?.provider === 'meta_cloud' ? 'meta_cloud' : 'baileys';
+
         setActiveCompany((prev) => {
           if (prev.id !== targetCid) return prev;
-          const nextStatus = isConnectedNow ? 'conectado' : 'desconectado';
-          const nextNumber = isConnectedNow ? (snapshot.phoneNumber || prev.whatsapp.number) : '';
-          const nextDevice = isConnectedNow ? (snapshot.deviceLabel || prev.whatsapp.device) : '';
-          const nextSync = isConnectedNow ? (snapshot.lastSync || prev.whatsapp.lastSync) : '';
-          if (
-            prev.whatsapp.status === nextStatus &&
-            prev.whatsapp.provider === nextProvider &&
-            prev.whatsapp.number === nextNumber &&
-            prev.whatsapp.device === nextDevice &&
-            prev.whatsapp.lastSync === nextSync
-          ) {
+          const nextDefaultStatus = isDefaultConnected ? 'conectado' : 'desconectado';
+          const nextDefaultNumber = isDefaultConnected
+            ? defaultSnap.phoneNumber || prev.whatsapp.number
+            : '';
+          const nextDefaultDevice = isDefaultConnected
+            ? defaultSnap.deviceLabel || prev.whatsapp.device
+            : '';
+          const nextDefaultSync = isDefaultConnected
+            ? defaultSnap.lastSync || prev.whatsapp.lastSync
+            : '';
+
+          const prevLines = Array.isArray(prev.whatsappConnections)
+            ? prev.whatsappConnections
+            : [];
+          let linesChanged = false;
+          const updatedLines: WhatsAppConnectionLine[] = prevLines.map((ln) => {
+            const snap = linesStatusMap[ln.id];
+            if (!snap) return ln;
+            const lnConnected = snap.status === 'connected';
+            const nextSt = lnConnected ? 'conectado' : 'desconectado';
+            const nextNum = lnConnected ? snap.phoneNumber || ln.number : '';
+            const nextDev = lnConnected ? snap.deviceLabel || ln.device : '';
+            const nextSy = lnConnected ? snap.lastSync || ln.lastSync : '';
+            const nextProv = snap.provider === 'meta_cloud' ? 'meta_cloud' : 'baileys';
+            if (
+              ln.status === nextSt &&
+              ln.number === nextNum &&
+              ln.device === nextDev &&
+              ln.lastSync === nextSy &&
+              ln.provider === nextProv
+            ) {
+              return ln;
+            }
+            linesChanged = true;
+            return {
+              ...ln,
+              status: nextSt,
+              provider: nextProv,
+              number: nextNum,
+              device: nextDev,
+              lastSync: nextSy,
+            };
+          });
+
+          const defaultChanged =
+            prev.whatsapp.status !== nextDefaultStatus ||
+            prev.whatsapp.provider !== defaultProvider ||
+            prev.whatsapp.number !== nextDefaultNumber ||
+            prev.whatsapp.device !== nextDefaultDevice ||
+            prev.whatsapp.lastSync !== nextDefaultSync;
+
+          if (!defaultChanged && !linesChanged) {
             return prev;
           }
           return {
             ...prev,
             whatsapp: {
               ...prev.whatsapp,
-              status: nextStatus,
-              provider: nextProvider,
-              number: nextNumber,
-              device: nextDevice,
-              lastSync: nextSync,
+              status: nextDefaultStatus,
+              provider: defaultProvider,
+              number: nextDefaultNumber,
+              device: nextDefaultDevice,
+              lastSync: nextDefaultSync,
             },
+            ...(prevLines.length > 0 ? { whatsappConnections: updatedLines } : {}),
           };
         });
 
-        if (!isConnectedNow) {
-          setWaContactsCount(0);
+        let totalConnectedContacts = 0;
+        for (const line of configuredLines) {
+          const snap = linesStatusMap[line.id];
+          if (snap?.status === 'connected') {
+            totalConnectedContacts += snap.contactsCount ?? 0;
+          }
+        }
+        setWaContactsCount(totalConnectedContacts);
+
+        const connectedLines = configuredLines.filter(
+          (l) => linesStatusMap[l.id]?.status === 'connected'
+        );
+        if (connectedLines.length === 0) {
           return;
         }
 
-        const serverContactsCount = snapshot.contactsCount ?? 0;
-        setWaContactsCount(serverContactsCount);
-
-        if (
-          serverContactsCount > 0 &&
-          serverContactsCount !== lastAutoSyncedContactsCountRef.current
-        ) {
-          lastAutoSyncedContactsCountRef.current = serverContactsCount;
-          const fetched = await getWhatsAppContacts('', 600);
-          if (active && activeCompanyRef.current.id === targetCid && fetched.contacts.length > 0) {
-            hasPendingLocalWorkspaceEditRef.current = true;
-            isApplyingRemoteRef.current = false;
-            setActiveCompany((comp) => {
-              if (comp.id !== targetCid) return comp;
-              const merged = mergeWhatsAppContactsIntoList(
-                comp.contacts,
-                fetched.contacts,
-                comp.users[0]?.id || ''
-              );
-              if (merged.added === 0 && merged.updated === 0) return comp;
-              return {
-                ...comp,
-                contacts: merged.contacts,
-              };
-            });
-          }
-        }
-
-        const incoming: IncomingBaileysMessage[] = [];
-        for (let page = 0; page < 8; page += 1) {
-          const batch = await getIncomingWhatsAppMessagesBatch(lastIncomingTsRef.current);
+        for (const line of connectedLines) {
           if (!active || activeCompanyRef.current.id !== targetCid) return;
-          if (batch.messages.length === 0) break;
-          incoming.push(...batch.messages);
-          let batchMaxTs = lastIncomingTsRef.current;
-          for (const m of batch.messages) {
-            const qts = m.queuedAt || m.timestamp;
-            if (qts > batchMaxTs) batchMaxTs = qts;
-          }
-          if (batchMaxTs > lastIncomingTsRef.current) {
-            lastIncomingTsRef.current = batchMaxTs;
-          } else {
-            break;
-          }
-          if (!batch.hasMore) break;
-        }
-        if (!active || activeCompanyRef.current.id !== targetCid) return;
+          const lineId = line.id;
+          const lineSnap = linesStatusMap[lineId];
+          const lineMeta = {
+            connectionId: lineId,
+            connectionLabel: line.label || 'Linha Principal',
+            assignedUserId: line.assignedUserId || '',
+            sectorId: line.sectorId || activeCompanyRef.current.sectors[0]?.id || '',
+          };
 
-        if (incoming.length > 0) {
-          const unseenBatch: IncomingBaileysMessage[] = [];
-          for (const msg of incoming) {
-            const effectiveQueueTs = msg.queuedAt || msg.timestamp;
-            if (effectiveQueueTs > lastIncomingTsRef.current) {
-              lastIncomingTsRef.current = effectiveQueueTs;
+          const serverContactsCount = lineSnap?.contactsCount ?? 0;
+          const prevLineContactsCount =
+            lastAutoSyncedContactsByLineRef.current.get(lineId) ?? -1;
+          if (
+            serverContactsCount > 0 &&
+            serverContactsCount !== prevLineContactsCount
+          ) {
+            lastAutoSyncedContactsByLineRef.current.set(lineId, serverContactsCount);
+            if (lineId === 'default') {
+              lastAutoSyncedContactsCountRef.current = serverContactsCount;
             }
-            const seenDedupeKey = `${msg.id}:${msg.mediaUrl ? 'media' : 'nomedia'}`;
-            if (seenIncomingIdsRef.current.has(seenDedupeKey)) continue;
-            seenIncomingIdsRef.current.add(seenDedupeKey);
-            unseenBatch.push(msg);
-          }
-
-          if (unseenBatch.length > 0) {
-            const liveCutoffTs = pageBootTsRef.current - 60_000;
-            const currentComp = activeCompanyRef.current;
-            const preview = batchMergeWhatsAppMessages(currentComp, unseenBatch, {
-              liveCutoffTs,
-            });
-
-            if (preview.importedMessages > 0 || preview.importedConversations > 0) {
+            const fetched = await getWhatsAppContacts('', 600, lineId);
+            if (
+              active &&
+              activeCompanyRef.current.id === targetCid &&
+              fetched.contacts.length > 0
+            ) {
               hasPendingLocalWorkspaceEditRef.current = true;
               isApplyingRemoteRef.current = false;
               setActiveCompany((comp) => {
                 if (comp.id !== targetCid) return comp;
-                const merged = batchMergeWhatsAppMessages(comp, unseenBatch, {
-                  liveCutoffTs,
-                });
-                let nextDeals = comp.deals;
-                if (merged.liveIncomingEvents.length > 0) {
-                  let workingComp: CompanyWorkspace = {
+                const merged = mergeWhatsAppContactsIntoList(
+                  comp.contacts,
+                  fetched.contacts,
+                  line.assignedUserId || comp.users[0]?.id || ''
+                );
+                if (merged.added === 0 && merged.updated === 0) return comp;
+                return {
+                  ...comp,
+                  contacts: merged.contacts,
+                };
+              });
+            }
+          }
+
+          let lineCursor =
+            lineId === 'default'
+              ? Math.max(
+                  lastIncomingTsRef.current,
+                  lastIncomingTsByLineRef.current.get(lineId) || 0
+                )
+              : lastIncomingTsByLineRef.current.get(lineId) || 0;
+
+          const incoming: IncomingBaileysMessage[] = [];
+          for (let page = 0; page < 8; page += 1) {
+            const batch = await getIncomingWhatsAppMessagesBatch(lineCursor, lineId);
+            if (!active || activeCompanyRef.current.id !== targetCid) return;
+            if (batch.messages.length === 0) break;
+            incoming.push(...batch.messages);
+            let batchMaxTs = lineCursor;
+            for (const m of batch.messages) {
+              const qts = m.queuedAt || m.timestamp;
+              if (qts > batchMaxTs) batchMaxTs = qts;
+            }
+            if (batchMaxTs > lineCursor) {
+              lineCursor = batchMaxTs;
+              lastIncomingTsByLineRef.current.set(lineId, lineCursor);
+              if (lineId === 'default') lastIncomingTsRef.current = lineCursor;
+            } else {
+              break;
+            }
+            if (!batch.hasMore) break;
+          }
+          if (!active || activeCompanyRef.current.id !== targetCid) return;
+
+          if (incoming.length > 0) {
+            const unseenBatch: IncomingBaileysMessage[] = [];
+            for (const msg of incoming) {
+              const effectiveQueueTs = msg.queuedAt || msg.timestamp;
+              if (effectiveQueueTs > lineCursor) {
+                lineCursor = effectiveQueueTs;
+                lastIncomingTsByLineRef.current.set(lineId, lineCursor);
+                if (lineId === 'default') lastIncomingTsRef.current = lineCursor;
+              }
+              const seenDedupeKey = `${lineId}:${msg.id}:${msg.mediaUrl ? 'media' : 'nomedia'}`;
+              if (seenIncomingIdsRef.current.has(seenDedupeKey)) continue;
+              seenIncomingIdsRef.current.add(seenDedupeKey);
+              unseenBatch.push(msg);
+            }
+
+            if (unseenBatch.length > 0) {
+              const liveCutoffTs = pageBootTsRef.current - 60_000;
+              const currentComp = activeCompanyRef.current;
+              const preview = batchMergeWhatsAppMessages(currentComp, unseenBatch, {
+                liveCutoffTs,
+                lineMeta,
+              });
+
+              if (preview.importedMessages > 0 || preview.importedConversations > 0) {
+                hasPendingLocalWorkspaceEditRef.current = true;
+                isApplyingRemoteRef.current = false;
+                setActiveCompany((comp) => {
+                  if (comp.id !== targetCid) return comp;
+                  const merged = batchMergeWhatsAppMessages(comp, unseenBatch, {
+                    liveCutoffTs,
+                    lineMeta,
+                  });
+                  let nextDeals = comp.deals;
+                  if (merged.liveIncomingEvents.length > 0) {
+                    let workingComp: CompanyWorkspace = {
+                      ...comp,
+                      contacts: merged.nextContacts,
+                      conversations: merged.nextConversations,
+                      deals: nextDeals,
+                    };
+                    for (const ev of merged.liveIncomingEvents) {
+                      const isGroupEvt = Boolean(
+                        ev.msg.phone?.includes('g.us') || ev.replyJid?.includes('@g.us')
+                      );
+                      if (ev.msg.fromMe || isGroupEvt) continue;
+                      const evConv = merged.nextConversations.find((c) => c.id === ev.convId);
+                      const evContact = evConv
+                        ? merged.nextContacts.find((ct) => ct.id === evConv.contactId)
+                        : undefined;
+                      if (evConv && evContact) {
+                        nextDeals = syncDealForConversationEvent(workingComp, {
+                          conversationId: evConv.id,
+                          contactId: evContact.id,
+                          contactName: evContact.name,
+                          sectorId: evConv.sectorId,
+                          event: 'incoming',
+                          serviceHint: ev.msg.text,
+                          extraTextHints: evConv.messages
+                            .filter((m) => m.sender === 'client')
+                            .slice(-5)
+                            .map((m) => m.text),
+                          source: 'whatsapp',
+                        });
+                        workingComp = { ...workingComp, deals: nextDeals };
+                      }
+                    }
+                  }
+                  return {
                     ...comp,
                     contacts: merged.nextContacts,
                     conversations: merged.nextConversations,
                     deals: nextDeals,
+                    whatsapp: {
+                      ...comp.whatsapp,
+                      messagesToday:
+                        comp.whatsapp.messagesToday + merged.liveMessagesDelta,
+                    },
                   };
-                  for (const ev of merged.liveIncomingEvents) {
-                    const isGroupEvt = Boolean(
-                      ev.msg.phone?.includes('g.us') || ev.replyJid?.includes('@g.us')
-                    );
-                    if (ev.msg.fromMe || isGroupEvt) continue;
-                    const evConv = merged.nextConversations.find((c) => c.id === ev.convId);
-                    const evContact = evConv
-                      ? merged.nextContacts.find((ct) => ct.id === evConv.contactId)
-                      : undefined;
-                    if (evConv && evContact) {
-                      nextDeals = syncDealForConversationEvent(workingComp, {
-                        conversationId: evConv.id,
-                        contactId: evContact.id,
-                        contactName: evContact.name,
-                        sectorId: evConv.sectorId,
-                        event: 'incoming',
-                        serviceHint: ev.msg.text,
-                        extraTextHints: evConv.messages
-                          .filter((m) => m.sender === 'client')
-                          .slice(-5)
-                          .map((m) => m.text),
-                        source: 'whatsapp',
-                      });
-                      workingComp = { ...workingComp, deals: nextDeals };
-                    }
-                  }
-                }
-                return {
-                  ...comp,
-                  contacts: merged.nextContacts,
-                  conversations: merged.nextConversations,
-                  deals: nextDeals,
-                  whatsapp: {
-                    ...comp.whatsapp,
-                    messagesToday:
-                      comp.whatsapp.messagesToday + merged.liveMessagesDelta,
-                  },
-                };
-              });
-            }
+                });
+              }
 
-            // Notifications & chatbot auto-replies run ONLY for live real-time incoming messages (max 5 per tick)
-            const liveEvents = preview.liveIncomingEvents.slice(-5);
-            if (liveEvents.length > 0) {
-              const notifiableEvents = liveEvents.filter((ev) => {
-                const evConv = preview.nextConversations.find(
-                  (c) =>
-                    c.id === ev.convId ||
-                    c.id === `conv-wa-${ev.deterministicKey}`
-                );
-                if (!evConv) return true;
-                return isConversationVisibleToUser(
-                  evConv,
-                  activeUserRef.current,
-                  activeSectorIdRef.current,
-                  currentComp.sectors
-                );
-              });
+              // Notifications & chatbot auto-replies run ONLY for live real-time incoming messages (max 5 per tick)
+              const liveEvents = preview.liveIncomingEvents.slice(-5);
+              if (liveEvents.length > 0) {
+                const notifiableEvents = liveEvents.filter((ev) => {
+                  const evConv = preview.nextConversations.find(
+                    (c) =>
+                      c.id === ev.convId ||
+                      c.id ===
+                        (lineId === 'default'
+                          ? `conv-wa-${ev.deterministicKey}`
+                          : `conv-wa-${lineId}-${ev.deterministicKey}`)
+                  );
+                  if (!evConv) return true;
+                  return isConversationVisibleToUser(
+                    evConv,
+                    activeUserRef.current,
+                    activeSectorIdRef.current,
+                    currentComp.sectors,
+                    currentComp.whatsappConnections
+                  );
+                });
               if (notifiableEvents.length > 0) {
                 for (const ev of notifiableEvents) {
                   if (ev.msg?.id) {
@@ -4837,7 +4970,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                             msg.phone,
                             replyText,
                             replyJid,
-                            `auto-ai-${msg.id}`
+                            `auto-ai-${msg.id}`,
+                            undefined,
+                            undefined,
+                            lineId
                           );
                         } else if (
                           aiAgentCfg.fallbackToMenuOnError &&
@@ -4904,7 +5040,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                               msg.phone,
                               fallbackText,
                               replyJid,
-                              `auto-fb-${msg.id}`
+                              `auto-fb-${msg.id}`,
+                              undefined,
+                              undefined,
+                              lineId
                             );
                           }
                         }
@@ -4913,7 +5052,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       }
                     })();
                   }
-                } else if (!wasClaimedByHuman && !isAiAgentEnabled) {
+                } else if (chatbotEnabled && !wasClaimedByHuman && !isAiAgentEnabled) {
                   const matchedOption = currentComp.chatbot.options.find(
                     (o) => String(o.number) === trimmedIncoming
                   );
@@ -5076,12 +5215,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     msg.phone,
                     finalTextToSend,
                     replyJid,
-                    autoReplyDedupeKey
+                    autoReplyDedupeKey,
+                    undefined,
+                    undefined,
+                    lineId
                   );
                 }
               }
             }
           }
+        }
         }
 
         // Sync automated follow-ups with backend scheduler
@@ -5296,6 +5439,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         lastMsgId: string;
         contactPhone: string;
         contactJid?: string;
+        connectionId?: string;
         channel: string;
         externalRecipientId?: string;
         closingText: string;
@@ -5358,6 +5502,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           lastMsgId: evaluation.lastMsgId,
           contactPhone: contact.phone,
           contactJid: contact.whatsappJid,
+          connectionId: conv.connectionId || contact.connectionId || 'default',
           channel: conv.channel || contact.channel || 'whatsapp',
           externalRecipientId: contact.externalRecipientId,
           closingText,
@@ -5480,14 +5625,17 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             item.closingText
           );
         } else if (
-          comp.whatsapp.status === 'conectado' &&
+          isWhatsAppLineConnected(comp, item.connectionId) &&
           item.contactPhone
         ) {
           void sendWhatsAppMessage(
             item.contactPhone,
             item.closingText,
             item.contactJid,
-            `close-auto-${item.convId}-${item.lastMsgId}`
+            `close-auto-${item.convId}-${item.lastMsgId}`,
+            undefined,
+            undefined,
+            item.connectionId
           );
         }
       }
@@ -6367,7 +6515,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           c,
           activeUser,
           activeSectorId,
-          activeCompany.sectors
+          activeCompany.sectors,
+          activeCompany.whatsappConnections
         )
     ).length;
     const unreadNotifsCount = notifications.filter((n) => !n.read).length;
@@ -6649,11 +6798,22 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSelectedConversationId(existingConv.id);
     } else {
       const contact = activeCompany.contacts.find((c) => c.id === contactId);
+      const allLines = getCompanyWhatsAppLines(activeCompany);
+      const userAssignedLine = allLines.find(
+        (l) => l.assignedUserId && l.assignedUserId === activeUser.id
+      );
+      const contactLine = contact?.connectionId
+        ? allLines.find((l) => l.id === contact.connectionId)
+        : undefined;
+      const chosenLine = userAssignedLine || contactLine || allLines[0];
       const newConvId = `conv-${Date.now()}`;
       const newConv: Conversation = {
         id: newConvId,
         contactId,
-        sectorId: activeCompany.sectors[0]?.id || 'sec-comercial',
+        connectionId: chosenLine?.id || 'default',
+        connectionLabel: chosenLine?.label || 'Linha Principal',
+        sectorId:
+          chosenLine?.sectorId || activeCompany.sectors[0]?.id || 'sec-comercial',
         assigneeId: activeUser.id,
         claimedByAssignee: true,
         status: 'aberta',
@@ -6799,12 +6959,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const syncContactsFromWhatsApp = async (
-    forceServerResync = true
+    forceServerResync = true,
+    connectionId?: string
   ): Promise<{ added: number; total: number; error?: string }> => {
+    const targetConnId = connectionId || 'default';
     try {
       const response = forceServerResync
-        ? await syncWhatsAppContacts()
-        : { ok: true, ...(await getWhatsAppContacts('', 600)) };
+        ? await syncWhatsAppContacts(false, targetConnId)
+        : { ok: true, ...(await getWhatsAppContacts('', 600, targetConnId)) };
 
       if (!response.ok) {
         return {
@@ -6815,16 +6977,20 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       setWaContactsCount(response.total);
-      lastAutoSyncedContactsCountRef.current = response.total;
+      lastAutoSyncedContactsByLineRef.current.set(targetConnId, response.total);
+      if (targetConnId === 'default') {
+        lastAutoSyncedContactsCountRef.current = response.total;
+      }
 
       let addedCount = 0;
       hasPendingLocalWorkspaceEditRef.current = true;
       isApplyingRemoteRef.current = false;
       setActiveCompany((comp) => {
+        const line = getCompanyWhatsAppLines(comp).find((l) => l.id === targetConnId);
         const merged = mergeWhatsAppContactsIntoList(
           comp.contacts,
           response.contacts,
-          comp.users[0]?.id || ''
+          line?.assignedUserId || comp.users[0]?.id || ''
         );
         addedCount = merged.added;
         if (merged.added === 0 && merged.updated === 0) return comp;
@@ -6844,19 +7010,24 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const clearAndResyncContacts = async (): Promise<{
+  const clearAndResyncContacts = async (connectionId?: string): Promise<{
     total: number;
     resynced: boolean;
     error?: string;
   }> => {
+    const targetConnId = connectionId || 'default';
     try {
-      const response = await clearAndResyncWhatsAppContacts();
+      const response = await clearAndResyncWhatsAppContacts(targetConnId);
       setWaContactsCount(response.total);
-      lastAutoSyncedContactsCountRef.current = response.total;
+      lastAutoSyncedContactsByLineRef.current.set(targetConnId, response.total);
+      if (targetConnId === 'default') {
+        lastAutoSyncedContactsCountRef.current = response.total;
+      }
 
       hasPendingLocalWorkspaceEditRef.current = true;
       isApplyingRemoteRef.current = false;
       setActiveCompany((comp) => {
+        const line = getCompanyWhatsAppLines(comp).find((l) => l.id === targetConnId);
         const activeConvContactIds = new Set(
           comp.conversations.map((cv) => cv.contactId)
         );
@@ -6866,7 +7037,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const merged = mergeWhatsAppContactsIntoList(
           keptConvContacts,
           response.contacts,
-          comp.users[0]?.id || ''
+          line?.assignedUserId || comp.users[0]?.id || ''
         );
         return {
           ...comp,
@@ -6900,7 +7071,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const syncOldConversations = async (): Promise<{
+  const syncOldConversations = async (connectionId?: string): Promise<{
     ok: boolean;
     total?: number;
     importedMessages?: number;
@@ -6908,21 +7079,33 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     requestedChats?: number;
     error?: string;
   }> => {
+    const targetConnId = connectionId || 'default';
     try {
       const currentComp = activeCompanyRef.current;
       const targetCid = currentComp.id;
+      const targetLine = getCompanyWhatsAppLines(currentComp).find(
+        (l) => l.id === targetConnId
+      );
+      const lineMeta = {
+        connectionId: targetConnId,
+        connectionLabel: targetLine?.label || 'Linha Principal',
+        assignedUserId: targetLine?.assignedUserId || '',
+        sectorId: targetLine?.sectorId || currentComp.sectors[0]?.id || '',
+      };
 
-      // Build oldest known WhatsApp message anchor per conversation so Baileys can
-      // invoke `fetchMessageHistory` on demand for older messages on the phone.
+      // Build oldest known WhatsApp message anchor per conversation on this line
       const contactById = new Map(currentComp.contacts.map((c) => [c.id, c]));
+      const lineConvs = currentComp.conversations.filter(
+        (cv) => (cv.connectionId || 'default') === targetConnId
+      );
       const convSortTs = new Map<string, number>();
-      for (const conv of currentComp.conversations) {
+      for (const conv of lineConvs) {
         convSortTs.set(
           conv.id,
           getConversationLatestTimestampMs(conv, contactById.get(conv.contactId)?.createdAt)
         );
       }
-      const sortedConvs = [...currentComp.conversations].sort(
+      const sortedConvs = [...lineConvs].sort(
         (a, b) => (convSortTs.get(b.id) || 0) - (convSortTs.get(a.id) || 0)
       );
 
@@ -6954,7 +7137,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
 
-      const res = await syncOldWhatsAppChats(chatAnchors);
+      const res = await syncOldWhatsAppChats(chatAnchors, targetConnId);
       if (!res.ok) {
         return {
           ok: false,
@@ -6967,18 +7150,25 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       let importedConversations = 0;
 
       if (returnedMessages.length > 0 && activeCompanyRef.current.id === targetCid) {
+        let lineMaxTs = lastIncomingTsByLineRef.current.get(targetConnId) || 0;
         for (const m of returnedMessages) {
           const effTs = m.queuedAt || m.timestamp || 0;
-          if (effTs > lastIncomingTsRef.current) {
-            lastIncomingTsRef.current = effTs;
+          if (effTs > lineMaxTs) {
+            lineMaxTs = effTs;
           }
-          seenIncomingIdsRef.current.add(`${m.id}:${m.mediaUrl ? 'media' : 'nomedia'}`);
+          seenIncomingIdsRef.current.add(
+            `${targetConnId}:${m.id}:${m.mediaUrl ? 'media' : 'nomedia'}`
+          );
+        }
+        lastIncomingTsByLineRef.current.set(targetConnId, lineMaxTs);
+        if (targetConnId === 'default' && lineMaxTs > lastIncomingTsRef.current) {
+          lastIncomingTsRef.current = lineMaxTs;
         }
 
         const preview = batchMergeWhatsAppMessages(
           activeCompanyRef.current,
           returnedMessages,
-          { silentHistory: true }
+          { silentHistory: true, lineMeta }
         );
         importedMessages = preview.importedMessages;
         importedConversations = preview.importedConversations;
@@ -6990,6 +7180,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (comp.id !== targetCid) return comp;
             const merged = batchMergeWhatsAppMessages(comp, returnedMessages, {
               silentHistory: true,
+              lineMeta,
             });
             return {
               ...comp,
@@ -7000,7 +7191,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
 
-      await syncContactsFromWhatsApp(false);
+      await syncContactsFromWhatsApp(false, targetConnId);
       return {
         ok: true,
         total: res.totalContacts,
@@ -7072,7 +7263,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         error: 'Contato em opt-out LGPD — envio bloqueado.',
       };
     }
-    if (comp.whatsapp.status !== 'conectado') {
+    const userAssignedLine = getCompanyWhatsAppLines(comp).find(
+      (l) => l.assignedUserId === activeUser.id
+    );
+    const targetConnId =
+      contact.connectionId || userAssignedLine?.id || 'default';
+    if (!isWhatsAppLineConnected(comp, targetConnId)) {
       return {
         ok: false,
         error: 'Conecte o WhatsApp primeiro na aba Conexão WhatsApp.',
@@ -7090,7 +7286,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const sendRes = await sendWhatsAppMessage(
       contact.phone,
       body,
-      contact.whatsappJid
+      contact.whatsappJid,
+      undefined,
+      undefined,
+      undefined,
+      targetConnId
     );
 
     if (!sendRes.ok) {

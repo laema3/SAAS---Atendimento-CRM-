@@ -102,26 +102,43 @@ export function getActiveWhatsAppCompanyId(): string {
   return activeWhatsAppCompanyId;
 }
 
-function getHeaders(includeJson = true): Record<string, string> {
+function normalizeConnId(connectionId?: string): string {
+  const cleaned = (connectionId || 'default').trim();
+  return cleaned && cleaned !== 'default' ? cleaned : 'default';
+}
+
+function getHeaders(
+  includeJson = true,
+  connectionId?: string
+): Record<string, string> {
+  const connId = normalizeConnId(connectionId);
   const headers: Record<string, string> = {
     'X-Requested-With': 'LaemaCRM',
     'X-Company-Id': activeWhatsAppCompanyId,
   };
+  if (connId !== 'default') {
+    headers['X-Connection-Id'] = connId;
+  }
   if (includeJson) {
     headers['Content-Type'] = 'application/json';
   }
   return headers;
 }
 
-function withCompanyQuery(baseUrl: string): string {
+function withCompanyQuery(baseUrl: string, connectionId?: string): string {
   const sep = baseUrl.includes('?') ? '&' : '?';
-  return `${baseUrl}${sep}companyId=${encodeURIComponent(activeWhatsAppCompanyId)}`;
+  const connId = normalizeConnId(connectionId);
+  const connParam =
+    connId !== 'default' ? `&connectionId=${encodeURIComponent(connId)}` : '';
+  return `${baseUrl}${sep}companyId=${encodeURIComponent(activeWhatsAppCompanyId)}${connParam}`;
 }
 
-export async function getWhatsAppStatus(): Promise<BaileysStatusResponse> {
-  const res = await fetch(withCompanyQuery('/api/whatsapp/status'), {
+export async function getWhatsAppStatus(
+  connectionId?: string
+): Promise<BaileysStatusResponse> {
+  const res = await fetch(withCompanyQuery('/api/whatsapp/status', connectionId), {
     method: 'GET',
-    headers: getHeaders(false),
+    headers: getHeaders(false, connectionId),
     cache: 'no-store',
   });
   if (!res.ok) {
@@ -130,13 +147,65 @@ export async function getWhatsAppStatus(): Promise<BaileysStatusResponse> {
   return (await res.json()) as BaileysStatusResponse;
 }
 
-export async function connectWhatsApp(
-  forceFresh = false
-): Promise<BaileysStatusResponse> {
-  const res = await fetch(withCompanyQuery('/api/whatsapp/connect'), {
+export async function getWhatsAppLinesStatus(
+  connectionIds: string[]
+): Promise<Record<string, BaileysStatusResponse>> {
+  const safeIds = Array.from(
+    new Set(connectionIds.map((id) => normalizeConnId(id)))
+  );
+  if (safeIds.length === 0) safeIds.push('default');
+  const url = `${withCompanyQuery('/api/whatsapp/lines-status')}&connectionIds=${encodeURIComponent(
+    safeIds.join(',')
+  )}`;
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: getHeaders(false),
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    throw new Error('Servidor Baileys indisponível.');
+  }
+  const data = (await res.json()) as {
+    lines?: Record<string, BaileysStatusResponse>;
+  };
+  return data.lines || {};
+}
+
+export async function deleteWhatsAppLine(
+  connectionId: string
+): Promise<{ ok: boolean; error?: string }> {
+  const connId = normalizeConnId(connectionId);
+  const res = await fetch(withCompanyQuery('/api/whatsapp/delete-line', connId), {
     method: 'POST',
-    headers: getHeaders(true),
-    body: JSON.stringify({ forceFresh, companyId: activeWhatsAppCompanyId }),
+    headers: getHeaders(true, connId),
+    body: JSON.stringify({
+      companyId: activeWhatsAppCompanyId,
+      connectionId: connId,
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    error?: string;
+  };
+  if (!res.ok) {
+    return { ok: false, error: data.error || 'Erro ao remover linha do WhatsApp.' };
+  }
+  return { ok: true };
+}
+
+export async function connectWhatsApp(
+  forceFresh = false,
+  connectionId?: string
+): Promise<BaileysStatusResponse> {
+  const connId = normalizeConnId(connectionId);
+  const res = await fetch(withCompanyQuery('/api/whatsapp/connect', connId), {
+    method: 'POST',
+    headers: getHeaders(true, connId),
+    body: JSON.stringify({
+      forceFresh,
+      companyId: activeWhatsAppCompanyId,
+      connectionId: connId,
+    }),
   });
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as { error?: string };
@@ -145,11 +214,17 @@ export async function connectWhatsApp(
   return (await res.json()) as BaileysStatusResponse;
 }
 
-export async function disconnectWhatsApp(): Promise<BaileysStatusResponse> {
-  const res = await fetch(withCompanyQuery('/api/whatsapp/disconnect'), {
+export async function disconnectWhatsApp(
+  connectionId?: string
+): Promise<BaileysStatusResponse> {
+  const connId = normalizeConnId(connectionId);
+  const res = await fetch(withCompanyQuery('/api/whatsapp/disconnect', connId), {
     method: 'POST',
-    headers: getHeaders(true),
-    body: JSON.stringify({ companyId: activeWhatsAppCompanyId }),
+    headers: getHeaders(true, connId),
+    body: JSON.stringify({
+      companyId: activeWhatsAppCompanyId,
+      connectionId: connId,
+    }),
   });
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as { error?: string };
@@ -162,18 +237,21 @@ export async function storeMessageMediaOnServer(
   msgId: string,
   mediaUrl: string,
   fileName?: string,
-  mediaType?: 'image' | 'video' | 'audio' | 'pdf'
+  mediaType?: 'image' | 'video' | 'audio' | 'pdf',
+  connectionId?: string
 ): Promise<string | null> {
   try {
-    const res = await fetch(withCompanyQuery('/api/whatsapp/media-store'), {
+    const connId = normalizeConnId(connectionId);
+    const res = await fetch(withCompanyQuery('/api/whatsapp/media-store', connId), {
       method: 'POST',
-      headers: getHeaders(true),
+      headers: getHeaders(true, connId),
       body: JSON.stringify({
         msgId,
         mediaUrl,
         fileName,
         mediaType,
         companyId: activeWhatsAppCompanyId,
+        connectionId: connId,
       }),
     });
     if (!res.ok) return null;
@@ -198,7 +276,8 @@ export async function sendWhatsAppMessage(
   template?: {
     templateName: string;
     templateLang?: string;
-  }
+  },
+  connectionId?: string
 ): Promise<{
   ok: boolean;
   jid?: string;
@@ -207,9 +286,10 @@ export async function sendWhatsAppMessage(
   provider?: WaProviderType;
   error?: string;
 }> {
-  const res = await fetch(withCompanyQuery('/api/whatsapp/send'), {
+  const connId = normalizeConnId(connectionId);
+  const res = await fetch(withCompanyQuery('/api/whatsapp/send', connId), {
     method: 'POST',
-    headers: getHeaders(true),
+    headers: getHeaders(true, connId),
     body: JSON.stringify({
       phone,
       text,
@@ -222,6 +302,7 @@ export async function sendWhatsAppMessage(
       templateName: template?.templateName,
       templateLang: template?.templateLang,
       companyId: activeWhatsAppCompanyId,
+      connectionId: connId,
     }),
   });
   const data = (await res.json().catch(() => ({}))) as {
@@ -245,13 +326,18 @@ export async function sendWhatsAppMessage(
 }
 
 export async function getIncomingWhatsAppMessagesBatch(
-  since: number
+  since: number,
+  connectionId?: string
 ): Promise<{ messages: IncomingBaileysMessage[]; hasMore: boolean }> {
-  const res = await fetch(withCompanyQuery(`/api/whatsapp/incoming?since=${since}`), {
-    method: 'GET',
-    headers: getHeaders(false),
-    cache: 'no-store',
-  });
+  const connId = normalizeConnId(connectionId);
+  const res = await fetch(
+    withCompanyQuery(`/api/whatsapp/incoming?since=${since}`, connId),
+    {
+      method: 'GET',
+      headers: getHeaders(false, connId),
+      cache: 'no-store',
+    }
+  );
   if (!res.ok) return { messages: [], hasMore: false };
   const data = (await res.json()) as {
     messages?: IncomingBaileysMessage[];
@@ -264,23 +350,27 @@ export async function getIncomingWhatsAppMessagesBatch(
 }
 
 export async function getIncomingWhatsAppMessages(
-  since: number
+  since: number,
+  connectionId?: string
 ): Promise<IncomingBaileysMessage[]> {
-  const batch = await getIncomingWhatsAppMessagesBatch(since);
+  const batch = await getIncomingWhatsAppMessagesBatch(since, connectionId);
   return batch.messages;
 }
 
 export async function getWhatsAppContacts(
   query = '',
-  limit = 600
+  limit = 600,
+  connectionId?: string
 ): Promise<{ contacts: SyncedWaContact[]; total: number }> {
+  const connId = normalizeConnId(connectionId);
   const params = new URLSearchParams();
   if (query.trim()) params.set('q', query.trim());
   params.set('limit', String(limit));
   params.set('companyId', activeWhatsAppCompanyId);
+  if (connId !== 'default') params.set('connectionId', connId);
   const res = await fetch(`/api/whatsapp/contacts?${params.toString()}`, {
     method: 'GET',
-    headers: getHeaders(false),
+    headers: getHeaders(false, connId),
     cache: 'no-store',
   });
   if (!res.ok) {
@@ -296,16 +386,24 @@ export async function getWhatsAppContacts(
   };
 }
 
-export async function syncWhatsAppContacts(resetFirst = false): Promise<{
+export async function syncWhatsAppContacts(
+  resetFirst = false,
+  connectionId?: string
+): Promise<{
   ok: boolean;
   contacts: SyncedWaContact[];
   total: number;
   error?: string;
 }> {
-  const res = await fetch(withCompanyQuery('/api/whatsapp/sync-contacts'), {
+  const connId = normalizeConnId(connectionId);
+  const res = await fetch(withCompanyQuery('/api/whatsapp/sync-contacts', connId), {
     method: 'POST',
-    headers: getHeaders(true),
-    body: JSON.stringify({ resetFirst, companyId: activeWhatsAppCompanyId }),
+    headers: getHeaders(true, connId),
+    body: JSON.stringify({
+      resetFirst,
+      companyId: activeWhatsAppCompanyId,
+      connectionId: connId,
+    }),
   });
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
@@ -328,17 +426,23 @@ export async function syncWhatsAppContacts(resetFirst = false): Promise<{
   };
 }
 
-export async function clearAndResyncWhatsAppContacts(): Promise<{
+export async function clearAndResyncWhatsAppContacts(
+  connectionId?: string
+): Promise<{
   ok: boolean;
   contacts: SyncedWaContact[];
   total: number;
   resynced: boolean;
   error?: string;
 }> {
-  const res = await fetch(withCompanyQuery('/api/whatsapp/clear-contacts'), {
+  const connId = normalizeConnId(connectionId);
+  const res = await fetch(withCompanyQuery('/api/whatsapp/clear-contacts', connId), {
     method: 'POST',
-    headers: getHeaders(true),
-    body: JSON.stringify({ companyId: activeWhatsAppCompanyId }),
+    headers: getHeaders(true, connId),
+    body: JSON.stringify({
+      companyId: activeWhatsAppCompanyId,
+      connectionId: connId,
+    }),
   });
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
@@ -441,7 +545,8 @@ export interface WhatsAppChatHistoryAnchor {
 }
 
 export async function syncOldWhatsAppChats(
-  chatAnchors: WhatsAppChatHistoryAnchor[] = []
+  chatAnchors: WhatsAppChatHistoryAnchor[] = [],
+  connectionId?: string
 ): Promise<{
   ok: boolean;
   totalContacts?: number;
@@ -451,14 +556,16 @@ export async function syncOldWhatsAppChats(
   message?: string;
   error?: string;
 }> {
+  const connId = normalizeConnId(connectionId);
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), 30_000);
   try {
-    const res = await fetch(withCompanyQuery('/api/whatsapp/sync-chats'), {
+    const res = await fetch(withCompanyQuery('/api/whatsapp/sync-chats', connId), {
       method: 'POST',
-      headers: getHeaders(true),
+      headers: getHeaders(true, connId),
       body: JSON.stringify({
         companyId: activeWhatsAppCompanyId,
+        connectionId: connId,
         chatAnchors,
       }),
       signal: controller.signal,
@@ -499,11 +606,17 @@ export async function syncOldWhatsAppChats(
   }
 }
 
-export async function restartWhatsAppSession(): Promise<BaileysStatusResponse> {
-  const res = await fetch(withCompanyQuery('/api/whatsapp/restart'), {
+export async function restartWhatsAppSession(
+  connectionId?: string
+): Promise<BaileysStatusResponse> {
+  const connId = normalizeConnId(connectionId);
+  const res = await fetch(withCompanyQuery('/api/whatsapp/restart', connId), {
     method: 'POST',
-    headers: getHeaders(true),
-    body: JSON.stringify({ companyId: activeWhatsAppCompanyId }),
+    headers: getHeaders(true, connId),
+    body: JSON.stringify({
+      companyId: activeWhatsAppCompanyId,
+      connectionId: connId,
+    }),
   });
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as { error?: string };
@@ -513,12 +626,18 @@ export async function restartWhatsAppSession(): Promise<BaileysStatusResponse> {
 }
 
 export async function updateWhatsAppAntiBanConfig(
-  payload: Partial<WaAntiBanSnapshot>
+  payload: Partial<WaAntiBanSnapshot>,
+  connectionId?: string
 ): Promise<{ ok: boolean; antiBan?: WaAntiBanSnapshot; error?: string }> {
-  const res = await fetch(withCompanyQuery('/api/whatsapp/antiban-config'), {
+  const connId = normalizeConnId(connectionId);
+  const res = await fetch(withCompanyQuery('/api/whatsapp/antiban-config', connId), {
     method: 'POST',
-    headers: getHeaders(true),
-    body: JSON.stringify({ ...payload, companyId: activeWhatsAppCompanyId }),
+    headers: getHeaders(true, connId),
+    body: JSON.stringify({
+      ...payload,
+      companyId: activeWhatsAppCompanyId,
+      connectionId: connId,
+    }),
   });
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
@@ -535,12 +654,18 @@ export async function updateWhatsAppAntiBanConfig(
 }
 
 export async function switchWhatsAppProvider(
-  provider: WaProviderType
+  provider: WaProviderType,
+  connectionId?: string
 ): Promise<{ ok: boolean; status?: BaileysStatusResponse; error?: string }> {
-  const res = await fetch(withCompanyQuery('/api/whatsapp/provider'), {
+  const connId = normalizeConnId(connectionId);
+  const res = await fetch(withCompanyQuery('/api/whatsapp/provider', connId), {
     method: 'POST',
-    headers: getHeaders(true),
-    body: JSON.stringify({ provider, companyId: activeWhatsAppCompanyId }),
+    headers: getHeaders(true, connId),
+    body: JSON.stringify({
+      provider,
+      companyId: activeWhatsAppCompanyId,
+      connectionId: connId,
+    }),
   });
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
@@ -556,27 +681,38 @@ export async function switchWhatsAppProvider(
   return { ok: true, status: data.status };
 }
 
-export async function saveMetaCloudConfig(payload: {
-  phoneNumberId: string;
-  wabaId?: string;
-  accessToken?: string;
-  appSecret?: string;
-  clearAppSecret?: boolean;
-  verifyToken?: string;
-  apiVersion?: string;
-  activateProvider?: boolean;
-  verifyNow?: boolean;
-}): Promise<{
+export async function saveMetaCloudConfig(
+  payload: {
+    phoneNumberId: string;
+    wabaId?: string;
+    accessToken?: string;
+    appSecret?: string;
+    clearAppSecret?: boolean;
+    verifyToken?: string;
+    apiVersion?: string;
+    activateProvider?: boolean;
+    verifyNow?: boolean;
+  },
+  connectionId?: string
+): Promise<{
   ok: boolean;
   verified?: boolean;
   status?: BaileysStatusResponse;
   error?: string;
 }> {
-  const res = await fetch(withCompanyQuery('/api/whatsapp/meta-cloud/config'), {
-    method: 'POST',
-    headers: getHeaders(true),
-    body: JSON.stringify({ ...payload, companyId: activeWhatsAppCompanyId }),
-  });
+  const connId = normalizeConnId(connectionId);
+  const res = await fetch(
+    withCompanyQuery('/api/whatsapp/meta-cloud/config', connId),
+    {
+      method: 'POST',
+      headers: getHeaders(true, connId),
+      body: JSON.stringify({
+        ...payload,
+        companyId: activeWhatsAppCompanyId,
+        connectionId: connId,
+      }),
+    }
+  );
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     verified?: boolean;
@@ -599,17 +735,26 @@ export async function saveMetaCloudConfig(payload: {
   };
 }
 
-export async function testMetaCloudConnection(): Promise<{
+export async function testMetaCloudConnection(
+  connectionId?: string
+): Promise<{
   ok: boolean;
   verified?: boolean;
   status?: BaileysStatusResponse;
   error?: string;
 }> {
-  const res = await fetch(withCompanyQuery('/api/whatsapp/meta-cloud/test'), {
-    method: 'POST',
-    headers: getHeaders(true),
-    body: JSON.stringify({ companyId: activeWhatsAppCompanyId }),
-  });
+  const connId = normalizeConnId(connectionId);
+  const res = await fetch(
+    withCompanyQuery('/api/whatsapp/meta-cloud/test', connId),
+    {
+      method: 'POST',
+      headers: getHeaders(true, connId),
+      body: JSON.stringify({
+        companyId: activeWhatsAppCompanyId,
+        connectionId: connId,
+      }),
+    }
+  );
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     verified?: boolean;
@@ -631,16 +776,25 @@ export async function testMetaCloudConnection(): Promise<{
   };
 }
 
-export async function disconnectMetaCloud(): Promise<{
+export async function disconnectMetaCloud(
+  connectionId?: string
+): Promise<{
   ok: boolean;
   status?: BaileysStatusResponse;
   error?: string;
 }> {
-  const res = await fetch(withCompanyQuery('/api/whatsapp/meta-cloud/disconnect'), {
-    method: 'POST',
-    headers: getHeaders(true),
-    body: JSON.stringify({ companyId: activeWhatsAppCompanyId }),
-  });
+  const connId = normalizeConnId(connectionId);
+  const res = await fetch(
+    withCompanyQuery('/api/whatsapp/meta-cloud/disconnect', connId),
+    {
+      method: 'POST',
+      headers: getHeaders(true, connId),
+      body: JSON.stringify({
+        companyId: activeWhatsAppCompanyId,
+        connectionId: connId,
+      }),
+    }
+  );
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     status?: BaileysStatusResponse;

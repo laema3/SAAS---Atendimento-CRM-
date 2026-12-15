@@ -51,7 +51,10 @@ import {
 import {
   DEFAULT_COMPANY_ID,
   LS_GUARATO_COMPANY_ID,
+  buildWhatsAppSessionKey,
   extractCompanyIdFromReq,
+  extractConnectionIdFromReq,
+  extractWhatsAppSessionKeyFromReq,
   getCachedWorkspaceTimestamps,
   getCompanyStoragePaths,
   getSeedWorkspaceForCompanySummary,
@@ -59,6 +62,7 @@ import {
   loadSaasRegistry,
   registerSaasRoutes,
   sanitizeCompanyId,
+  sanitizeConnectionId,
   sanitizeWorkspacePayloadCompanyLinks,
   saveCompanyWorkspaceRecord,
   saveSaasRegistry,
@@ -4182,9 +4186,9 @@ async function bootstrap(): Promise<void> {
     }
   );
 
-  // --- Isolated Multi-Tenant WhatsApp (Baileys + Meta Cloud API) routes (per companyId) ---
+  // --- Isolated Multi-Tenant WhatsApp (Baileys + Meta Cloud API) routes (per companyId + connectionId) ---
   app.get('/api/whatsapp/status', async (req: Request, res: Response) => {
-    const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+    const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
     const reqHost = req.get('x-forwarded-host') || req.get('host');
     const reqProto = (req.get('x-forwarded-proto') || req.protocol || 'https')
       .split(',')[0]
@@ -4192,11 +4196,87 @@ async function bootstrap(): Promise<void> {
     res.json(tenant.buildUnifiedStatusSnapshot(reqHost, reqProto));
   });
 
+  app.get('/api/whatsapp/lines-status', async (req: Request, res: Response) => {
+    const companyId = extractCompanyIdFromReq(req);
+    const rawList =
+      typeof req.query?.connectionIds === 'string'
+        ? req.query.connectionIds
+        : 'default';
+    const ids = Array.from(
+      new Set(
+        rawList
+          .split(',')
+          .map((s) => sanitizeConnectionId(s))
+          .filter(Boolean)
+      )
+    ).slice(0, 30);
+    if (ids.length === 0) ids.push('default');
+
+    const reqHost = req.get('x-forwarded-host') || req.get('host');
+    const reqProto = (req.get('x-forwarded-proto') || req.protocol || 'https')
+      .split(',')[0]
+      .trim();
+
+    const lines: Record<string, ReturnType<WaTenantInstance['buildUnifiedStatusSnapshot']>> = {};
+    for (const connId of ids) {
+      const sessionKey = buildWhatsAppSessionKey(companyId, connId);
+      const tenant = await getOrInitWaTenant(sessionKey);
+      lines[connId] = tenant.buildUnifiedStatusSnapshot(reqHost, reqProto);
+    }
+    res.json({ ok: true, companyId, lines });
+  });
+
+  app.post(
+    '/api/whatsapp/delete-line',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      const companyId = extractCompanyIdFromReq(req);
+      const connectionId = extractConnectionIdFromReq(req);
+      if (connectionId === 'default') {
+        res.status(400).json({
+          ok: false,
+          error: 'A linha principal não pode ser removida. Use desconectar se desejar trocar o número.',
+        });
+        return;
+      }
+      const sessionKey = buildWhatsAppSessionKey(companyId, connectionId);
+      try {
+        const tenant = await getOrInitWaTenant(sessionKey);
+        await tenant.disconnectBaileysSession();
+        waTenants.delete(sessionKey);
+        try {
+          if (fs.existsSync(tenant.paths.authDir)) {
+            fs.rmSync(tenant.paths.authDir, { recursive: true, force: true });
+          }
+          if (fs.existsSync(tenant.paths.contactsFile)) {
+            fs.rmSync(tenant.paths.contactsFile, { force: true });
+          }
+          if (fs.existsSync(tenant.paths.followupsFile)) {
+            fs.rmSync(tenant.paths.followupsFile, { force: true });
+          }
+        } catch {
+          // Ignore disk cleanup errors
+        }
+        if (isPostgresReady()) {
+          await pgDeleteRecord(tenant.paths.pgAuthKey).catch(() => {});
+          await pgDeleteRecord(tenant.paths.pgContactsKey).catch(() => {});
+          await pgDeleteRecord(tenant.paths.pgFollowupsKey).catch(() => {});
+        }
+        res.json({ ok: true, connectionId });
+      } catch (err: any) {
+        res.status(500).json({
+          ok: false,
+          error: err?.message || 'Erro ao remover linha do WhatsApp.',
+        });
+      }
+    }
+  );
+
   app.post(
     '/api/whatsapp/provider',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       const rawProvider = (req.body as { provider?: unknown } | undefined)?.provider;
       if (rawProvider !== 'baileys' && rawProvider !== 'meta_cloud') {
         res.status(400).json({ error: 'Provedor inválido. Use "baileys" ou "meta_cloud".' });
@@ -4232,7 +4312,7 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/meta-cloud/config',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       const body = (req.body || {}) as {
         phoneNumberId?: unknown;
         wabaId?: unknown;
@@ -4353,7 +4433,7 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/meta-cloud/test',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       const cfg = tenant.metaCloudConfig;
       const result = await verifyMetaCloudCredentials(cfg, DATA_DIR);
       if (result.ok) {
@@ -4386,7 +4466,7 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/meta-cloud/disconnect',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       const cfg = tenant.metaCloudConfig;
       cfg.accessTokenEnc = '';
       cfg.appSecretEnc = '';
@@ -4561,7 +4641,7 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/antiban-config',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       const body = (req.body || {}) as Partial<WaAntiBanSnapshot>;
       const updated = tenant.updateAntiBanConfig(body);
       res.json({ ok: true, antiBan: updated });
@@ -4572,7 +4652,7 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/connect',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       const forceFresh = Boolean(
         (req.body as { forceFresh?: unknown } | undefined)?.forceFresh
       );
@@ -4592,14 +4672,14 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/disconnect',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       await tenant.disconnectBaileysSession();
       res.json(tenant.state);
     }
   );
 
   app.get('/api/whatsapp/contacts', async (req: Request, res: Response) => {
-    const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+    const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
     const qRaw = typeof req.query.q === 'string' ? req.query.q.slice(0, 80) : '';
     const limitRaw =
       typeof req.query.limit === 'string' && /^\d+$/.test(req.query.limit)
@@ -4611,7 +4691,7 @@ async function bootstrap(): Promise<void> {
   });
 
   app.get('/api/whatsapp/avatar', async (req: Request, res: Response) => {
-    const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+    const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
     const phone = typeof req.query.phone === 'string' ? req.query.phone.slice(0, 40) : '';
     const jid = typeof req.query.jid === 'string' ? req.query.jid.slice(0, 80) : '';
     if (!phone && !jid) {
@@ -4633,7 +4713,7 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/sync-contacts',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       if (!tenant.sock || tenant.state.status !== 'connected') {
         res
           .status(409)
@@ -4672,7 +4752,7 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/clear-contacts',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       tenant.contactsStore.clear();
       tenant.lidToPnMap.clear();
       tenant.state.contactsCount = 0;
@@ -4681,7 +4761,10 @@ async function bootstrap(): Promise<void> {
         if (fs.existsSync(tenant.paths.contactsFile)) {
           fs.rmSync(tenant.paths.contactsFile, { force: true });
         }
-        if (fs.existsSync(tenant.paths.workspaceFile)) {
+        if (
+          extractConnectionIdFromReq(req) === 'default' &&
+          fs.existsSync(tenant.paths.workspaceFile)
+        ) {
           const rawWs = fs.readFileSync(tenant.paths.workspaceFile, 'utf8');
           const parsedWs = JSON.parse(rawWs);
           if (parsedWs && parsedWs.workspace) {
@@ -4718,7 +4801,7 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/sync-chats',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       if (!tenant.sock || tenant.state.status !== 'connected') {
         return res
           .status(409)
@@ -4752,7 +4835,7 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/restart',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       try {
         if (tenant.sock) {
           try {
@@ -4782,7 +4865,7 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/send',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       const body = req.body as
         | {
             phone?: unknown;
@@ -5050,7 +5133,7 @@ async function bootstrap(): Promise<void> {
   );
 
   app.get('/api/whatsapp/incoming', async (req: Request, res: Response) => {
-    const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+    const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
     const sinceRaw = req.query.since;
     const since =
       typeof sinceRaw === 'string' && /^\d+$/.test(sinceRaw)
@@ -5068,7 +5151,7 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/media-store',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       const body = req.body as
         | {
             msgId?: unknown;
@@ -5102,12 +5185,12 @@ async function bootstrap(): Promise<void> {
   );
 
   app.get('/api/whatsapp/media-diagnostics', async (req: Request, res: Response) => {
-    const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+    const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
     res.json({ ok: true, diagnostics: tenant.getMediaDiagnostics() });
   });
 
   app.get('/api/whatsapp/media/:msgId', async (req: Request, res: Response) => {
-    const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+    const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
     const msgId = typeof req.params.msgId === 'string' ? req.params.msgId.trim() : '';
     const remoteJid =
       typeof req.query.remoteJid === 'string' ? req.query.remoteJid.trim() : undefined;
@@ -5240,9 +5323,9 @@ async function bootstrap(): Promise<void> {
     }
   );
 
-  // --- Automated Follow-Ups Scheduler API (Isolated per companyId) ---
+  // --- Automated Follow-Ups Scheduler API (Isolated per companyId + connectionId) ---
   app.get('/api/whatsapp/followups', async (req: Request, res: Response) => {
-    const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+    const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
     const jobs = Array.from(tenant.scheduledFollowUps.values()).sort(
       (a, b) => b.updatedAt - a.updatedAt
     );
@@ -5253,7 +5336,7 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/followups/schedule',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       const body = req.body as
         | {
             id?: unknown;
@@ -5345,7 +5428,7 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/followups/:id',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractCompanyIdFromReq(req));
+      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
       if (!/^[a-zA-Z0-9_-]{3,80}$/.test(id)) {
         res.status(400).json({ error: 'ID de follow-up inválido.' });
@@ -5434,7 +5517,7 @@ async function bootstrap(): Promise<void> {
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -5477,12 +5560,48 @@ async function bootstrap(): Promise<void> {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[Laema CRM SaaS Multi-Tenant] Server running on http://0.0.0.0:${PORT}`);
-    // Auto-resume existing Baileys sessions for all registered companies that have creds.json persisted
+    // Auto-resume existing Baileys sessions for all registered companies AND their extra WhatsApp lines
     void (async () => {
       try {
         const registry = await loadSaasRegistry(DATA_DIR);
+        const sessionKeysToResume = new Set<string>();
         for (const comp of registry) {
-          const tenant = await getOrInitWaTenant(comp.id);
+          sessionKeysToResume.add(sanitizeCompanyId(comp.id));
+          try {
+            const wsRec = await loadCompanyWorkspaceRecord(comp.id, BASE_AUTH_DIR, DATA_DIR);
+            const rawLines =
+              (wsRec?.config as { whatsappConnections?: Array<{ id?: string }> } | null)
+                ?.whatsappConnections ||
+              (wsRec?.workspace as { whatsappConnections?: Array<{ id?: string }> } | null)
+                ?.whatsappConnections ||
+              [];
+            if (Array.isArray(rawLines)) {
+              for (const ln of rawLines) {
+                if (ln?.id && ln.id !== 'default') {
+                  sessionKeysToResume.add(buildWhatsAppSessionKey(comp.id, ln.id));
+                }
+              }
+            }
+          } catch {
+            // Ignore workspace read errors during boot
+          }
+        }
+        // Also scan .baileys_auth/tenants for any persisted multi-line session folders
+        try {
+          const tenantsDir = path.join(BASE_AUTH_DIR, 'tenants');
+          if (fs.existsSync(tenantsDir)) {
+            for (const entry of fs.readdirSync(tenantsDir)) {
+              if (entry.includes('__')) {
+                sessionKeysToResume.add(sanitizeCompanyId(entry));
+              }
+            }
+          }
+        } catch {
+          // Ignore fs scan errors
+        }
+
+        for (const sessionKey of sessionKeysToResume) {
+          const tenant = await getOrInitWaTenant(sessionKey);
           if (
             tenant.getProvider() === 'baileys' &&
             fs.existsSync(path.join(tenant.paths.authDir, 'creds.json'))

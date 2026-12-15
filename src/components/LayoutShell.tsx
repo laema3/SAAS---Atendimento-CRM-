@@ -270,12 +270,14 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
         c,
         activeUser,
         activeSectorId,
-        activeCompany.sectors
+        activeCompany.sectors,
+        activeCompany.whatsappConnections
       )
     );
   }, [
     activeCompany.conversations,
     activeCompany.sectors,
+    activeCompany.whatsappConnections,
     activeSectorId,
     activeUser,
   ]);

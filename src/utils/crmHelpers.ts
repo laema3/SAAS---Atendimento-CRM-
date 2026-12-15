@@ -952,13 +952,43 @@ export function isConversationVisibleToUser(
     assigneeId?: string;
     transfersCount?: number;
     aiTriageStatus?: string;
+    connectionId?: string;
   },
   user: { id: string; role: string },
   activeSectorId: string,
-  sectors: Array<{ id: string }>
+  sectors: Array<{ id: string }>,
+  whatsappConnections?: Array<{
+    id: string;
+    assignedUserId?: string;
+    restrictVisibilityToAssignee?: boolean;
+  }>
 ): boolean {
-  // All conversations remain visible to all attendants (even when claimed by another attendant)
-  // so anyone can monitor and click "Assumir conversa" if necessary.
+  // Multi-line vendor portfolio isolation:
+  // Master and Administrativo always see all lines/conversations across the company.
+  // For regular attendants (vendedores), if a conversation belongs to a WhatsApp number
+  // assigned exclusively to a specific vendor, only that vendor (or whoever it was
+  // explicitly transferred to) sees it.
+  if (
+    user.role !== 'master' &&
+    user.role !== 'administrativo' &&
+    Array.isArray(whatsappConnections) &&
+    whatsappConnections.length > 0
+  ) {
+    const convLineId = conv.connectionId || 'default';
+    const matchingLine = whatsappConnections.find((l) => l.id === convLineId);
+    if (
+      matchingLine &&
+      matchingLine.assignedUserId &&
+      matchingLine.restrictVisibilityToAssignee !== false
+    ) {
+      const isLineOwner = matchingLine.assignedUserId === user.id;
+      const isExplicitAssignee = Boolean(conv.assigneeId && conv.assigneeId === user.id);
+      if (!isLineOwner && !isExplicitAssignee) {
+        return false;
+      }
+    }
+  }
+
   // Master user can still filter by a specific sector module when not in 'todos' mode.
   if (user.role === 'master' && activeSectorId && activeSectorId !== 'todos') {
     const defaultSectorId = sectors[0]?.id;

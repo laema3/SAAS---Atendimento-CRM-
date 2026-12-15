@@ -3,7 +3,7 @@ import { MessageSquare, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react'
 import { ContactAvatar } from '../components/ContactAvatar';
 import { useCrm } from '../context/CrmContext';
 import { NICHE_META } from '../data/seedData';
-import { Contact } from '../types/crm';
+import { Contact, getCompanyWhatsAppLines } from '../types/crm';
 import { maskPhoneForRole } from '../utils/crmHelpers';
 
 export const ContatosScreen: React.FC = () => {
@@ -28,9 +28,21 @@ export const ContatosScreen: React.FC = () => {
   const [clearingWa, setClearingWa] = useState(false);
   const [syncingOld, setSyncingOld] = useState(false);
 
+  const companyLines = useMemo(
+    () => getCompanyWhatsAppLines(activeCompany),
+    [activeCompany]
+  );
+  const myAssignedLine = useMemo(
+    () => companyLines.find((l) => l.assignedUserId === activeUser.id) || null,
+    [companyLines, activeUser.id]
+  );
+  const isManager =
+    activeUser.role === 'master' || activeUser.role === 'administrativo';
+  const defaultSyncLineId = myAssignedLine?.id || 'default';
+
   const handleSyncOld = async () => {
     setSyncingOld(true);
-    const res = await syncOldConversations();
+    const res = await syncOldConversations(defaultSyncLineId);
     setSyncingOld(false);
     if (!res.ok) {
       showToast(res.error || 'Erro ao sincronizar conversas.', 'warning');
@@ -68,6 +80,26 @@ export const ContatosScreen: React.FC = () => {
 
   const filteredContacts = useMemo(() => {
     return activeCompany.contacts.filter((c) => {
+      if (!isManager && companyLines.length > 1) {
+        const contactLineId = c.connectionId || 'default';
+        const lineCfg = companyLines.find((l) => l.id === contactLineId);
+        if (
+          lineCfg?.assignedUserId &&
+          lineCfg.restrictVisibilityToAssignee !== false &&
+          lineCfg.assignedUserId !== activeUser.id &&
+          c.assigneeId !== activeUser.id
+        ) {
+          return false;
+        }
+        if (
+          myAssignedLine &&
+          myAssignedLine.restrictVisibilityToAssignee !== false &&
+          contactLineId !== myAssignedLine.id &&
+          c.assigneeId !== activeUser.id
+        ) {
+          return false;
+        }
+      }
       if (tagFilter && !c.tags.includes(tagFilter)) return false;
       if (assigneeFilter && c.assigneeId !== assigneeFilter) return false;
       if (search.trim()) {
@@ -81,7 +113,16 @@ export const ContatosScreen: React.FC = () => {
       }
       return true;
     });
-  }, [activeCompany.contacts, tagFilter, assigneeFilter, search]);
+  }, [
+    activeCompany.contacts,
+    isManager,
+    companyLines,
+    myAssignedLine,
+    activeUser.id,
+    tagFilter,
+    assigneeFilter,
+    search,
+  ]);
 
   const handleCreateContact = (e: React.FormEvent) => {
     e.preventDefault();
@@ -95,6 +136,7 @@ export const ContatosScreen: React.FC = () => {
       propertyType: propertyType.trim() || 'Residencial',
       tags: selectedTag ? [selectedTag] : [],
       assigneeId,
+      connectionId: myAssignedLine?.id || undefined,
       notes: '',
       createdAt: new Date().toLocaleDateString('pt-BR'),
     };
@@ -113,7 +155,7 @@ export const ContatosScreen: React.FC = () => {
 
   const handleSyncWhatsAppContacts = async () => {
     setSyncingWa(true);
-    const result = await syncContactsFromWhatsApp(true);
+    const result = await syncContactsFromWhatsApp(true, defaultSyncLineId);
     setSyncingWa(false);
     if (result.error) {
       showToast(result.error, 'warning');
@@ -136,7 +178,7 @@ export const ContatosScreen: React.FC = () => {
 
   const handleClearAndResyncContacts = async () => {
     setClearingWa(true);
-    const result = await clearAndResyncContacts();
+    const result = await clearAndResyncContacts(defaultSyncLineId);
     setClearingWa(false);
     if (result.error) {
       showToast(result.error, 'warning');

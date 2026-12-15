@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BadgeCheck,
@@ -12,6 +12,8 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  Pencil,
+  Plus,
   Power,
   QrCode,
   RefreshCw,
@@ -20,20 +22,27 @@ import {
   ShieldCheck,
   Smartphone,
   Trash2,
+  UserCheck,
   Users,
   Webhook,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
+import {
+  WhatsAppConnectionLine,
+  getCompanyWhatsAppLines,
+} from '../types/crm';
 import {
   BaileysStatusResponse,
   WaAntiBanProfile,
   WaAntiBanSnapshot,
   WaProviderType,
   connectWhatsApp,
+  deleteWhatsAppLine,
   disconnectMetaCloud,
   disconnectWhatsApp,
-  getWhatsAppStatus,
+  getWhatsAppLinesStatus,
   restartWhatsAppSession,
   saveMetaCloudConfig,
   sendWhatsAppMessage,
@@ -42,10 +51,30 @@ import {
   updateWhatsAppAntiBanConfig,
 } from '../services/whatsappApi';
 
+function buildFallbackStatusForLine(
+  line: WhatsAppConnectionLine
+): BaileysStatusResponse {
+  return {
+    status: line.status === 'conectado' ? 'connected' : 'disconnected',
+    qrDataUrl: null,
+    qrUpdatedAt: null,
+    phoneNumber: line.number || null,
+    pushName: null,
+    deviceLabel: line.device || 'WhatsApp Web (Baileys)',
+    lastSync: line.lastSync || null,
+    messagesToday: line.messagesToday || 0,
+    contactsCount: 0,
+    lastError: null,
+    provider: line.provider || 'baileys',
+  };
+}
+
 export const ConexaoWhatsAppScreen: React.FC = () => {
   const {
     activeCompany,
+    activeUser,
     updateActiveCompany,
+    syncActiveCompanyToCloud,
     setActiveSection,
     syncContactsFromWhatsApp,
     clearAndResyncContacts,
@@ -54,22 +83,62 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
     showToast,
   } = useCrm();
 
-  const [wa, setWa] = useState<BaileysStatusResponse>({
-    status:
-      activeCompany.whatsapp.status === 'conectado'
-        ? 'connected'
-        : 'disconnected',
-    qrDataUrl: null,
-    qrUpdatedAt: null,
-    phoneNumber: activeCompany.whatsapp.number,
-    pushName: null,
-    deviceLabel: activeCompany.whatsapp.device || 'WhatsApp Web (Baileys)',
-    lastSync: activeCompany.whatsapp.lastSync,
-    messagesToday: activeCompany.whatsapp.messagesToday,
-    contactsCount: 0,
-    lastError: null,
-    provider: activeCompany.whatsapp.provider || 'baileys',
-  });
+  const allLines = useMemo(
+    () => getCompanyWhatsAppLines(activeCompany),
+    [activeCompany]
+  );
+
+  const canManageLines =
+    activeUser.role === 'master' || activeUser.role === 'administrativo';
+
+  const visibleLines = useMemo(() => {
+    if (canManageLines) return allLines;
+    const assigned = allLines.filter((l) => l.assignedUserId === activeUser.id);
+    return assigned.length > 0 ? assigned : allLines.slice(0, 1);
+  }, [allLines, canManageLines, activeUser.id]);
+
+  const [selectedLineId, setSelectedLineId] = useState<string>(
+    () => visibleLines[0]?.id || 'default'
+  );
+
+  useEffect(() => {
+    if (!visibleLines.some((l) => l.id === selectedLineId)) {
+      setSelectedLineId(visibleLines[0]?.id || 'default');
+    }
+  }, [visibleLines, selectedLineId, activeCompany.id]);
+
+  const selectedLine = useMemo(
+    () =>
+      visibleLines.find((l) => l.id === selectedLineId) ||
+      visibleLines[0] ||
+      allLines[0],
+    [visibleLines, selectedLineId, allLines]
+  );
+
+  const [linesStatusMap, setLinesStatusMap] = useState<
+    Record<string, BaileysStatusResponse>
+  >({});
+
+  const wa: BaileysStatusResponse = useMemo(() => {
+    const live = linesStatusMap[selectedLine.id];
+    if (live) return live;
+    return buildFallbackStatusForLine(selectedLine);
+  }, [linesStatusMap, selectedLine]);
+
+  // Multi-line modal state (Add / Edit / Batch / Delete)
+  const [lineModalOpen, setLineModalOpen] = useState(false);
+  const [lineModalMode, setLineModalMode] = useState<'single' | 'batch'>('single');
+  const [editingLineId, setEditingLineId] = useState<string | null>(null);
+  const [lineLabelDraft, setLineLabelDraft] = useState('');
+  const [lineAssignedUserDraft, setLineAssignedUserDraft] = useState('');
+  const [lineSectorDraft, setLineSectorDraft] = useState('');
+  const [lineRestrictDraft, setLineRestrictDraft] = useState(true);
+  const [batchCountDraft, setBatchCountDraft] = useState(8);
+  const [batchPrefixDraft, setBatchPrefixDraft] = useState('Vendedor');
+  const [batchRestrictDraft, setBatchRestrictDraft] = useState(true);
+  const [deleteTargetLine, setDeleteTargetLine] =
+    useState<WhatsAppConnectionLine | null>(null);
+  const [deletingLine, setDeletingLine] = useState(false);
 
   const [actionLoading, setActionLoading] = useState(false);
   const [switchingProvider, setSwitchingProvider] = useState(false);
@@ -115,42 +184,106 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
     message: string;
   } | null>(null);
 
-  const hydratedCompanyRef = useRef<string | null>(null);
+  const hydratedLineKeyRef = useRef<string | null>(null);
+  const prevLineStatusRef = useRef<Record<string, string>>({});
 
-  // Reset local form hydration whenever active company changes
+  // Reset local form hydration whenever active company or selected line changes
   useEffect(() => {
-    hydratedCompanyRef.current = null;
+    hydratedLineKeyRef.current = null;
     setMetaAccessToken('');
     setMetaAppSecret('');
     setMetaTestFeedback(null);
     setTestFeedback(null);
-  }, [activeCompany.id]);
+  }, [activeCompany.id, selectedLineId]);
 
-  const syncCompanyState = useCallback(
-    (snapshot: BaileysStatusResponse) => {
-      const nextProvider: WaProviderType =
-        snapshot.provider === 'meta_cloud' ? 'meta_cloud' : 'baileys';
-      updateActiveCompany((comp) => ({
-        ...comp,
-        whatsapp: {
-          ...comp.whatsapp,
-          status: snapshot.status === 'connected' ? 'conectado' : 'desconectado',
-          provider: nextProvider,
-          number: snapshot.phoneNumber || comp.whatsapp.number,
-          device: snapshot.deviceLabel || comp.whatsapp.device,
-          lastSync: snapshot.lastSync || comp.whatsapp.lastSync,
-        },
-      }));
+  const setSelectedLineSnapshot = useCallback(
+    (lineId: string, updater: BaileysStatusResponse | ((prev: BaileysStatusResponse) => BaileysStatusResponse)) => {
+      setLinesStatusMap((prev) => {
+        const lineObj = allLines.find((l) => l.id === lineId) || selectedLine;
+        const current = prev[lineId] || buildFallbackStatusForLine(lineObj);
+        const next = typeof updater === 'function' ? updater(current) : updater;
+        return { ...prev, [lineId]: next };
+      });
+    },
+    [allLines, selectedLine]
+  );
+
+  const syncCompanyLinesState = useCallback(
+    (updatesByLineId: Record<string, BaileysStatusResponse>) => {
+      updateActiveCompany((comp) => {
+        const existingLines = getCompanyWhatsAppLines(comp);
+        let changed = false;
+        let nextDefaultWa = comp.whatsapp;
+
+        const nextLines = existingLines.map((line) => {
+          const snap = updatesByLineId[line.id];
+          if (!snap) return line;
+          const nextStatus: 'conectado' | 'desconectado' =
+            snap.status === 'connected' ? 'conectado' : 'desconectado';
+          const nextProvider: WaProviderType =
+            snap.provider === 'meta_cloud' ? 'meta_cloud' : 'baileys';
+          const nextNum = snap.phoneNumber || line.number;
+          const nextDev = snap.deviceLabel || line.device;
+          const nextSync = snap.lastSync || line.lastSync;
+
+          if (line.id === 'default') {
+            if (
+              comp.whatsapp.status !== nextStatus ||
+              comp.whatsapp.provider !== nextProvider ||
+              comp.whatsapp.number !== nextNum ||
+              comp.whatsapp.device !== nextDev ||
+              comp.whatsapp.lastSync !== nextSync
+            ) {
+              changed = true;
+              nextDefaultWa = {
+                ...comp.whatsapp,
+                status: nextStatus,
+                provider: nextProvider,
+                number: nextNum,
+                device: nextDev,
+                lastSync: nextSync,
+              };
+            }
+          }
+
+          if (
+            line.status !== nextStatus ||
+            line.provider !== nextProvider ||
+            line.number !== nextNum ||
+            line.device !== nextDev ||
+            line.lastSync !== nextSync
+          ) {
+            changed = true;
+            return {
+              ...line,
+              status: nextStatus,
+              provider: nextProvider,
+              number: nextNum,
+              device: nextDev,
+              lastSync: nextSync,
+            };
+          }
+          return line;
+        });
+
+        if (!changed) return comp;
+        return {
+          ...comp,
+          whatsapp: nextDefaultWa,
+          whatsappConnections: nextLines,
+        };
+      });
     },
     [updateActiveCompany]
   );
 
   const hydrateMetaFormFromSnapshot = useCallback(
-    (snapshot: BaileysStatusResponse, force = false) => {
+    (lineId: string, snapshot: BaileysStatusResponse, force = false) => {
       const mc = snapshot.metaCloud;
       if (!mc) return;
-      if (!force && hydratedCompanyRef.current === activeCompany.id) return;
-      hydratedCompanyRef.current = activeCompany.id;
+      const key = `${activeCompany.id}:${lineId}`;
+      if (!force && hydratedLineKeyRef.current === key) return;
+      hydratedLineKeyRef.current = key;
       setMetaPhoneNumberId(mc.phoneNumberId || '');
       setMetaWabaId(mc.wabaId || '');
       setMetaVerifyToken(mc.verifyToken || '');
@@ -159,34 +292,66 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
     [activeCompany.id]
   );
 
-  const pollCallbacksRef = useRef({ logAudit, showToast, syncCompanyState });
-  pollCallbacksRef.current = { logAudit, showToast, syncCompanyState };
+  const pollCallbacksRef = useRef({
+    logAudit,
+    showToast,
+    syncCompanyLinesState,
+    selectedLineId,
+    visibleLines,
+  });
+  pollCallbacksRef.current = {
+    logAudit,
+    showToast,
+    syncCompanyLinesState,
+    selectedLineId,
+    visibleLines,
+  };
+
+  const visibleLineIdsKey = visibleLines.map((l) => l.id).join(',');
 
   const pollStatus = useCallback(async () => {
     try {
-      const snapshot = await getWhatsAppStatus();
+      const currentLines = pollCallbacksRef.current.visibleLines;
+      const ids = currentLines.map((l) => l.id);
+      if (ids.length === 0) return;
+
+      const batchMap = await getWhatsAppLinesStatus(ids);
       setServerOffline(false);
-      hydrateMetaFormFromSnapshot(snapshot, false);
-      setWa((prev) => {
+
+      for (const line of currentLines) {
+        const snap = batchMap[line.id];
+        if (!snap) continue;
+        const prevKey = `${activeCompany.id}:${line.id}`;
+        const prevStatus = prevLineStatusRef.current[prevKey];
         if (
-          prev.provider === 'baileys' &&
-          snapshot.provider === 'baileys' &&
-          prev.status !== 'connected' &&
-          snapshot.status === 'connected'
+          prevStatus &&
+          prevStatus !== 'connected' &&
+          snap.provider !== 'meta_cloud' &&
+          snap.status === 'connected'
         ) {
-          pollCallbacksRef.current.showToast('WhatsApp pareado com sucesso via Baileys!', 'success');
+          pollCallbacksRef.current.showToast(
+            `Linha "${line.label}" pareada com sucesso via WhatsApp!`,
+            'success'
+          );
           pollCallbacksRef.current.logAudit(
-            'Conectou sessão real do WhatsApp (Baileys)',
-            snapshot.phoneNumber || 'WhatsApp Web'
+            `Conectou linha WhatsApp (${line.label})`,
+            snap.phoneNumber || 'WhatsApp Web'
           );
         }
-        return snapshot;
-      });
-      pollCallbacksRef.current.syncCompanyState(snapshot);
+        prevLineStatusRef.current[prevKey] = snap.status;
+      }
+
+      const activeId = pollCallbacksRef.current.selectedLineId;
+      if (batchMap[activeId]) {
+        hydrateMetaFormFromSnapshot(activeId, batchMap[activeId], false);
+      }
+
+      setLinesStatusMap((prev) => ({ ...prev, ...batchMap }));
+      pollCallbacksRef.current.syncCompanyLinesState(batchMap);
     } catch {
       setServerOffline(true);
     }
-  }, [hydrateMetaFormFromSnapshot]);
+  }, [activeCompany.id, visibleLineIdsKey, hydrateMetaFormFromSnapshot]);
 
   useEffect(() => {
     void pollStatus();
@@ -196,6 +361,190 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [pollStatus]);
 
+  // --- Multi-Line CRUD handlers ---
+  const openAddLineModal = (mode: 'single' | 'batch' = 'single') => {
+    const nextNum = allLines.length + 1;
+    setEditingLineId(null);
+    setLineModalMode(mode);
+    setLineLabelDraft(`Vendedor ${nextNum}`);
+    setLineAssignedUserDraft('');
+    setLineSectorDraft(activeCompany.sectors[0]?.id || '');
+    setLineRestrictDraft(true);
+    setBatchCountDraft(Math.max(1, 8 - Math.max(0, allLines.length - 1)));
+    setBatchPrefixDraft('Vendedor');
+    setBatchRestrictDraft(true);
+    setLineModalOpen(true);
+  };
+
+  const openEditLineModal = (line: WhatsAppConnectionLine) => {
+    setEditingLineId(line.id);
+    setLineModalMode('single');
+    setLineLabelDraft(line.label);
+    setLineAssignedUserDraft(line.assignedUserId || '');
+    setLineSectorDraft(line.sectorId || activeCompany.sectors[0]?.id || '');
+    setLineRestrictDraft(
+      typeof line.restrictVisibilityToAssignee === 'boolean'
+        ? line.restrictVisibilityToAssignee
+        : Boolean(line.assignedUserId)
+    );
+    setLineModalOpen(true);
+  };
+
+  const handleSaveLineModal = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canManageLines) return;
+
+    if (editingLineId) {
+      const cleanLabel = lineLabelDraft.trim() || 'Linha WhatsApp';
+      updateActiveCompany((comp) => {
+        const lines = getCompanyWhatsAppLines(comp).map((l) =>
+          l.id === editingLineId
+            ? {
+                ...l,
+                label: cleanLabel,
+                assignedUserId: lineAssignedUserDraft,
+                sectorId: lineSectorDraft || l.sectorId || comp.sectors[0]?.id || '',
+                restrictVisibilityToAssignee: lineAssignedUserDraft
+                  ? lineRestrictDraft
+                  : false,
+              }
+            : l
+        );
+        return { ...comp, whatsappConnections: lines };
+      });
+      setTimeout(() => void syncActiveCompanyToCloud(), 150);
+      setLineModalOpen(false);
+      showToast(`Linha "${cleanLabel}" atualizada com sucesso!`, 'success');
+      logAudit(`Editou linha WhatsApp "${cleanLabel}"`, activeCompany.name);
+      return;
+    }
+
+    if (lineModalMode === 'batch') {
+      const qty = Math.min(20, Math.max(1, Math.floor(batchCountDraft || 1)));
+      const prefix = batchPrefixDraft.trim() || 'Vendedor';
+      const existingLines = getCompanyWhatsAppLines(activeCompany);
+      if (existingLines.length + qty > 30) {
+        showToast('Limite máximo de 30 números conectados por empresa.', 'warning');
+        return;
+      }
+      const alreadyLinkedUserIds = new Set(
+        existingLines.map((l) => l.assignedUserId).filter(Boolean)
+      );
+      const unlinkedUsers = activeCompany.users.filter(
+        (u) => !alreadyLinkedUserIds.has(u.id) && u.role === 'usuario'
+      );
+      const baseIndex = existingLines.length;
+      const now = Date.now();
+      const created: WhatsAppConnectionLine[] = [];
+      for (let i = 0; i < qty; i++) {
+        const assignedUser = unlinkedUsers[i];
+        const idx = baseIndex + i + 1;
+        const label = assignedUser
+          ? `${prefix} ${idx} - ${assignedUser.name.split(' ')[0]}`
+          : `${prefix} ${idx}`;
+        created.push({
+          id: `line-${now}-${i + 1}`,
+          label,
+          assignedUserId: assignedUser?.id || '',
+          sectorId:
+            assignedUser?.sectorIds?.[0] ||
+            lineSectorDraft ||
+            activeCompany.sectors[0]?.id ||
+            '',
+          restrictVisibilityToAssignee: assignedUser ? batchRestrictDraft : true,
+          status: 'desconectado',
+          provider: 'baileys',
+          number: '',
+          lastSync: '',
+          messagesToday: 0,
+          device: '',
+        });
+      }
+
+      updateActiveCompany((comp) => ({
+        ...comp,
+        whatsappConnections: [...getCompanyWhatsAppLines(comp), ...created],
+      }));
+      setTimeout(() => void syncActiveCompanyToCloud(), 150);
+      if (created[0]) setSelectedLineId(created[0].id);
+      setLineModalOpen(false);
+      showToast(
+        `${created.length} nova(s) linha(s) de WhatsApp criada(s)! Selecione cada uma e clique em "Gerar QR Code" para parear o smartphone.`,
+        'success'
+      );
+      logAudit(
+        `Criou ${created.length} linhas WhatsApp em lote`,
+        activeCompany.name
+      );
+      return;
+    }
+
+    // Single creation
+    const existingLines = getCompanyWhatsAppLines(activeCompany);
+    if (existingLines.length >= 30) {
+      showToast('Limite máximo de 30 números conectados por empresa.', 'warning');
+      return;
+    }
+    const cleanLabel = lineLabelDraft.trim() || `Vendedor ${existingLines.length + 1}`;
+    const newId = `line-${Date.now()}`;
+    const newLine: WhatsAppConnectionLine = {
+      id: newId,
+      label: cleanLabel,
+      assignedUserId: lineAssignedUserDraft,
+      sectorId: lineSectorDraft || activeCompany.sectors[0]?.id || '',
+      restrictVisibilityToAssignee: lineAssignedUserDraft ? lineRestrictDraft : false,
+      status: 'desconectado',
+      provider: 'baileys',
+      number: '',
+      lastSync: '',
+      messagesToday: 0,
+      device: '',
+    };
+
+    updateActiveCompany((comp) => ({
+      ...comp,
+      whatsappConnections: [...getCompanyWhatsAppLines(comp), newLine],
+    }));
+    setTimeout(() => void syncActiveCompanyToCloud(), 150);
+    setSelectedLineId(newId);
+    setLineModalOpen(false);
+    showToast(
+      `Linha "${cleanLabel}" adicionada! Agora clique em "Gerar QR Code" para parear o aparelho.`,
+      'success'
+    );
+    logAudit(`Adicionou linha WhatsApp "${cleanLabel}"`, activeCompany.name);
+  };
+
+  const handleConfirmDeleteLine = async () => {
+    if (!deleteTargetLine || deleteTargetLine.id === 'default') return;
+    setDeletingLine(true);
+    const target = deleteTargetLine;
+    const res = await deleteWhatsAppLine(target.id);
+    setDeletingLine(false);
+    if (!res.ok) {
+      showToast(res.error || 'Não foi possível remover a linha.', 'warning');
+      return;
+    }
+    updateActiveCompany((comp) => ({
+      ...comp,
+      whatsappConnections: getCompanyWhatsAppLines(comp).filter(
+        (l) => l.id !== target.id
+      ),
+    }));
+    setLinesStatusMap((prev) => {
+      const next = { ...prev };
+      delete next[target.id];
+      return next;
+    });
+    if (selectedLineId === target.id) {
+      setSelectedLineId('default');
+    }
+    setDeleteTargetLine(null);
+    setTimeout(() => void syncActiveCompanyToCloud(), 150);
+    showToast(`Linha "${target.label}" desconectada e removida.`, 'success');
+    logAudit(`Removeu linha WhatsApp "${target.label}"`, activeCompany.name);
+  };
+
   const activeProvider: WaProviderType =
     wa.provider === 'meta_cloud' ? 'meta_cloud' : 'baileys';
   const metaCloud = wa.metaCloud;
@@ -203,23 +552,23 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
   const handleSwitchProvider = async (nextProvider: WaProviderType) => {
     if (nextProvider === activeProvider || switchingProvider) return;
     setSwitchingProvider(true);
-    const res = await switchWhatsAppProvider(nextProvider);
+    const res = await switchWhatsAppProvider(nextProvider, selectedLine.id);
     setSwitchingProvider(false);
     if (!res.ok || !res.status) {
       showToast(res.error || 'Não foi possível alternar a plataforma.', 'warning');
       return;
     }
-    setWa(res.status);
-    hydrateMetaFormFromSnapshot(res.status, true);
-    syncCompanyState(res.status);
+    setSelectedLineSnapshot(selectedLine.id, res.status);
+    hydrateMetaFormFromSnapshot(selectedLine.id, res.status, true);
+    syncCompanyLinesState({ [selectedLine.id]: res.status });
     showToast(
       nextProvider === 'meta_cloud'
-        ? 'Modo API Oficial da Meta (WhatsApp Cloud API) ativado para esta empresa!'
-        : 'Modo Baileys (WhatsApp Web · Padrão) ativado para esta empresa!',
+        ? `Modo API Oficial da Meta ativado para "${selectedLine.label}"!`
+        : `Modo Baileys (WhatsApp Web) ativado para "${selectedLine.label}"!`,
       'success'
     );
     logAudit(
-      `Alterou plataforma WhatsApp para ${
+      `Alterou plataforma WhatsApp (${selectedLine.label}) para ${
         nextProvider === 'meta_cloud' ? 'API Oficial da Meta (Cloud API)' : 'Baileys'
       }`,
       activeCompany.name
@@ -260,33 +609,36 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
     }
 
     setSavingMetaConfig(true);
-    const res = await saveMetaCloudConfig({
-      phoneNumberId: cleanPhoneId,
-      wabaId: cleanWabaId || undefined,
-      accessToken: metaAccessToken.trim() || undefined,
-      appSecret: metaAppSecret.trim() || undefined,
-      verifyToken: metaVerifyToken.trim() || undefined,
-      apiVersion: metaApiVersion,
-      activateProvider: true,
-      verifyNow: true,
-    });
+    const res = await saveMetaCloudConfig(
+      {
+        phoneNumberId: cleanPhoneId,
+        wabaId: cleanWabaId || undefined,
+        accessToken: metaAccessToken.trim() || undefined,
+        appSecret: metaAppSecret.trim() || undefined,
+        verifyToken: metaVerifyToken.trim() || undefined,
+        apiVersion: metaApiVersion,
+        activateProvider: true,
+        verifyNow: true,
+      },
+      selectedLine.id
+    );
     setSavingMetaConfig(false);
 
     if (res.status) {
-      setWa(res.status);
-      hydrateMetaFormFromSnapshot(res.status, true);
-      syncCompanyState(res.status);
+      setSelectedLineSnapshot(selectedLine.id, res.status);
+      hydrateMetaFormFromSnapshot(selectedLine.id, res.status, true);
+      syncCompanyLinesState({ [selectedLine.id]: res.status });
     }
 
     if (res.ok && res.verified) {
       setMetaAccessToken('');
       setMetaAppSecret('');
       showToast(
-        'Credenciais salvas e validadas com sucesso na API Oficial da Meta!',
+        `Credenciais salvas e validadas com sucesso na API Oficial da Meta (${selectedLine.label})!`,
         'success'
       );
       logAudit(
-        'Configurou e validou API Oficial da Meta (WhatsApp Cloud API)',
+        `Configurou e validou API Oficial da Meta (${selectedLine.label})`,
         res.status?.metaCloud?.displayPhoneNumber || cleanPhoneId
       );
     } else {
@@ -300,15 +652,15 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
 
   const handleTestMetaConnection = async () => {
     setTestingMetaConn(true);
-    const res = await testMetaCloudConnection();
+    const res = await testMetaCloudConnection(selectedLine.id);
     setTestingMetaConn(false);
     if (res.status) {
-      setWa(res.status);
-      syncCompanyState(res.status);
+      setSelectedLineSnapshot(selectedLine.id, res.status);
+      syncCompanyLinesState({ [selectedLine.id]: res.status });
     }
     if (res.ok && res.verified) {
       showToast(
-        `Conexão oficial validada! Número: ${
+        `Conexão oficial validada (${selectedLine.label})! Número: ${
           res.status?.metaCloud?.displayPhoneNumber || metaPhoneNumberId
         }`,
         'success'
@@ -323,12 +675,12 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
 
   const handleDisconnectMetaCloud = async () => {
     setActionLoading(true);
-    const res = await disconnectMetaCloud();
+    const res = await disconnectMetaCloud(selectedLine.id);
     setActionLoading(false);
     if (res.status) {
-      setWa(res.status);
-      hydrateMetaFormFromSnapshot(res.status, true);
-      syncCompanyState(res.status);
+      setSelectedLineSnapshot(selectedLine.id, res.status);
+      hydrateMetaFormFromSnapshot(selectedLine.id, res.status, true);
+      syncCompanyLinesState({ [selectedLine.id]: res.status });
     }
     if (res.ok) {
       setMetaAccessToken('');
@@ -337,7 +689,10 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
         'Credenciais da API Oficial da Meta removidas com segurança.',
         'warning'
       );
-      logAudit('Desconectou API Oficial da Meta (WhatsApp Cloud API)', activeCompany.name);
+      logAudit(
+        `Desconectou API Oficial da Meta (${selectedLine.label})`,
+        activeCompany.name
+      );
     } else {
       showToast(res.error || 'Erro ao desconectar API Oficial da Meta.', 'warning');
     }
@@ -377,20 +732,29 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
             {
               templateName: metaTestTemplateName.trim(),
               templateLang: metaTestTemplateLang.trim() || 'en_US',
-            }
+            },
+            selectedLine.id
           )
-        : await sendWhatsAppMessage(metaTestPhone, metaTestText.trim());
+        : await sendWhatsAppMessage(
+            metaTestPhone,
+            metaTestText.trim(),
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            selectedLine.id
+          );
     setSendingMetaTest(false);
 
     if (res.ok) {
       const targetLabel = res.phone || metaTestPhone;
       const msg =
         metaTestMode === 'template'
-          ? `Template "${metaTestTemplateName.trim()}" enviado com sucesso via API Oficial Meta para ${targetLabel}!`
-          : `Mensagem enviada com sucesso via API Oficial Meta para ${targetLabel}!`;
+          ? `Template "${metaTestTemplateName.trim()}" enviado com sucesso via API Oficial Meta (${selectedLine.label}) para ${targetLabel}!`
+          : `Mensagem enviada com sucesso via API Oficial Meta (${selectedLine.label}) para ${targetLabel}!`;
       setMetaTestFeedback({ tone: 'success', message: msg });
       showToast(msg, 'success');
-      logAudit('Enviou mensagem de teste via API Oficial Meta', targetLabel);
+      logAudit(`Enviou mensagem de teste via API Oficial Meta (${selectedLine.label})`, targetLabel);
     } else {
       const errMsg = res.error || 'Erro ao enviar via API Oficial da Meta.';
       setMetaTestFeedback({ tone: 'error', message: errMsg });
@@ -401,7 +765,7 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
   // --- Baileys handlers ---
   const handleSyncOldChats = async () => {
     setSyncingChats(true);
-    const res = await syncOldConversations();
+    const res = await syncOldConversations(selectedLine.id);
     setSyncingChats(false);
     if (!res.ok) {
       showToast(res.error || 'Erro ao sincronizar conversas antigas.', 'warning');
@@ -409,7 +773,7 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
     }
     if ((res.importedMessages || 0) > 0) {
       showToast(
-        `Sincronização concluída! ${res.importedMessages} mensagem(ns) antiga(s) importada(s) em ${res.importedConversations || 1} conversa(s).`,
+        `Sincronização concluída (${selectedLine.label})! ${res.importedMessages} mensagem(ns) antiga(s) importada(s) em ${res.importedConversations || 1} conversa(s).`,
         'success'
       );
     } else {
@@ -424,11 +788,15 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
   const handleGenerateQr = async (forceFresh = false) => {
     setActionLoading(true);
     try {
-      const snapshot = await connectWhatsApp(forceFresh);
+      const snapshot = await connectWhatsApp(forceFresh, selectedLine.id);
       setServerOffline(false);
-      setWa((prev) => ({ ...prev, ...snapshot, provider: 'baileys' }));
+      setSelectedLineSnapshot(selectedLine.id, (prev) => ({
+        ...prev,
+        ...snapshot,
+        provider: 'baileys',
+      }));
       showToast(
-        'Solicitando QR Code oficial do WhatsApp via Baileys...',
+        `Solicitando QR Code oficial do WhatsApp para "${selectedLine.label}"...`,
         'info'
       );
       window.setTimeout(() => {
@@ -447,15 +815,18 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
   const handleDisconnect = async () => {
     setActionLoading(true);
     try {
-      const snapshot = await disconnectWhatsApp();
-      setWa((prev) => ({ ...prev, ...snapshot }));
-      syncCompanyState(snapshot);
+      const snapshot = await disconnectWhatsApp(selectedLine.id);
+      setSelectedLineSnapshot(selectedLine.id, (prev) => ({
+        ...prev,
+        ...snapshot,
+      }));
+      syncCompanyLinesState({ [selectedLine.id]: snapshot });
       logAudit(
-        'Desconectou sessão do WhatsApp (Baileys)',
-        wa.phoneNumber || activeCompany.whatsapp.number
+        `Desconectou sessão do WhatsApp (${selectedLine.label})`,
+        wa.phoneNumber || selectedLine.number
       );
       showToast(
-        'Sessão desconectada e credenciais limpas. Gere um novo QR Code para parear novamente.',
+        `Sessão "${selectedLine.label}" desconectada e credenciais limpas. Gere um novo QR Code para parear novamente.`,
         'warning'
       );
     } catch (err) {
@@ -471,11 +842,14 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
   const handleRestartSession = async () => {
     setActionLoading(true);
     try {
-      const snapshot = await restartWhatsAppSession();
-      setWa((prev) => ({ ...prev, ...snapshot }));
-      syncCompanyState(snapshot);
+      const snapshot = await restartWhatsAppSession(selectedLine.id);
+      setSelectedLineSnapshot(selectedLine.id, (prev) => ({
+        ...prev,
+        ...snapshot,
+      }));
+      syncCompanyLinesState({ [selectedLine.id]: snapshot });
       showToast(
-        'Reiniciando sessão do WhatsApp para retomar recebimento de chamadas...',
+        `Reiniciando sessão "${selectedLine.label}" para retomar recebimento de mensagens...`,
         'success'
       );
       window.setTimeout(() => {
@@ -493,7 +867,7 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
 
   const handleSyncContacts = async () => {
     setSyncingContacts(true);
-    const res = await syncContactsFromWhatsApp(true);
+    const res = await syncContactsFromWhatsApp(true, selectedLine.id);
     setSyncingContacts(false);
     if (res.error) {
       showToast(res.error, 'warning');
@@ -502,7 +876,7 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
     void pollStatus();
     showToast(
       res.total > 0
-        ? `${res.total} contato(s) do WhatsApp sincronizado(s) na aba Contatos.`
+        ? `${res.total} contato(s) da linha "${selectedLine.label}" sincronizado(s) na aba Contatos.`
         : 'Sincronização solicitada. Novos contatos aparecerão na aba Contatos.',
       res.total > 0 ? 'success' : 'info'
     );
@@ -510,7 +884,7 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
 
   const handleClearAndResync = async () => {
     setSyncingContacts(true);
-    const res = await clearAndResyncContacts();
+    const res = await clearAndResyncContacts(selectedLine.id);
     setSyncingContacts(false);
     if (res.error) {
       showToast(res.error, 'warning');
@@ -519,8 +893,8 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
     void pollStatus();
     showToast(
       res.resynced && res.total > 0
-        ? `Contatos antigos apagados! ${res.total} contato(s) sincronizados do número oficial.`
-        : 'Contatos antigos zerados com sucesso! Prontos para sincronizar o número oficial.',
+        ? `Contatos antigos apagados! ${res.total} contato(s) sincronizados da linha "${selectedLine.label}".`
+        : `Contatos antigos da linha "${selectedLine.label}" zerados com sucesso!`,
       'success'
     );
   };
@@ -535,14 +909,22 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
       return;
     }
     setSendingTest(true);
-    const res = await sendWhatsAppMessage(testPhone, testMessage);
+    const res = await sendWhatsAppMessage(
+      testPhone,
+      testMessage,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      selectedLine.id
+    );
     setSendingTest(false);
     if (res.ok) {
       const targetLabel = res.phone || testPhone;
-      const msg = `Mensagem enviada com sucesso para ${targetLabel}!`;
+      const msg = `Mensagem enviada com sucesso pela linha "${selectedLine.label}" para ${targetLabel}!`;
       setTestFeedback({ tone: 'success', message: msg });
       showToast(msg, 'success');
-      logAudit('Enviou mensagem de teste via Baileys', targetLabel);
+      logAudit(`Enviou mensagem de teste (${selectedLine.label})`, targetLabel);
     } else {
       const errMsg = res.error || 'Não foi possível enviar a mensagem.';
       setTestFeedback({ tone: 'error', message: errMsg });
@@ -572,19 +954,25 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
     overrides?: Partial<WaAntiBanSnapshot>
   ) => {
     setSavingAntiBan(true);
-    const res = await updateWhatsAppAntiBanConfig({
-      profile,
-      ...overrides,
-    });
+    const res = await updateWhatsAppAntiBanConfig(
+      {
+        profile,
+        ...overrides,
+      },
+      selectedLine.id
+    );
     setSavingAntiBan(false);
     if (res.ok && res.antiBan) {
-      setWa((prev) => ({ ...prev, antiBan: res.antiBan }));
+      setSelectedLineSnapshot(selectedLine.id, (prev) => ({
+        ...prev,
+        antiBan: res.antiBan,
+      }));
       showToast(
-        `Limitador Anti-Banimento atualizado para esta conta (${activeCompany.name})!`,
+        `Limitador Anti-Banimento atualizado para "${selectedLine.label}"!`,
         'success'
       );
       logAudit(
-        `Atualizou limitador Anti-Banimento (${profile})`,
+        `Atualizou limitador Anti-Banimento (${profile} · ${selectedLine.label})`,
         activeCompany.name
       );
     } else {
@@ -600,11 +988,25 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
     typeof wa.qrDataUrl === 'string' &&
     wa.qrDataUrl.startsWith('data:image/png;base64,');
 
+  const metaSessionSegment =
+    selectedLine.id === 'default'
+      ? activeCompany.id || 'laema'
+      : `${activeCompany.id || 'laema'}__${selectedLine.id}`;
+
   const metaWebhookUrl =
     metaCloud?.webhookUrl ||
     `${window.location.origin}/api/whatsapp/meta-cloud/webhook/${encodeURIComponent(
-      activeCompany.id || 'laema'
+      metaSessionSegment
     )}`;
+
+  const connectedLinesCount = visibleLines.filter((line) => {
+    const snap = linesStatusMap[line.id];
+    return snap ? snap.status === 'connected' : line.status === 'conectado';
+  }).length;
+
+  const selectedLineAssignee = activeCompany.users.find(
+    (u) => u.id === selectedLine.assignedUserId
+  );
 
   return (
     <div className="p-4 lg:p-6 max-w-[1440px] mx-auto space-y-6">
@@ -614,10 +1016,199 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
             Conexão WhatsApp
           </h2>
           <p className="text-sm text-slate-500 mt-0.5">
-            Escolha a plataforma de conexão desta empresa ({activeCompany.name}):{' '}
-            <strong>Baileys (QR Code · Padrão)</strong> ou{' '}
-            <strong>API Oficial da Meta (WhatsApp Cloud API)</strong>.
+            Conecte um ou vários aparelhos WhatsApp nesta empresa ({activeCompany.name}) e vincule cada número à carteira do seu vendedor.
           </p>
+        </div>
+      </div>
+
+      {/* ==================== MULTI-NÚMEROS / CARTEIRA POR VENDEDOR ==================== */}
+      <div className="bg-white border border-slate-200/80 rounded-[14px] p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-[10px] bg-purple-50 text-[#6D28D9] flex items-center justify-center shrink-0">
+              <Smartphone className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-display font-bold text-base text-slate-900">
+                  Números de WhatsApp da Empresa (Multi-Vendedores)
+                </h3>
+                <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 tabular-nums">
+                  {connectedLinesCount} de {visibleLines.length} conectado(s)
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {canManageLines
+                  ? 'Clique em uma linha para gerar o QR Code e parear o smartphone daquele vendedor. Quando vinculada a um vendedor em carteira privada, apenas ele e os gestores visualizam as conversas.'
+                  : 'Selecione sua linha abaixo para acompanhar o status e parear seu smartphone WhatsApp.'}
+              </p>
+            </div>
+          </div>
+
+          {canManageLines && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => openAddLineModal('batch')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] border border-purple-200 bg-purple-50 hover:bg-purple-100 text-[#6D28D9] text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                title="Criar várias linhas de uma vez para sua equipe de vendedores"
+              >
+                <Users className="w-3.5 h-3.5" />
+                Criar lote de vendedores
+              </button>
+              <button
+                type="button"
+                onClick={() => openAddLineModal('single')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Adicionar número
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {visibleLines.map((line) => {
+            const snap = linesStatusMap[line.id];
+            const lineConnected = snap
+              ? snap.status === 'connected'
+              : line.status === 'conectado';
+            const lineWaitingQr =
+              snap?.status === 'qr' || snap?.status === 'connecting';
+            const linePhone = snap?.phoneNumber || line.number;
+            const assignedUser = activeCompany.users.find(
+              (u) => u.id === line.assignedUserId
+            );
+            const isSelected = line.id === selectedLine.id;
+            const isPrivate = Boolean(
+              line.assignedUserId && line.restrictVisibilityToAssignee !== false
+            );
+
+            return (
+              <div
+                key={line.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => setSelectedLineId(line.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setSelectedLineId(line.id);
+                  }
+                }}
+                className={`text-left p-3.5 rounded-[12px] border-2 transition-all cursor-pointer flex flex-col justify-between gap-2.5 ${
+                  isSelected
+                    ? 'border-[#6D28D9] bg-purple-50/40 shadow-2xs'
+                    : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                        lineConnected
+                          ? 'bg-emerald-500'
+                          : lineWaitingQr
+                          ? 'bg-amber-500 animate-pulse'
+                          : 'bg-slate-300'
+                      }`}
+                    />
+                    <span className="font-bold text-sm text-slate-900 truncate">
+                      {line.label}
+                    </span>
+                  </div>
+                  {canManageLines && (
+                    <div
+                      className="flex items-center gap-1 shrink-0"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => openEditLineModal(line)}
+                        className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
+                        title="Editar nome, vendedor ou privacidade da linha"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      {line.id !== 'default' && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTargetLine(line)}
+                          className="p-1 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
+                          title="Remover linha e desconectar sessão"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="text-xs font-medium text-slate-600 tabular-nums truncate">
+                    {lineConnected
+                      ? linePhone || 'Conectado'
+                      : lineWaitingQr
+                      ? 'Aguardando leitura do QR Code...'
+                      : 'Desconectado · clique para parear'}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {assignedUser ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200/80 text-[10px] font-semibold max-w-full truncate">
+                        <UserCheck className="w-3 h-3 shrink-0" />
+                        <span className="truncate">{assignedUser.name}</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[10px] font-semibold">
+                        Atendimento geral
+                      </span>
+                    )}
+                    {isPrivate && (
+                      <span
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200/80 text-[10px] font-semibold"
+                        title="Carteira privada: somente este vendedor e gestores veem as conversas"
+                      >
+                        <Lock className="w-2.5 h-2.5" />
+                        Privada
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Selected Line Context Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-slate-700">
+            <span className="font-semibold text-slate-500">Linha selecionada:</span>
+            <span className="font-bold text-[#6D28D9]">{selectedLine.label}</span>
+            <span className="text-slate-300">•</span>
+            <span>
+              Vendedor:{' '}
+              <strong>{selectedLineAssignee?.name || 'Geral (todos os atendentes)'}</strong>
+            </span>
+            {selectedLine.assignedUserId &&
+              selectedLine.restrictVisibilityToAssignee !== false && (
+                <>
+                  <span className="text-slate-300">•</span>
+                  <span className="inline-flex items-center gap-1 text-amber-700 font-semibold">
+                    <Lock className="w-3 h-3" />
+                    Carteira isolada
+                  </span>
+                </>
+              )}
+          </div>
+          <span
+            className={`font-bold ${
+              isConnected ? 'text-emerald-700' : 'text-slate-500'
+            }`}
+          >
+            {isConnected ? '● Aparelho conectado' : '○ Aguardando pareamento'}
+          </span>
         </div>
       </div>
 
@@ -1279,10 +1870,10 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
                   </div>
                   <p className="text-sm text-slate-600 tabular-nums">
                     {isConnected
-                      ? `${wa.phoneNumber || activeCompany.whatsapp.number}${
+                      ? `${wa.phoneNumber || selectedLine.number || 'Conectado'}${
                           wa.pushName ? ` · ${wa.pushName}` : ''
                         }`
-                      : 'Nenhum aparelho pareado nesta sessão'}
+                      : `Nenhum aparelho pareado na linha "${selectedLine.label}"`}
                   </p>
                 </div>
               </div>
@@ -1783,6 +2374,280 @@ export const ConexaoWhatsAppScreen: React.FC = () => {
             </div>
           </div>
         </>
+      )}
+
+      {/* ==================== MODAL ADICIONAR / EDITAR / LOTE DE LINHAS ==================== */}
+      {lineModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-[16px] border border-slate-200 shadow-xl w-full max-w-lg overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
+              <div>
+                <h3 className="font-display font-bold text-base text-slate-900">
+                  {editingLineId
+                    ? 'Configurar linha de WhatsApp'
+                    : lineModalMode === 'batch'
+                    ? 'Criar linhas em lote para vendedores'
+                    : 'Adicionar novo número de WhatsApp'}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Cada linha gera um QR Code independente para um smartphone diferente.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLineModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {!editingLineId && (
+              <div className="px-5 pt-4">
+                <div className="inline-flex rounded-[10px] bg-slate-100 p-1 w-full">
+                  <button
+                    type="button"
+                    onClick={() => setLineModalMode('single')}
+                    className={`flex-1 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                      lineModalMode === 'single'
+                        ? 'bg-white text-[#6D28D9] shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Adicionar 1 número
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLineModalMode('batch')}
+                    className={`flex-1 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                      lineModalMode === 'batch'
+                        ? 'bg-white text-[#6D28D9] shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Criar lote (vários vendedores)
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <form onSubmit={handleSaveLineModal} className="p-5 space-y-4">
+              {!editingLineId && lineModalMode === 'batch' ? (
+                <>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Quantidade de linhas
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={20}
+                        value={batchCountDraft}
+                        onChange={(e) =>
+                          setBatchCountDraft(
+                            Math.max(1, Math.min(20, Number(e.target.value) || 1))
+                          )
+                        }
+                        className="w-full rounded-[10px] border border-slate-300 px-3 py-2 text-sm text-slate-900 tabular-nums focus:outline-none focus:ring-2 focus:ring-purple-500/20 focus:border-[#6D28D9]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Prefixo do nome
+                      </label>
+                      <input
+                        type="text"
+                        value={batchPrefixDraft}
+                        onChange={(e) => setBatchPrefixDraft(e.target.value)}
+                        placeholder="Ex.: Vendedor"
+                        className="w-full rounded-[10px] border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-purple-500/20 focus:border-[#6D28D9]"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Setor padrão das conversas
+                    </label>
+                    <select
+                      value={lineSectorDraft}
+                      onChange={(e) => setLineSectorDraft(e.target.value)}
+                      className="w-full rounded-[10px] border border-slate-300 px-3 py-2 text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500/20 focus:border-[#6D28D9]"
+                    >
+                      {activeCompany.sectors.map((sec) => (
+                        <option key={sec.id} value={sec.id}>
+                          {sec.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <label className="flex items-start gap-2.5 p-3 rounded-[10px] bg-amber-50/70 border border-amber-200/80 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={batchRestrictDraft}
+                      onChange={(e) => setBatchRestrictDraft(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                    />
+                    <span className="text-xs text-slate-700 leading-relaxed">
+                      <strong className="text-slate-900 block">
+                        Carteira privada por vendedor
+                      </strong>
+                      Cada vendedor verá somente os clientes do próprio WhatsApp. Gestores (Master e Administrativo) continuam acompanhando todas as linhas.
+                    </span>
+                  </label>
+
+                  <p className="text-[11px] text-slate-500">
+                    Vendedores já cadastrados em <strong>Equipe</strong> que ainda não tenham linha serão vinculados automaticamente; você pode editar qualquer vínculo depois.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Nome identificador da linha *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={lineLabelDraft}
+                      onChange={(e) => setLineLabelDraft(e.target.value)}
+                      placeholder="Ex.: Vendedor 1 - João Silva"
+                      className="w-full rounded-[10px] border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-purple-500/20 focus:border-[#6D28D9]"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Vendedor responsável (Carteira)
+                      </label>
+                      <select
+                        value={lineAssignedUserDraft}
+                        onChange={(e) => {
+                          const uid = e.target.value;
+                          setLineAssignedUserDraft(uid);
+                          const usr = activeCompany.users.find((u) => u.id === uid);
+                          if (usr && !editingLineId && lineLabelDraft.startsWith('Vendedor')) {
+                            setLineLabelDraft(
+                              `Vendedor ${allLines.length + 1} - ${usr.name.split(' ')[0]}`
+                            );
+                          }
+                          if (usr?.sectorIds?.[0]) {
+                            setLineSectorDraft(usr.sectorIds[0]);
+                          }
+                        }}
+                        className="w-full rounded-[10px] border border-slate-300 px-3 py-2 text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500/20 focus:border-[#6D28D9]"
+                      >
+                        <option value="">Geral (sem vendedor fixo)</option>
+                        {activeCompany.users.map((usr) => (
+                          <option key={usr.id} value={usr.id}>
+                            {usr.name} ({usr.role})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Setor padrão
+                      </label>
+                      <select
+                        value={lineSectorDraft}
+                        onChange={(e) => setLineSectorDraft(e.target.value)}
+                        className="w-full rounded-[10px] border border-slate-300 px-3 py-2 text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500/20 focus:border-[#6D28D9]"
+                      >
+                        {activeCompany.sectors.map((sec) => (
+                          <option key={sec.id} value={sec.id}>
+                            {sec.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {lineAssignedUserDraft && (
+                    <label className="flex items-start gap-2.5 p-3 rounded-[10px] bg-amber-50/70 border border-amber-200/80 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={lineRestrictDraft}
+                        onChange={(e) => setLineRestrictDraft(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                      />
+                      <span className="text-xs text-slate-700 leading-relaxed">
+                        <strong className="text-slate-900 block">
+                          Carteira privada deste vendedor
+                        </strong>
+                        Somente este vendedor e os gestores (Master / Administrativo) verão os atendimentos e contatos deste WhatsApp.
+                      </span>
+                    </label>
+                  )}
+                </>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setLineModalOpen(false)}
+                  className="px-4 py-2 rounded-[10px] border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-[10px] bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold shadow-2xs cursor-pointer"
+                >
+                  {editingLineId
+                    ? 'Salvar alterações'
+                    : lineModalMode === 'batch'
+                    ? `Criar ${batchCountDraft} linha(s)`
+                    : 'Adicionar linha'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL CONFIRMAR EXCLUSÃO DE LINHA ==================== */}
+      {deleteTargetLine && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-[16px] border border-slate-200 shadow-xl w-full max-w-md p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-full bg-red-50 text-red-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-display font-bold text-base text-slate-900">
+                  Remover linha &ldquo;{deleteTargetLine.label}&rdquo;?
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  A sessão deste aparelho será desconectada imediatamente e as credenciais de pareamento desta linha serão apagadas. O histórico de conversas já registrado no CRM será preservado.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={deletingLine}
+                onClick={() => setDeleteTargetLine(null)}
+                className="px-4 py-2 rounded-[10px] border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={deletingLine}
+                onClick={handleConfirmDeleteLine}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-[10px] bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+              >
+                {deletingLine && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Desconectar e remover
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

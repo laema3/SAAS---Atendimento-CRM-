@@ -52,10 +52,17 @@ export const PainelScreen: React.FC = () => {
         c,
         activeUser,
         activeSectorId,
-        activeCompany.sectors
+        activeCompany.sectors,
+        activeCompany.whatsappConnections
       )
     );
-  }, [activeCompany.conversations, activeCompany.sectors, activeUser, activeSectorId]);
+  }, [
+    activeCompany.conversations,
+    activeCompany.sectors,
+    activeCompany.whatsappConnections,
+    activeUser,
+    activeSectorId,
+  ]);
 
   const openConversations = visibleConversations.filter(
     (c) => c.status !== 'finalizada'
