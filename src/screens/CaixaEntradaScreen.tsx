@@ -1060,12 +1060,21 @@ export const CaixaEntradaScreen: React.FC = () => {
   ]);
 
   const activeConversation = useMemo(() => {
-    return (
-      permittedConversations.find((c) => c.id === selectedConversationId) ||
-      filteredConversations[0] ||
-      null
+    const fromFiltered = filteredConversations.find(
+      (c) => c.id === selectedConversationId
     );
-  }, [permittedConversations, selectedConversationId, filteredConversations]);
+    if (fromFiltered) return fromFiltered;
+    const fromPermitted = permittedConversations.find(
+      (c) => c.id === selectedConversationId
+    );
+    if (
+      fromPermitted &&
+      (filterTab === 'fechadas' || fromPermitted.status !== 'finalizada')
+    ) {
+      return fromPermitted;
+    }
+    return filteredConversations[0] || null;
+  }, [permittedConversations, filteredConversations, selectedConversationId, filterTab]);
 
   const activeContact = useMemo(() => {
     if (!activeConversation) return null;
@@ -1980,7 +1989,8 @@ export const CaixaEntradaScreen: React.FC = () => {
     if (activeContact) {
       logAudit('Reabriu atendimento', activeContact.name);
     }
-    showToast('Conversa reaberta.', 'success');
+    setFilterTab('todas');
+    showToast('Conversa reaberta e movida para TODAS.', 'success');
   };
 
   const handleAddInlineClosingReason = () => {
@@ -2060,11 +2070,17 @@ export const CaixaEntradaScreen: React.FC = () => {
         }
       : null;
 
+    const finishedConvId = activeConversation.id;
+    const nextOpenConv =
+      filteredConversations.find(
+        (c) => c.id !== finishedConvId && c.status !== 'finalizada'
+      ) || null;
+
     updateActiveCompany((comp) => ({
       ...comp,
       deals: activeContact
         ? syncDealForConversationEvent(comp, {
-            conversationId: activeConversation.id,
+            conversationId: finishedConvId,
             contactId: activeContact.id,
             contactName: activeContact.name,
             sectorId: activeConversation.sectorId,
@@ -2074,11 +2090,12 @@ export const CaixaEntradaScreen: React.FC = () => {
           })
         : comp.deals,
       conversations: comp.conversations.map((c) =>
-        c.id === activeConversation.id
+        c.id === finishedConvId
           ? {
               ...c,
               status: 'finalizada',
               unanswered: false,
+              unreadCount: 0,
               claimedByAssignee: false,
               aiTriageStatus: undefined,
               aiTriageTurns: 0,
@@ -2095,6 +2112,9 @@ export const CaixaEntradaScreen: React.FC = () => {
           : c
       ),
     }));
+
+    setSelectedConversationId(nextOpenConv ? nextOpenConv.id : null);
+    setMobileView('list');
 
     if (shouldNotifyClient && activeContact) {
       const activeChannel: ChannelType =
@@ -2116,7 +2136,7 @@ export const CaixaEntradaScreen: React.FC = () => {
           activeContact.phone,
           closingTextToClient,
           activeContact.whatsappJid,
-          `close-manual-${activeConversation.id}-${nowMs}`
+          `close-manual-${finishedConvId}-${nowMs}`
         );
       }
     }
@@ -2133,8 +2153,8 @@ export const CaixaEntradaScreen: React.FC = () => {
     setCloseNote('');
     showToast(
       shouldNotifyClient
-        ? `Atendimento finalizado (${chosen.label}) e aviso enviado ao cliente.`
-        : `Atendimento finalizado (${chosen.label}).`,
+        ? `Atendimento finalizado (${chosen.label}), movido para FECHADAS e aviso enviado ao cliente.`
+        : `Atendimento finalizado (${chosen.label}) e movido para FECHADAS.`,
       'success'
     );
   };
