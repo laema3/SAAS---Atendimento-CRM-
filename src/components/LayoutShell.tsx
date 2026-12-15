@@ -42,6 +42,7 @@ import {
   isConversationVisibleToUser,
   sortUsersAlphabetically,
 } from '../utils/crmHelpers';
+import { APP_RELEASE_DATE, APP_VERSION } from '../version';
 
 export interface NavItemDef {
   id: SectionId;
@@ -466,8 +467,16 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             </div>
           )}
 
-          <div className="text-[10px] font-medium text-slate-400 leading-none mt-2.5 mb-1.5">
-            Usuário logado
+          <div className="flex items-center justify-between gap-2 mt-2.5 mb-1.5">
+            <span className="text-[10px] font-medium text-slate-400 leading-none">
+              Usuário logado
+            </span>
+            <span
+              className="text-[10px] font-semibold text-[#6D28D9] bg-purple-50 border border-purple-200/70 px-1.5 py-0.5 rounded-md tabular-nums leading-none shrink-0"
+              title={`Versão do sistema v${APP_VERSION} • Atualizado em ${APP_RELEASE_DATE}`}
+            >
+              v{APP_VERSION} · {APP_RELEASE_DATE}
+            </span>
           </div>
           <div className="relative">
             <button
@@ -751,6 +760,23 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            {/* Active User + Release Version & Date */}
+            <div
+              className="hidden sm:flex items-center gap-1.5 px-3 h-9 rounded-full border border-slate-200 bg-white text-xs text-slate-700 shadow-2xs"
+              title={`Usuário: ${activeUser.name} • Versão ${APP_VERSION} (${APP_RELEASE_DATE})`}
+            >
+              <span className="font-semibold text-slate-800 max-w-[130px] truncate">
+                {activeUser.name}
+              </span>
+              <span className="text-slate-300">•</span>
+              <span className="text-[11px] font-bold text-[#6D28D9] tabular-nums">
+                v{APP_VERSION}
+              </span>
+              <span className="text-[11px] text-slate-400 tabular-nums">
+                {APP_RELEASE_DATE}
+              </span>
+            </div>
+
             {/* Cloud Sync Status (Always active across all computers) */}
             <button
               type="button"
@@ -760,7 +786,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               title="Sincronizar usuários, contatos e conversas com todos os computadores"
             >
               <Cloud className="w-4 h-4" />
-              <span className="hidden sm:inline">
+              <span className="hidden md:inline">
                 {cloudSyncStatus === 'syncing' ? 'Sincronizando...' : 'Sincronizado na Nuvem'}
               </span>
             </button>
