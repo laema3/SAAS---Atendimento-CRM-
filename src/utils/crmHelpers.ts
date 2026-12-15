@@ -553,6 +553,9 @@ export function evaluateConversationAutoClose(
     status: string;
     claimedByAssignee?: boolean;
     unanswered?: boolean;
+    unreadCount?: number;
+    lastMessageTime?: string;
+    startedAt?: string;
     messages: Array<{
       id: string;
       sender: string;
@@ -575,18 +578,72 @@ export function evaluateConversationAutoClose(
     };
   },
   nowMs: number
-): { shouldClose: boolean; waitMinsUsed: number; lastMsgId?: string } {
+): {
+  shouldClose: boolean;
+  waitMinsUsed: number;
+  lastMsgId?: string;
+  closeMode?: 'inactivity_short' | 'stale_3d';
+  staleDays?: number;
+} {
   if (conv.status === 'finalizada') {
     return { shouldClose: false, waitMinsUsed: 0 };
   }
 
-  // Mandatory rule: never auto-close if no human attendant has assumed/engaged in the attendance
+  // Evaluate only messages from the current attendance cycle (since last closure/reopen)
+  const currentCycleMsgs = sliceMessagesSinceLastClosure(conv.messages);
+  const nonSystemMsgs = currentCycleMsgs.filter((m) => m.sender !== 'system');
+  const aiAgentName = chatbot.aiAgent?.agentName;
+
+  const hasHumanAttendantReply = nonSystemMsgs.some((m) =>
+    isHumanAttendantMessage(m, aiAgentName)
+  );
+  const lastNonSystem = nonSystemMsgs[nonSystemMsgs.length - 1];
+  const lastMessageAnsweredByHuman = Boolean(
+    lastNonSystem && isHumanAttendantMessage(lastNonSystem, aiAgentName)
+  );
+
+  // Rule A: Close conversations older than 3 days that were not opened or not answered
+  const isUnopenedOrUnanswered =
+    (conv.unreadCount || 0) > 0 ||
+    !conv.claimedByAssignee ||
+    Boolean(conv.unanswered) ||
+    !hasHumanAttendantReply ||
+    !lastMessageAnsweredByHuman;
+
+  if (isUnopenedOrUnanswered) {
+    const latestFromMessages = getConversationLatestTimestampMs(
+      { lastMessageTime: conv.lastMessageTime, messages: conv.messages },
+      contact.createdAt
+    );
+    const fallbackStartedMs = conv.startedAt
+      ? parseMessageTimestampMs(conv.startedAt, undefined, contact.createdAt)
+      : 0;
+    const latestActivityMs = latestFromMessages || fallbackStartedMs;
+    const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
+
+    if (
+      latestActivityMs > 946_684_800_000 &&
+      nowMs - latestActivityMs > threeDaysMs
+    ) {
+      const elapsedMs = nowMs - latestActivityMs;
+      const newestMsg = conv.messages[conv.messages.length - 1];
+      return {
+        shouldClose: true,
+        waitMinsUsed: Math.floor(elapsedMs / 60_000),
+        lastMsgId: newestMsg?.id || conv.id,
+        closeMode: 'stale_3d',
+        staleDays: Math.max(3, Math.floor(elapsedMs / (24 * 60 * 60 * 1000))),
+      };
+    }
+  }
+
+  // Rule B: Short inactivity auto-close ONLY when a human attendant assumed and sent the last message
   const isClaimed = Boolean(conv.claimedByAssignee);
   if (!isClaimed) {
     return { shouldClose: false, waitMinsUsed: 0 };
   }
 
-  // If waiting for attendant reply (client spoke last or transferred to queue), never auto-close
+  // If waiting for attendant reply (client spoke last or transferred to queue), never short-close
   if (conv.unanswered) {
     return { shouldClose: false, waitMinsUsed: 0 };
   }
@@ -598,22 +655,11 @@ export function evaluateConversationAutoClose(
     return { shouldClose: false, waitMinsUsed: 0 };
   }
 
-  // Evaluate only messages from the current attendance cycle (since last closure/reopen)
-  const currentCycleMsgs = sliceMessagesSinceLastClosure(conv.messages);
-  const nonSystemMsgs = currentCycleMsgs.filter((m) => m.sender !== 'system');
-  const aiAgentName = chatbot.aiAgent?.agentName;
-
-  // Mandatory rule: must have at least one real human attendant message in this attendance cycle
-  const hasHumanAttendantReply = nonSystemMsgs.some((m) =>
-    isHumanAttendantMessage(m, aiAgentName)
-  );
   if (!hasHumanAttendantReply) {
     return { shouldClose: false, waitMinsUsed: 0 };
   }
 
-  // Existing rule: last non-system message must be from a human attendant (never close if client spoke last)
-  const lastNonSystem = nonSystemMsgs[nonSystemMsgs.length - 1];
-  if (!lastNonSystem || !isHumanAttendantMessage(lastNonSystem, aiAgentName)) {
+  if (!lastNonSystem || !lastMessageAnsweredByHuman) {
     return { shouldClose: false, waitMinsUsed: 0 };
   }
 
@@ -641,6 +687,7 @@ export function evaluateConversationAutoClose(
     shouldClose: true,
     waitMinsUsed,
     lastMsgId: lastNonSystem.id,
+    closeMode: 'inactivity_short',
   };
 }
 

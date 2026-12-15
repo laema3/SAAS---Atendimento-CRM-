@@ -5051,9 +5051,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [activeCompany.id, isAuthenticated]);
 
   // Automatic inactivity closing:
-  // - Never auto-close if there has not been at least one real human attendant message in this attendance cycle (unclaimed or bot/AI-only chats never auto-close).
-  // - Claimed chats auto-close after 10 min (or configured closing timeout) ONLY when a human attendant sent the last message.
-  // - If the client sent the last message, never auto-close (wait for attendant reply).
+  // 1. Short inactivity closing (10 min or configured timeout) when a human attendant sent the last message.
+  // 2. Stale (>3 days) automatic closing for conversations that were never opened or answered (silent closure in CRM).
   useEffect(() => {
     if (!isAuthenticated) return;
     let active = true;
@@ -5078,6 +5077,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         closingText: string;
         shouldSendExternal: boolean;
         waitMinsUsed: number;
+        closeMode: 'inactivity_short' | 'stale_3d';
+        staleDays: number;
       }> = [];
 
       const shouldNotifyClient =
@@ -5095,12 +5096,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
         if (!evaluation.shouldClose || !evaluation.lastMsgId) continue;
 
-        const dedupeKey = `${conv.id}:${evaluation.lastMsgId}`;
+        const closeMode = evaluation.closeMode || 'inactivity_short';
+        const dedupeKey = `${conv.id}:${closeMode}:${evaluation.lastMsgId}`;
         if (autoCloseTriggeredRef.current.has(dedupeKey)) continue;
 
         autoCloseTriggeredRef.current.add(dedupeKey);
 
-        const closingText = shouldNotifyClient
+        const isStale3d = closeMode === 'stale_3d';
+        const sendExternal = !isStale3d && shouldNotifyClient;
+
+        const closingText = sendExternal
           ? buildClosingClientMessage(
               comp.settings.closingMessageTemplate ||
                 DEFAULT_CLOSING_CLIENT_MESSAGE,
@@ -5122,8 +5127,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           channel: conv.channel || contact.channel || 'whatsapp',
           externalRecipientId: contact.externalRecipientId,
           closingText,
-          shouldSendExternal: shouldNotifyClient,
+          shouldSendExternal: sendExternal,
           waitMinsUsed: evaluation.waitMinsUsed,
+          closeMode,
+          staleDays: evaluation.staleDays || 3,
         });
       }
 
@@ -5153,11 +5160,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           conversations: prev.conversations.map((c) => {
             const item = closeMap.get(c.id);
             if (!item || c.status === 'finalizada') return c;
+            const isStale3d = item.closeMode === 'stale_3d';
             const sysMsg = {
               id: `sys-autoclose-${nowMs}-${c.id}`,
               sender: 'system' as const,
               type: 'system' as const,
-              text: `Atendimento finalizado automaticamente por inatividade (${item.waitMinsUsed} min sem resposta do cliente).`,
+              text: isStale3d
+                ? `Atendimento fechado automaticamente: mais de ${item.staleDays} dias sem abertura ou resposta.`
+                : `Atendimento finalizado automaticamente por inatividade (${item.waitMinsUsed} min sem resposta do cliente).`,
               timestamp: closedAtTime,
               timestampMs: nowMs,
             };
@@ -5177,12 +5187,17 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               ...c,
               status: 'finalizada' as const,
               unanswered: false,
+              unreadCount: 0,
               claimedByAssignee: false,
               aiTriageStatus: undefined,
               aiTriageTurns: 0,
-              closingReason: 'Encerrado automaticamente por inatividade',
+              closingReason: isStale3d
+                ? 'Encerrado automaticamente (+3 dias sem abertura/resposta)'
+                : 'Encerrado automaticamente por inatividade',
               closedAt: closedAtTime,
-              closedBy: 'Sistema (Automático)',
+              closedBy: isStale3d
+                ? 'Sistema (Automático - 3 dias)'
+                : 'Sistema (Automático)',
               lastMessage: clientClosingMsg ? item.closingText : c.lastMessage,
               lastMessageTime: clientClosingMsg
                 ? closedAtTime
@@ -5220,9 +5235,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     };
 
+    const initialSweepId = window.setTimeout(checkAutoCloseInactive, 4_000);
     const timerId = window.setInterval(checkAutoCloseInactive, 20_000);
     return () => {
       active = false;
+      window.clearTimeout(initialSweepId);
       window.clearInterval(timerId);
     };
   }, [activeCompany.id, isAuthenticated]);
