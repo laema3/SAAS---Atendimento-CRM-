@@ -456,23 +456,9 @@ export function isConversationVisibleToUser(
   activeSectorId: string,
   sectors: Array<{ id: string }>
 ): boolean {
-  const isLockedToAssignee =
-    Boolean(conv.assigneeId) &&
-    (Boolean(conv.claimedByAssignee) ||
-      (conv.transfersCount || 0) > 0 ||
-      conv.aiTriageStatus === 'assumido_humano');
-
-  // 1. Claimed / specifically transferred conversation exclusivity:
-  // Once an attendant claims (or receives direct transfer of) an active conversation,
-  // only that attendant sees it — unless transferred again or viewed by a Master user.
-  if (user.role !== 'master' && conv.status !== 'finalizada') {
-    if (isLockedToAssignee && conv.assigneeId !== user.id) {
-      return false;
-    }
-    return true;
-  }
-
-  // 2. Master user sees all conversations in 'todos' mode, or filters when a specific module is chosen
+  // All conversations remain visible to all attendants (even when claimed by another attendant)
+  // so anyone can monitor and click "Assumir conversa" if necessary.
+  // Master user can still filter by a specific sector module when not in 'todos' mode.
   if (user.role === 'master' && activeSectorId && activeSectorId !== 'todos') {
     const defaultSectorId = sectors[0]?.id;
     return (

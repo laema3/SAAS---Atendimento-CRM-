@@ -844,7 +844,7 @@ export const CaixaEntradaScreen: React.FC = () => {
     [activeCompany.sectors, activeSectorId]
   );
 
-  // Filter inbox conversations by active module (sector) & claimed exclusivity (Master always sees all)
+  // Filter inbox conversations by active module (all attendants can see open/claimed conversations and assume if needed)
   const permittedConversations = useMemo(() => {
     return activeCompany.conversations.filter((conv) =>
       isConversationVisibleToUser(
