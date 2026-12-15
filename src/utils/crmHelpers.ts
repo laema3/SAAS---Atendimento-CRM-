@@ -282,10 +282,88 @@ function getOrCreateAudioContext(): AudioContext | null {
   }
 }
 
+let chimeWavDataUri: string | null = null;
+let htmlAudioPlayer: HTMLAudioElement | null = null;
+
+function buildChimeWavDataUri(): string {
+  if (chimeWavDataUri) return chimeWavDataUri;
+  try {
+    const sampleRate = 16000;
+    const durationSec = 0.42;
+    const numSamples = Math.floor(sampleRate * durationSec);
+    const buffer = new ArrayBuffer(44 + numSamples * 2);
+    const view = new DataView(buffer);
+    const writeStr = (offset: number, s: string) => {
+      for (let i = 0; i < s.length; i += 1) {
+        view.setUint8(offset + i, s.charCodeAt(i));
+      }
+    };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + numSamples * 2, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, numSamples * 2, true);
+
+    for (let i = 0; i < numSamples; i += 1) {
+      const t = i / sampleRate;
+      let sample = 0;
+      // Two pleasant bell notes: G5 (784Hz) then C6 (1046.5Hz)
+      if (t < 0.18) {
+        const env = Math.min(1, t / 0.015) * Math.exp(-t * 14);
+        sample += Math.sin(2 * Math.PI * 784 * t) * env * 0.45;
+      }
+      if (t >= 0.14 && t < 0.42) {
+        const dt = t - 0.14;
+        const env = Math.min(1, dt / 0.015) * Math.exp(-dt * 12);
+        sample += Math.sin(2 * Math.PI * 1046.5 * dt) * env * 0.55;
+      }
+      const clamped = Math.max(-1, Math.min(1, sample));
+      view.setInt16(44 + i * 2, Math.round(clamped * 32767), true);
+    }
+
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    chimeWavDataUri = `data:audio/wav;base64,${btoa(binary)}`;
+    return chimeWavDataUri;
+  } catch {
+    return '';
+  }
+}
+
+function getOrCreateHtmlAudio(): HTMLAudioElement | null {
+  if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
+  if (!htmlAudioPlayer) {
+    const uri = buildChimeWavDataUri();
+    if (!uri) return null;
+    htmlAudioPlayer = new Audio(uri);
+    htmlAudioPlayer.preload = 'auto';
+  }
+  return htmlAudioPlayer;
+}
+
 export function unlockNotificationAudio(): void {
   const ctx = getOrCreateAudioContext();
   if (ctx && ctx.state === 'suspended') {
     void ctx.resume().catch(() => {});
+  }
+  const el = getOrCreateHtmlAudio();
+  if (el) {
+    try {
+      el.load();
+    } catch {
+      // Ignore
+    }
   }
 }
 
@@ -309,53 +387,149 @@ export function registerAudioUnlockListeners(): () => void {
 export function playNotificationChime(
   emphasis: 'normal' | 'urgent' = 'normal'
 ): void {
+  let playedViaWebAudio = false;
   try {
     const ctx = getOrCreateAudioContext();
-    if (!ctx) return;
+    if (ctx) {
+      const playBurst = (startOffsetSec: number, gainPeak: number) => {
+        const t0 = ctx.currentTime + startOffsetSec;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(784, t0); // G5
+        osc.frequency.exponentialRampToValueAtTime(1046.5, t0 + 0.12); // C6
+        gain.gain.setValueAtTime(0.001, t0);
+        gain.gain.linearRampToValueAtTime(gainPeak, t0 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.28);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t0);
+        osc.stop(t0 + 0.3);
+      };
 
-    const playBurst = (startOffsetSec: number, gainPeak: number) => {
-      const t0 = ctx.currentTime + startOffsetSec;
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(784, t0); // G5
-      osc.frequency.exponentialRampToValueAtTime(1046.5, t0 + 0.12); // C6
-      gain.gain.setValueAtTime(0.001, t0);
-      gain.gain.linearRampToValueAtTime(gainPeak, t0 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.28);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(t0);
-      osc.stop(t0 + 0.3);
-    };
+      const triggerSound = () => {
+        if (emphasis === 'urgent') {
+          playBurst(0, 0.16);
+          playBurst(0.22, 0.18);
+        } else {
+          playBurst(0, 0.1);
+        }
+      };
 
-    const triggerSound = () => {
-      if (emphasis === 'urgent') {
-        playBurst(0, 0.14);
-        playBurst(0.22, 0.16);
-      } else {
-        playBurst(0, 0.09);
-      }
-    };
-
-    if (ctx.state === 'suspended') {
-      void ctx
-        .resume()
-        .then(triggerSound)
-        .catch(() => {});
-    } else {
-      triggerSound();
-    }
-
-    if (emphasis === 'urgent' && typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-      try {
-        navigator.vibrate([180, 80, 180]);
-      } catch {
-        // Ignore vibrate failures
+      if (ctx.state === 'running') {
+        triggerSound();
+        playedViaWebAudio = true;
+      } else if (ctx.state === 'suspended') {
+        void ctx
+          .resume()
+          .then(() => {
+            if (ctx.state === 'running') {
+              triggerSound();
+            } else {
+              const el = getOrCreateHtmlAudio();
+              if (el) {
+                el.currentTime = 0;
+                el.volume = emphasis === 'urgent' ? 0.9 : 0.65;
+                void el.play().catch(() => {});
+              }
+            }
+          })
+          .catch(() => {
+            const el = getOrCreateHtmlAudio();
+            if (el) {
+              el.currentTime = 0;
+              el.volume = emphasis === 'urgent' ? 0.9 : 0.65;
+              void el.play().catch(() => {});
+            }
+          });
+        playedViaWebAudio = true;
       }
     }
   } catch {
-    // Ignore autoplay restriction silently
+    // Fallback to HTML audio below
+  }
+
+  if (!playedViaWebAudio) {
+    try {
+      const el = getOrCreateHtmlAudio();
+      if (el) {
+        el.currentTime = 0;
+        el.volume = emphasis === 'urgent' ? 0.9 : 0.65;
+        void el.play().catch(() => {});
+      }
+    } catch {
+      // Ignore autoplay restriction silently
+    }
+  }
+
+  if (emphasis === 'urgent' && typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+    try {
+      navigator.vibrate([180, 80, 180]);
+    } catch {
+      // Ignore vibrate failures
+    }
+  }
+}
+
+export interface LocalNotificationPrefs {
+  notifySound: boolean;
+  notifyBrowser: boolean;
+  notifyTransfer: boolean;
+  notifyDailyEmail: boolean;
+  savedAt: number;
+}
+
+const LOCAL_NOTIF_PREFS_PREFIX = 'laema_notif_prefs_v1_';
+
+export function readLocalNotificationPrefs(
+  companyId: string
+): LocalNotificationPrefs | null {
+  if (typeof window === 'undefined' || !companyId) return null;
+  try {
+    const raw = window.localStorage.getItem(`${LOCAL_NOTIF_PREFS_PREFIX}${companyId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LocalNotificationPrefs>;
+    if (typeof parsed.notifyBrowser !== 'boolean') return null;
+    return {
+      notifySound: parsed.notifySound !== false,
+      notifyBrowser: parsed.notifyBrowser !== false,
+      notifyTransfer: parsed.notifyTransfer !== false,
+      notifyDailyEmail: Boolean(parsed.notifyDailyEmail),
+      savedAt: Number(parsed.savedAt) || Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeLocalNotificationPrefs(
+  companyId: string,
+  prefs: Omit<LocalNotificationPrefs, 'savedAt'>
+): void {
+  if (typeof window === 'undefined' || !companyId) return;
+  try {
+    const payload: LocalNotificationPrefs = {
+      ...prefs,
+      savedAt: Date.now(),
+    };
+    window.localStorage.setItem(
+      `${LOCAL_NOTIF_PREFS_PREFIX}${companyId}`,
+      JSON.stringify(payload)
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export async function isServiceWorkerNotificationReady(): Promise<boolean> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+    return false;
+  }
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    return Boolean(reg && reg.active);
+  } catch {
+    return false;
   }
 }
 
@@ -449,16 +623,24 @@ export function createBackgroundSafeInterval(
 }
 
 function resolveNotificationPngIcon(icon?: string): string {
+  // Always prefer a fast, same-origin local PNG so Windows/Chrome ServiceWorker
+  // showNotification() never stalls or silently fails on SVG, large base64 data URIs,
+  // or slow/blocked remote company logos.
   if (!icon) return '/pwa-192x192.png';
-  const lower = icon.toLowerCase();
+  const trimmed = icon.trim();
+  const lower = trimmed.toLowerCase();
   if (
+    !trimmed ||
+    lower.startsWith('data:') ||
+    lower.startsWith('http://') ||
+    lower.startsWith('https://') ||
     lower.endsWith('.svg') ||
     lower.includes('image/svg+xml') ||
     lower.includes('/api/brand/favicon')
   ) {
     return '/pwa-192x192.png';
   }
-  return icon;
+  return trimmed;
 }
 
 export function triggerBrowserAlert(
@@ -478,6 +660,12 @@ export function triggerBrowserAlert(
   }
 
   const safeIcon = resolveNotificationPngIcon(options?.icon);
+  // Always append a unique timestamp suffix so Windows Action Center never
+  // silently collapses/suppresses a new message banner behind an older tag.
+  const uniqueTag = `${options?.tag || 'laema-crm'}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+  const isTouchDevice =
+    typeof navigator !== 'undefined' && (navigator.maxTouchPoints || 0) > 0;
+
   const notifOptions: NotificationOptions & {
     renotify?: boolean;
     vibrate?: number[];
@@ -485,11 +673,11 @@ export function triggerBrowserAlert(
     body: body.slice(0, 180),
     icon: safeIcon,
     badge: '/pwa-192x192.png',
-    tag: options?.tag || `laema-crm-${Date.now()}`,
+    tag: uniqueTag,
     silent: false,
     renotify: true,
-    requireInteraction: inBackground,
-    vibrate: [200, 100, 200],
+    requireInteraction: inBackground || Boolean(options?.forceWhenVisible),
+    ...(isTouchDevice ? { vibrate: [200, 100, 200] } : {}),
     data: {
       targetSection: options?.targetSection || 'caixa',
       targetId: options?.targetId || null,
@@ -515,7 +703,7 @@ export function triggerBrowserAlert(
           } catch {
             // Ignore
           }
-        }, 8_000);
+        }, 9_000);
       }
       return true;
     } catch {

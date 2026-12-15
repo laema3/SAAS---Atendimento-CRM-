@@ -49,6 +49,8 @@ import {
   downloadFile,
   evaluateBusinessHours,
   interpolateTemplate,
+  isServiceWorkerNotificationReady,
+  readLocalNotificationPrefs,
 } from '../utils/crmHelpers';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 
@@ -92,6 +94,7 @@ export const ConfiguracoesScreen: React.FC = () => {
     updateActiveCompany,
     browserNotifPermission,
     enableBackgroundAlerts,
+    saveNotificationSettings,
     testAttentionAlert,
     testMinimizedAlertDelayed,
     logAudit,
@@ -126,6 +129,98 @@ export const ConfiguracoesScreen: React.FC = () => {
     ok: boolean;
     message: string;
   } | null>(null);
+
+  // Notification Settings Draft & Diagnostics state
+  const resolveSavedNotifPrefs = () => {
+    const local = readLocalNotificationPrefs(activeCompany.id);
+    if (local) {
+      return {
+        notifySound: local.notifySound,
+        notifyBrowser: local.notifyBrowser,
+        notifyTransfer: local.notifyTransfer,
+        notifyDailyEmail: local.notifyDailyEmail,
+      };
+    }
+    return {
+      notifySound: activeCompany.settings.notifySound !== false,
+      notifyBrowser: activeCompany.settings.notifyBrowser !== false,
+      notifyTransfer: activeCompany.settings.notifyTransfer !== false,
+      notifyDailyEmail: Boolean(activeCompany.settings.notifyDailyEmail),
+    };
+  };
+
+  const [notifDraft, setNotifDraft] = useState(resolveSavedNotifPrefs);
+  const [savedNotifSnapshot, setSavedNotifSnapshot] = useState(resolveSavedNotifPrefs);
+  const [notifSaving, setNotifSaving] = useState(false);
+  const [notifSavedLabel, setNotifSavedLabel] = useState<string | null>(null);
+  const [swNotifReady, setSwNotifReady] = useState<boolean>(false);
+  const [minimizedTestCountdown, setMinimizedTestCountdown] = useState<number>(0);
+
+  useEffect(() => {
+    const resolved = resolveSavedNotifPrefs();
+    setNotifDraft(resolved);
+    setSavedNotifSnapshot(resolved);
+  }, [
+    activeCompany.id,
+    activeCompany.settings.notifySound,
+    activeCompany.settings.notifyBrowser,
+    activeCompany.settings.notifyTransfer,
+    activeCompany.settings.notifyDailyEmail,
+  ]);
+
+  useEffect(() => {
+    if (tab !== 'notificacoes') return;
+    let mounted = true;
+    void isServiceWorkerNotificationReady().then((ready) => {
+      if (mounted) setSwNotifReady(ready);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [tab, browserNotifPermission]);
+
+  const hasUnsavedNotifChanges =
+    notifDraft.notifySound !== savedNotifSnapshot.notifySound ||
+    notifDraft.notifyBrowser !== savedNotifSnapshot.notifyBrowser ||
+    notifDraft.notifyTransfer !== savedNotifSnapshot.notifyTransfer ||
+    notifDraft.notifyDailyEmail !== savedNotifSnapshot.notifyDailyEmail;
+
+  const handleSaveNotificationSettings = async () => {
+    setNotifSaving(true);
+    try {
+      await saveNotificationSettings(notifDraft);
+      setSavedNotifSnapshot({ ...notifDraft });
+      const now = new Date();
+      setNotifSavedLabel(
+        `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+      );
+      logAudit(
+        `Salvou configurações de notificações (Som: ${notifDraft.notifySound ? 'Sim' : 'Não'}, Minimizado: ${notifDraft.notifyBrowser ? 'Sim' : 'Não'})`,
+        'Notificações'
+      );
+      const ready = await isServiceWorkerNotificationReady();
+      setSwNotifReady(ready);
+    } finally {
+      setNotifSaving(false);
+    }
+  };
+
+  const handleRunMinimizedCountdownTest = async () => {
+    if (minimizedTestCountdown > 0) return;
+    if (hasUnsavedNotifChanges) {
+      await handleSaveNotificationSettings();
+    }
+    setMinimizedTestCountdown(5);
+    void testMinimizedAlertDelayed();
+    let remaining = 5;
+    const timer = window.setInterval(() => {
+      remaining -= 1;
+      setMinimizedTestCountdown(Math.max(0, remaining));
+      if (remaining <= 0) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+  };
 
   const fetchStorageDiagnostics = async () => {
     setDiagLoading(true);
@@ -2157,11 +2252,14 @@ export const ConfiguracoesScreen: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => void testMinimizedAlertDelayed()}
-                    className="px-3 py-1.5 rounded-lg border border-violet-300 bg-violet-50 text-xs font-semibold text-[#6D28D9] hover:bg-violet-100 cursor-pointer"
+                    disabled={minimizedTestCountdown > 0}
+                    onClick={() => void handleRunMinimizedCountdownTest()}
+                    className="px-3 py-1.5 rounded-lg border border-violet-300 bg-violet-50 text-xs font-semibold text-[#6D28D9] hover:bg-violet-100 disabled:opacity-75 cursor-pointer"
                     title="Dá 5 segundos para você minimizar o navegador e ver a notificação chegar na área de trabalho"
                   >
-                    Testar minimizado (5s)
+                    {minimizedTestCountdown > 0
+                      ? `Minimize agora (${minimizedTestCountdown}s)...`
+                      : 'Testar minimizado (5s)'}
                   </button>
                 </div>
               </div>
@@ -2175,7 +2273,7 @@ export const ConfiguracoesScreen: React.FC = () => {
                       Chamar atenção com navegador ou app minimizado
                     </div>
                     <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">
-                      Quando o navegador ou aplicativo estiver minimizado, o sistema dispara aviso sonoro reforçado, notificação fixa na tela do Windows/celular (mesmo minimizado) e aba piscando até você voltar.
+                      Quando o navegador ou aplicativo estiver minimizado, o sistema continua buscando mensagens em segundo plano e dispara aviso sonoro reforçado, notificação fixa na área de trabalho e aba piscando até você voltar.
                     </p>
                   </div>
                 </div>
@@ -2211,6 +2309,63 @@ export const ConfiguracoesScreen: React.FC = () => {
                   )}
                 </div>
 
+                {/* Live status checklist for Windows / Chrome minimized alerts */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                  <div className="px-2.5 py-2 rounded-lg bg-white/90 border border-violet-200/60 text-[11px]">
+                    <div className="text-slate-500">Navegador</div>
+                    <div
+                      className={`font-semibold mt-0.5 ${
+                        browserNotifPermission === 'granted'
+                          ? 'text-emerald-700'
+                          : browserNotifPermission === 'denied'
+                          ? 'text-red-600'
+                          : 'text-amber-700'
+                      }`}
+                    >
+                      {browserNotifPermission === 'granted'
+                        ? 'Permitido'
+                        : browserNotifPermission === 'denied'
+                        ? 'Bloqueado'
+                        : browserNotifPermission === 'unsupported'
+                        ? 'Indisponível'
+                        : 'Aguardando permissão'}
+                    </div>
+                  </div>
+                  <div className="px-2.5 py-2 rounded-lg bg-white/90 border border-violet-200/60 text-[11px]">
+                    <div className="text-slate-500">Segundo plano</div>
+                    <div
+                      className={`font-semibold mt-0.5 ${
+                        swNotifReady ? 'text-emerald-700' : 'text-slate-700'
+                      }`}
+                    >
+                      {swNotifReady ? 'Service Worker ativo' : 'Modo padrão ativo'}
+                    </div>
+                  </div>
+                  <div className="px-2.5 py-2 rounded-lg bg-white/90 border border-violet-200/60 text-[11px]">
+                    <div className="text-slate-500">Preferências</div>
+                    <div
+                      className={`font-semibold mt-0.5 ${
+                        hasUnsavedNotifChanges ? 'text-amber-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {hasUnsavedNotifChanges
+                        ? 'Clique em Salvar'
+                        : notifSavedLabel
+                        ? `Salvo às ${notifSavedLabel}`
+                        : 'Salvas e ativas'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="text-[11px] text-slate-600 bg-white/80 border border-violet-200/60 rounded-lg px-3 py-2 leading-relaxed">
+                  <strong className="text-slate-800">Dica no Windows:</strong> se o banner não aparecer com o Chrome minimizado, confira em{' '}
+                  <span className="font-semibold text-slate-800">
+                    Configurações do Windows → Sistema → Notificações
+                  </span>{' '}
+                  se o Google Chrome está ativado e se o modo{' '}
+                  <span className="font-semibold text-slate-800">Não Perturbe</span> está desligado.
+                </div>
+
                 {/* Taskbar Badge via Installed App (PWA) */}
                 <div className="p-3 rounded-lg bg-white border border-violet-200/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="text-[11px] text-slate-600 leading-relaxed">
@@ -2240,21 +2395,49 @@ export const ConfiguracoesScreen: React.FC = () => {
                   <span className="text-xs font-medium text-slate-800">{label}</span>
                   <input
                     type="checkbox"
-                    checked={activeCompany.settings[key]}
+                    checked={notifDraft[key]}
                     onChange={(e) => {
                       const checked = e.target.checked;
-                      updateActiveCompany((comp) => ({
-                        ...comp,
-                        settings: { ...comp.settings, [key]: checked },
-                      }));
-                      if (key === 'notifyBrowser' && checked && browserNotifPermission === 'default') {
-                        void enableBackgroundAlerts();
-                      }
+                      setNotifDraft((prev) => ({ ...prev, [key]: checked }));
                     }}
                     className="w-4 h-4 accent-[#6D28D9]"
                   />
                 </label>
               ))}
+
+              {/* Explicit Save Notification Settings Bar */}
+              <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200">
+                <div className="text-xs text-slate-600">
+                  {hasUnsavedNotifChanges ? (
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-amber-700">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      Você alterou as opções — clique em Salvar para aplicar.
+                    </span>
+                  ) : notifSavedLabel ? (
+                    <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      Configurações salvas e em vigor (último salvamento às {notifSavedLabel}).
+                    </span>
+                  ) : (
+                    <span>
+                      Clique em salvar após alterar qualquer opção para garantir que ela entre em vigor.
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={notifSaving}
+                  onClick={() => void handleSaveNotificationSettings()}
+                  className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold text-white transition-colors cursor-pointer disabled:opacity-60 ${
+                    hasUnsavedNotifChanges
+                      ? 'bg-[#6D28D9] hover:bg-[#5B21B6] shadow-sm'
+                      : 'bg-slate-800 hover:bg-slate-900'
+                  }`}
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {notifSaving ? 'Salvando...' : 'Salvar configurações'}
+                </button>
+              </div>
             </div>
           )}
 

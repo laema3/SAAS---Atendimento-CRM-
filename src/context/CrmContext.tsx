@@ -89,6 +89,7 @@ import {
   parseDueDateTimeMs,
   parseMessageTimestampMs,
   playNotificationChime,
+  readLocalNotificationPrefs,
   registerAudioUnlockListeners,
   requestBrowserNotificationPermission,
   setOsAppBadge,
@@ -97,6 +98,7 @@ import {
   sortUsersAlphabetically,
   triggerBrowserAlert,
   unlockNotificationAudio,
+  writeLocalNotificationPrefs,
 } from '../utils/crmHelpers';
 import {
   cancelAutoFollowUp,
@@ -378,6 +380,12 @@ interface CrmContextValue {
   markAllNotificationsRead: () => void;
   browserNotifPermission: NotificationPermission | 'unsupported';
   enableBackgroundAlerts: () => Promise<NotificationPermission | 'unsupported'>;
+  saveNotificationSettings: (prefs: {
+    notifySound: boolean;
+    notifyBrowser: boolean;
+    notifyTransfer: boolean;
+    notifyDailyEmail: boolean;
+  }) => Promise<{ ok: boolean; permission: NotificationPermission | 'unsupported' }>;
   testAttentionAlert: () => Promise<void>;
   testMinimizedAlertDelayed: () => Promise<void>;
   selectedConversationId: string | null;
@@ -2918,6 +2926,96 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             getConversationLatestTimestampMs(a, ca)
           );
         });
+
+        // Detect newly synced incoming client messages (e.g. received on backend or another PC)
+        // so minimized browsers ALWAYS alert even if workspace sync arrived before Baileys poll.
+        if (isInitialLoad) {
+          for (const conv of finalConversations) {
+            for (const m of conv.messages || []) {
+              if (m?.id) seenAlertedClientMsgIdsRef.current.add(m.id);
+            }
+          }
+        } else if (activeUserRef.current) {
+          const prevMsgIdsByConv = new Map<string, Set<string>>();
+          for (const lc of prev.conversations || []) {
+            prevMsgIdsByConv.set(
+              lc.id,
+              new Set((lc.messages || []).map((m) => m.id))
+            );
+          }
+          const recentCutoff = Date.now() - 5 * 60_000;
+          const newlySyncedClientAlerts: Array<{
+            convId: string;
+            msgId: string;
+            contactName: string;
+            text: string;
+            time: string;
+          }> = [];
+          for (const conv of finalConversations) {
+            if (conv.status === 'finalizada') continue;
+            if (
+              !isConversationVisibleToUser(
+                conv,
+                activeUserRef.current,
+                activeSectorIdRef.current,
+                prev.sectors
+              )
+            ) {
+              continue;
+            }
+            const knownIds = prevMsgIdsByConv.get(conv.id);
+            const recentMsgs = (conv.messages || []).slice(-5);
+            for (const m of recentMsgs) {
+              if (!m || !m.id || m.sender !== 'client') continue;
+              if (knownIds?.has(m.id)) continue;
+              if (seenAlertedClientMsgIdsRef.current.has(m.id)) continue;
+              const msgTs = m.timestampMs || parseMessageTimestampMs(m.timestamp, m.id);
+              seenAlertedClientMsgIdsRef.current.add(m.id);
+              if (msgTs > 0 && msgTs < recentCutoff) continue;
+              const ct = contactMap.get(conv.contactId);
+              newlySyncedClientAlerts.push({
+                convId: conv.id,
+                msgId: m.id,
+                contactName: ct?.name || ct?.phone || 'Cliente',
+                text: m.text || 'Nova mensagem recebida',
+                time: m.timestamp || formatCurrentTime(),
+              });
+            }
+          }
+          if (newlySyncedClientAlerts.length > 0) {
+            const latest = newlySyncedClientAlerts[newlySyncedClientAlerts.length - 1];
+            const alertTitle =
+              newlySyncedClientAlerts.length > 1
+                ? `${newlySyncedClientAlerts.length} novas mensagens no WhatsApp`
+                : `WhatsApp de ${latest.contactName}`;
+            window.setTimeout(() => {
+              setNotifications((prevNotifs) => {
+                const existingIds = new Set(prevNotifs.map((n) => n.id));
+                const additions = newlySyncedClientAlerts
+                  .filter((ev) => !existingIds.has(`notif-wa-${ev.msgId}`))
+                  .map((ev) => ({
+                    id: `notif-wa-${ev.msgId}`,
+                    type: 'mensagem' as const,
+                    title: `WhatsApp de ${ev.contactName}`,
+                    description: ev.text.slice(0, 90),
+                    time: ev.time,
+                    read: false,
+                    targetSection: 'caixa' as const,
+                    targetId: ev.convId,
+                  }));
+                if (additions.length === 0) return prevNotifs;
+                return [...additions, ...prevNotifs].slice(0, 20);
+              });
+              dispatchAttentionAlert({
+                title: alertTitle,
+                description: latest.text.slice(0, 120),
+                tag: `wa-${latest.convId}`,
+                targetSection: 'caixa',
+                targetId: latest.convId,
+              });
+            }, 0);
+          }
+        }
       }
 
       const configOverlay: Partial<CompanyWorkspace> = preserveAuthoritativeConfig
@@ -3124,10 +3222,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
     };
 
+    let backendSyncInFlight = false;
     const syncFromBackendServer = (isInitial: boolean) => {
-      if (!isInitial && typeof document !== 'undefined' && document.hidden) {
+      if (!isInitial && backendSyncInFlight) {
         return;
       }
+      backendSyncInFlight = true;
       const cid = activeCompanyRef.current.id || currentCompanyId || 'laema';
       const sinceTs = !isInitial
         ? Math.max(lastAppliedServerTsRef.current, lastAppliedConfigTsRef.current)
@@ -3254,6 +3354,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         })
         .catch(() => {
           if (isInitial) attachFirestoreFallback();
+        })
+        .finally(() => {
+          backendSyncInFlight = false;
         });
     };
 
@@ -3626,6 +3729,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const lastIncomingTsRef = useRef<number>(0);
   const lastMetaIncomingTsRef = useRef<number>(Date.now());
   const seenIncomingIdsRef = useRef<Set<string>>(new Set());
+  const seenAlertedClientMsgIdsRef = useRef<Set<string>>(new Set());
   const seenInternalMsgIdsRef = useRef<Set<string>>(new Set());
   const seenMetaIdsRef = useRef<Set<string>>(new Set());
   const seenFollowUpEventsRef = useRef<Set<string>>(new Set());
@@ -3643,6 +3747,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     lastIncomingTsRef.current = 0;
     seenIncomingIdsRef.current.clear();
+    seenAlertedClientMsgIdsRef.current.clear();
     waBookingSessionsRef.current.clear();
     aiTriageInFlightRef.current.clear();
     autoCloseTriggeredRef.current.clear();
@@ -4122,7 +4227,6 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const syncBaileys = async () => {
       if (syncInFlight) return;
-      if (typeof document !== 'undefined' && document.hidden) return;
       if (!active || activeCompanyRef.current.id !== targetCid) return;
       syncInFlight = true;
       setActiveWhatsAppCompanyId(targetCid);
@@ -4308,6 +4412,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 );
               });
               if (notifiableEvents.length > 0) {
+                for (const ev of notifiableEvents) {
+                  if (ev.msg?.id) {
+                    seenAlertedClientMsgIdsRef.current.add(ev.msg.id);
+                    seenAlertedClientMsgIdsRef.current.add(`wa-${ev.msg.id}`);
+                  }
+                }
                 setNotifications((prev) =>
                   [
                     ...notifiableEvents.map((ev) => ({
@@ -5400,7 +5510,6 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setActiveMetaCompanyId(targetCid);
 
     const syncMeta = async () => {
-      if (typeof document !== 'undefined' && document.hidden) return;
       if (!active || activeCompanyRef.current.id !== targetCid) return;
 
       const features = resolveCompanyFeatures(activeCompanyRef.current);
@@ -6158,9 +6267,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       targetId?: string;
       forceDesktopAlert?: boolean;
     }) => {
-      const settings = activeCompanyRef.current.settings;
+      const comp = activeCompanyRef.current;
+      const localPrefs = readLocalNotificationPrefs(comp.id);
+      const notifySoundEnabled = localPrefs
+        ? localPrefs.notifySound
+        : comp.settings.notifySound !== false;
+      const notifyBrowserEnabled = localPrefs
+        ? localPrefs.notifyBrowser
+        : comp.settings.notifyBrowser !== false;
       const inBackground = isAppMinimizedOrBackground();
-      if (settings.notifySound !== false) {
+      if (notifySoundEnabled) {
         playNotificationChime(
           inBackground || params.forceDesktopAlert ? 'urgent' : 'normal'
         );
@@ -6169,10 +6285,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setLatestBackgroundTitle(params.title);
         setHasUnseenBackgroundAlert(true);
       }
-      if (settings.notifyBrowser !== false) {
+      if (notifyBrowserEnabled) {
         triggerBrowserAlert(params.title, params.description, {
           tag: params.tag,
-          icon: activeCompanyRef.current.logoUrl || '/pwa-192x192.png',
+          icon: '/pwa-192x192.png',
           forceWhenVisible: params.forceDesktopAlert,
           targetSection: params.targetSection,
           targetId: params.targetId,
@@ -6305,6 +6421,13 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const perm = await requestBrowserNotificationPermission();
     setBrowserNotifPermission(perm);
     if (perm === 'granted') {
+      const currentSettings = activeCompanyRef.current.settings;
+      writeLocalNotificationPrefs(activeCompanyRef.current.id, {
+        notifySound: true,
+        notifyBrowser: true,
+        notifyTransfer: currentSettings.notifyTransfer,
+        notifyDailyEmail: currentSettings.notifyDailyEmail,
+      });
       updateActiveCompany((comp) => ({
         ...comp,
         settings: {
@@ -6319,7 +6442,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'Quando o navegador ou app estiver minimizado, você receberá aviso na tela, som e aba piscando.',
         {
           tag: 'laema-alerts-enabled',
-          icon: activeCompanyRef.current.logoUrl || '/api/brand/favicon',
+          icon: '/pwa-192x192.png',
           forceWhenVisible: true,
         }
       );
@@ -6340,6 +6463,71 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     return perm;
   }, [showToast]);
+
+  const saveNotificationSettings = useCallback(
+    async (prefs: {
+      notifySound: boolean;
+      notifyBrowser: boolean;
+      notifyTransfer: boolean;
+      notifyDailyEmail: boolean;
+    }): Promise<{ ok: boolean; permission: NotificationPermission | 'unsupported' }> => {
+      unlockNotificationAudio();
+      let perm = getBrowserNotificationPermission();
+      if (prefs.notifyBrowser && perm === 'default') {
+        perm = await requestBrowserNotificationPermission();
+      }
+      setBrowserNotifPermission(perm);
+
+      const comp = activeCompanyRef.current;
+      writeLocalNotificationPrefs(comp.id, prefs);
+
+      const updatedCompany: CompanyWorkspace = {
+        ...comp,
+        settings: {
+          ...comp.settings,
+          notifySound: prefs.notifySound,
+          notifyBrowser: prefs.notifyBrowser,
+          notifyTransfer: prefs.notifyTransfer,
+          notifyDailyEmail: prefs.notifyDailyEmail,
+        },
+      };
+      activeCompanyRef.current = updatedCompany;
+      updateActiveCompany((c) => ({
+        ...c,
+        settings: {
+          ...c.settings,
+          notifySound: prefs.notifySound,
+          notifyBrowser: prefs.notifyBrowser,
+          notifyTransfer: prefs.notifyTransfer,
+          notifyDailyEmail: prefs.notifyDailyEmail,
+        },
+      }));
+
+      try {
+        await syncActiveCompanyToCloud();
+      } catch {
+        // Local storage + state already persisted
+      }
+
+      if (prefs.notifySound) {
+        playNotificationChime('normal');
+      }
+
+      if (prefs.notifyBrowser && perm === 'denied') {
+        showToast(
+          'Configurações salvas! Porém o Chrome bloqueou pop-ups — clique no cadeado ao lado da URL e libere "Notificações".',
+          'warning'
+        );
+      } else {
+        showToast(
+          'Configurações de notificação salvas e aplicadas com sucesso!',
+          'success'
+        );
+      }
+      return { ok: true, permission: perm };
+    },
+    [showToast]
+  );
 
   const addNotification = (
     notif: Omit<NotificationItem, 'id' | 'read'>,
@@ -7393,6 +7581,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         markAllNotificationsRead,
         browserNotifPermission,
         enableBackgroundAlerts,
+        saveNotificationSettings,
         testAttentionAlert,
         testMinimizedAlertDelayed,
         selectedConversationId,
