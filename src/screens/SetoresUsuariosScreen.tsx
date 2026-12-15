@@ -134,7 +134,6 @@ export const SetoresUsuariosScreen: React.FC = () => {
       return;
     }
     if (!pendingSwitchRecipientId) return;
-    clearInternalConversation(internalRecipientId);
     setInternalRecipientId(pendingSwitchRecipientId);
     setPendingSwitchRecipientId(null);
     setInternalText('');
@@ -813,7 +812,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
                     {getRecipientDisplayName(internalRecipientId)}
                   </strong>
                   {currentConversationMsgs.length > 0 &&
-                    ' · Trocar de pessoa apaga a conversa anterior'}
+                    ' · Histórico salvo por conversa'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -895,7 +894,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
                   <p className="text-[11px] text-slate-400 mt-0.5">
                     {internalRecipientId === 'all'
                       ? 'Envie uma mensagem para toda a equipe ou escolha um atendente acima para conversar no privado.'
-                      : 'As conversas individuais ficam separadas. Ao trocar de pessoa, a conversa anterior é apagada mediante confirmação.'}
+                      : 'As conversas individuais ficam separadas e o histórico de cada usuário é mantido salvo.'}
                   </p>
                 </div>
               ) : (
@@ -1930,18 +1929,28 @@ export const SetoresUsuariosScreen: React.FC = () => {
         </div>
       )}
 
-      {/* Modal: Confirmação para apagar conversa anterior ao trocar de pessoa no Chat Interno */}
+      {/* Modal: Confirmação para mudar de usuário ou apagar conversa manualmente no Chat Interno */}
       {(pendingSwitchRecipientId || confirmClearCurrentOnly) && (
         <div className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden p-6 space-y-4">
-            <div className="w-12 h-12 rounded-full bg-amber-50 text-amber-600 flex items-center justify-center mx-auto">
-              <AlertTriangle className="w-6 h-6" />
+            <div
+              className={`w-12 h-12 rounded-full flex items-center justify-center mx-auto ${
+                confirmClearCurrentOnly
+                  ? 'bg-amber-50 text-amber-600'
+                  : 'bg-purple-50 text-[#6D28D9]'
+              }`}
+            >
+              {confirmClearCurrentOnly ? (
+                <AlertTriangle className="w-6 h-6" />
+              ) : (
+                <MessageSquare className="w-6 h-6" />
+              )}
             </div>
             <div className="text-center space-y-1.5">
               <h3 className="font-display font-bold text-base text-slate-900">
                 {confirmClearCurrentOnly
                   ? 'Apagar conversa atual?'
-                  : 'A conversa anterior será apagada'}
+                  : 'Mudar de usuário no Chat Interno?'}
               </h3>
               <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
                 {confirmClearCurrentOnly ? (
@@ -1954,15 +1963,15 @@ export const SetoresUsuariosScreen: React.FC = () => {
                   </>
                 ) : (
                   <>
-                    Você possui uma conversa ativa com{' '}
+                    Você está conversando com{' '}
                     <span className="font-semibold text-slate-900">
                       {getRecipientDisplayName(internalRecipientId)}
                     </span>
-                    . Ao trocar para{' '}
+                    . Deseja mudar para{' '}
                     <span className="font-semibold text-[#6D28D9]">
                       {getRecipientDisplayName(pendingSwitchRecipientId || 'all')}
                     </span>
-                    , a conversa anterior será apagada para liberar a nova escolha.
+                    ? O histórico desta conversa continuará salvo.
                   </>
                 )}
               </p>
@@ -1981,11 +1990,15 @@ export const SetoresUsuariosScreen: React.FC = () => {
               <button
                 type="button"
                 onClick={handleConfirmSwitchAndClear}
-                className="flex-1 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs sm:text-sm font-semibold shadow-xs"
+                className={`flex-1 px-4 py-2.5 rounded-xl text-white text-xs sm:text-sm font-semibold shadow-xs ${
+                  confirmClearCurrentOnly
+                    ? 'bg-rose-600 hover:bg-rose-700'
+                    : 'bg-[#6D28D9] hover:bg-[#5B21B6]'
+                }`}
               >
                 {confirmClearCurrentOnly
                   ? 'Sim, apagar conversa'
-                  : 'Apagar e liberar troca'}
+                  : 'Sim, mudar de usuário'}
               </button>
             </div>
           </div>
