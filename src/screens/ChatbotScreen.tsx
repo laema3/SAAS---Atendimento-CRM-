@@ -9,12 +9,14 @@ import {
   Moon,
   Play,
   Plus,
+  PowerOff,
   RotateCcw,
   Save,
   Send,
   Sparkles,
   Sun,
   Trash2,
+  UserCheck,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
 import {
@@ -76,7 +78,10 @@ export const ChatbotScreen: React.FC = () => {
   const simScrollRef = useRef<HTMLDivElement | null>(null);
 
   const aiAgent: AiAgentConfig = getMergedAiAgent(draft, defaultSectorId);
-  const isAiMode = Boolean(aiAgent.enabled);
+  const isBotEnabled = draft.enabled !== false;
+  const isAiMode = Boolean(isBotEnabled && aiAgent.enabled);
+  const isMenuMode = Boolean(isBotEnabled && !aiAgent.enabled);
+  const isDisabledMode = !isBotEnabled;
 
   useEffect(() => {
     const incomingJson = JSON.stringify(activeCompany.chatbot);
@@ -123,6 +128,18 @@ export const ChatbotScreen: React.FC = () => {
     setSimAiTurns(0);
     setSimTransferredSector('');
     setSimInput('');
+    if (cfg.enabled === false) {
+      setIsBotTyping(false);
+      setSimMessages([
+        {
+          id: `sim-off-${Date.now()}`,
+          sender: 'system',
+          text: 'Atendimento automático e Agente de IA estão DESATIVADOS. Todas as mensagens entram direto na Caixa de Entrada para os atendentes humanos.',
+          time: 'Agora',
+        },
+      ]);
+      return;
+    }
     if (cfg.aiAgent?.enabled && (mode === 'dentro' || cfg.trigger === 'fora_horario')) {
       setIsBotTyping(false);
       setSimMessages([
@@ -186,24 +203,102 @@ export const ChatbotScreen: React.FC = () => {
     });
   };
 
-  const handleToggleMode = (enableAi: boolean) => {
+  const persistChatbotChange = (
+    nextDraft: ChatbotConfig,
+    auditText: string,
+    toastText: string,
+    tone: 'success' | 'info' | 'warning' = 'success'
+  ) => {
+    const normalizedDraft: ChatbotConfig = {
+      ...nextDraft,
+      aiAgent: getMergedAiAgent(nextDraft, defaultSectorId),
+    };
+    setDraft(normalizedDraft);
+    lastSyncedChatbotRef.current = JSON.stringify(normalizedDraft);
+    updateActiveCompany((comp) => ({
+      ...comp,
+      chatbot: normalizedDraft,
+    }));
+    initSimulator(normalizedDraft, simMode, true);
+    logAudit(auditText, activeCompany.name);
+    showToast(toastText, tone);
+  };
+
+  const handleToggleMasterEnabled = () => {
     if (!canManageAi) {
       showToast(
-        'Apenas administradores ou master podem ativar ou pausar o Agente de IA.',
+        'Apenas administradores ou master podem ativar ou desativar o atendimento automático e a IA.',
         'warning'
       );
       return;
     }
+    const nextEnabled = draft.enabled === false;
     const nextDraft: ChatbotConfig = {
       ...draft,
+      enabled: nextEnabled,
+      aiAgent: {
+        ...aiAgent,
+        enabled: nextEnabled ? aiAgent.enabled : false,
+      },
+    };
+    persistChatbotChange(
+      nextDraft,
+      nextEnabled
+        ? 'Ativou atendimento automático / Agente de IA'
+        : 'Desativou atendimento automático e Agente de IA',
+      nextEnabled
+        ? 'Atendimento automático reativado com sucesso!'
+        : 'Agente de IA e atendimento automático desativados. Mensagens vão direto para humanos.',
+      nextEnabled ? 'success' : 'info'
+    );
+  };
+
+  const handleSelectAttendanceMode = (mode: 'ai' | 'menu' | 'disabled') => {
+    if (!canManageAi) {
+      showToast(
+        'Apenas administradores ou master podem ativar ou desativar o Agente de IA.',
+        'warning'
+      );
+      return;
+    }
+    if (mode === 'disabled') {
+      const nextDraft: ChatbotConfig = {
+        ...draft,
+        enabled: false,
+        aiAgent: {
+          ...aiAgent,
+          enabled: false,
+        },
+      };
+      persistChatbotChange(
+        nextDraft,
+        'Desativou Agente de IA e atendimento automático (somente humanos)',
+        'Agente de IA desativado! Todas as mensagens agora entram direto para atendentes humanos.',
+        'info'
+      );
+      return;
+    }
+
+    const enableAi = mode === 'ai';
+    const nextDraft: ChatbotConfig = {
+      ...draft,
+      enabled: true,
       aiAgent: {
         ...aiAgent,
         enabled: enableAi,
       },
       trigger: enableAi && draft.trigger === 'fora_horario' ? 'sempre' : draft.trigger,
     };
-    setDraft(nextDraft);
-    initSimulator(nextDraft, simMode, true);
+    persistChatbotChange(
+      nextDraft,
+      enableAi
+        ? 'Ativou Agente de IA de primeiro atendimento'
+        : 'Alterou primeiro atendimento para Menu Numerado Tradicional (IA desativada)',
+      enableAi
+        ? 'Agente de IA ativado com sucesso!'
+        : 'Agente de IA desativado — Menu Numerado Tradicional ativo.',
+      'success'
+    );
   };
 
   const handleSave = () => {
@@ -217,13 +312,17 @@ export const ChatbotScreen: React.FC = () => {
       chatbot: normalizedDraft,
     }));
     logAudit(
-      normalizedDraft.aiAgent?.enabled
+      normalizedDraft.enabled === false
+        ? 'Salvou configuração com atendimento automático e IA desativados'
+        : normalizedDraft.aiAgent?.enabled
         ? 'Atualizou Agente de IA de primeiro atendimento e triagem por setor'
         : 'Atualizou fluxo de atendimento automático (chatbot de menu)',
       activeCompany.name
     );
     showToast(
-      normalizedDraft.aiAgent?.enabled
+      normalizedDraft.enabled === false
+        ? 'Configuração salva: atendimento automático e IA permanecem desativados.'
+        : normalizedDraft.aiAgent?.enabled
         ? 'Agente de IA de primeiro atendimento salvo e ativado!'
         : 'Fluxo de atendimento automático salvo na nuvem com sucesso!',
       'success'
@@ -503,16 +602,17 @@ export const ChatbotScreen: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={() => setDraft((prev) => ({ ...prev, enabled: prev.enabled === false ? true : false }))}
-              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${draft.enabled !== false ? 'bg-emerald-600' : 'bg-slate-300'}`}
+              onClick={handleToggleMasterEnabled}
+              disabled={!canManageAi}
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none disabled:opacity-60 disabled:cursor-not-allowed ${draft.enabled !== false ? 'bg-emerald-600' : 'bg-slate-300'}`}
             >
               <span className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${draft.enabled !== false ? 'translate-x-5' : 'translate-x-0'}`} />
             </button>
           </div>
 
-          {/* Primary Mode Selector: AI Agent vs Numbered Menu */}
+          {/* Primary Mode Selector: AI Agent vs Numbered Menu vs Disabled */}
           <div className="bg-white border border-slate-200/80 rounded-[12px] p-5">
-            <div className="flex items-center justify-between gap-2 mb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
               <div>
                 <h3 className="font-display font-bold text-sm text-slate-900">
                   Modo de primeiro atendimento
@@ -521,19 +621,46 @@ export const ChatbotScreen: React.FC = () => {
                   Defina quem recebe o cliente primeiro antes de um usuário humano assumir a conversa.
                 </p>
               </div>
-              {isAiMode && (
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-violet-100 text-violet-800 text-[11px] font-bold shrink-0">
-                  <Sparkles className="w-3.5 h-3.5" />
-                  Agente de IA ativo
-                </span>
-              )}
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {isAiMode && (
+                  <>
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-violet-100 text-violet-800 text-[11px] font-bold">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      Agente de IA ativo
+                    </span>
+                    {canManageAi && (
+                      <button
+                        type="button"
+                        onClick={() => handleSelectAttendanceMode('disabled')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold transition-colors cursor-pointer"
+                        title="Desligar o Agente de IA e enviar mensagens direto para atendentes humanos"
+                      >
+                        <PowerOff className="w-3.5 h-3.5" />
+                        Desativar Agente de IA
+                      </button>
+                    )}
+                  </>
+                )}
+                {isMenuMode && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-100 text-sky-800 text-[11px] font-bold">
+                    <ListOrdered className="w-3.5 h-3.5" />
+                    Menu Numerado ativo (IA desativada)
+                  </span>
+                )}
+                {isDisabledMode && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 text-[11px] font-bold border border-slate-200">
+                    <PowerOff className="w-3.5 h-3.5 text-rose-600" />
+                    Agente de IA desativado
+                  </span>
+                )}
+              </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               <button
                 type="button"
                 disabled={!canManageAi}
-                onClick={() => handleToggleMode(true)}
+                onClick={() => handleSelectAttendanceMode('ai')}
                 className={`text-left p-4 rounded-[12px] border-2 transition-all disabled:opacity-60 disabled:cursor-not-allowed ${
                   isAiMode
                     ? 'border-[#6D28D9] bg-violet-50/70 shadow-2xs'
@@ -567,9 +694,9 @@ export const ChatbotScreen: React.FC = () => {
               <button
                 type="button"
                 disabled={!canManageAi}
-                onClick={() => handleToggleMode(false)}
+                onClick={() => handleSelectAttendanceMode('menu')}
                 className={`text-left p-4 rounded-[12px] border-2 transition-all disabled:opacity-60 disabled:cursor-not-allowed ${
-                  !isAiMode
+                  isMenuMode
                     ? 'border-sky-600 bg-sky-50/70 shadow-2xs'
                     : 'border-slate-200 hover:border-sky-300 bg-white'
                 }`}
@@ -577,7 +704,7 @@ export const ChatbotScreen: React.FC = () => {
                 <div className="flex items-center gap-2">
                   <div
                     className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                      !isAiMode
+                      isMenuMode
                         ? 'bg-sky-600 text-white'
                         : 'bg-sky-100 text-sky-700'
                     }`}
@@ -594,7 +721,41 @@ export const ChatbotScreen: React.FC = () => {
                   </div>
                 </div>
                 <p className="text-xs text-slate-600 mt-2.5 leading-relaxed">
-                  Envia uma lista numerada clássica no WhatsApp para o cliente digitar o número do setor ou receber uma resposta automática pré-definida.
+                  Envia uma lista numerada clássica no WhatsApp para o cliente digitar o número do setor ou receber uma resposta automática pré-definida, sem usar IA.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                disabled={!canManageAi}
+                onClick={() => handleSelectAttendanceMode('disabled')}
+                className={`text-left p-4 rounded-[12px] border-2 transition-all disabled:opacity-60 disabled:cursor-not-allowed ${
+                  isDisabledMode
+                    ? 'border-rose-500 bg-rose-50/60 shadow-2xs'
+                    : 'border-slate-200 hover:border-rose-300 bg-white'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <div
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                      isDisabledMode
+                        ? 'bg-rose-600 text-white'
+                        : 'bg-rose-100 text-rose-700'
+                    }`}
+                  >
+                    <UserCheck className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-sm font-bold text-slate-900">
+                      Desativado (Somente Humano)
+                    </div>
+                    <div className="text-[11px] font-medium text-rose-700">
+                      Sem IA e sem menu automático
+                    </div>
+                  </div>
+                </div>
+                <p className="text-xs text-slate-600 mt-2.5 leading-relaxed">
+                  Desliga completamente o Agente de IA e o robô de menu. Todas as mensagens dos clientes chegam diretamente na Caixa de Entrada para os atendentes humanos.
                 </p>
               </button>
             </div>
@@ -608,7 +769,7 @@ export const ChatbotScreen: React.FC = () => {
           {/* AI Agent Configuration Card (visible when AI Mode is enabled) */}
           {isAiMode && (
             <div className="bg-white border border-violet-200 rounded-[12px] p-5 space-y-5 shadow-2xs">
-              <div className="flex items-start justify-between gap-3 border-b border-violet-100 pb-4">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-violet-100 pb-4">
                 <div className="flex items-start gap-3">
                   <div className="w-9 h-9 rounded-xl bg-violet-100 text-[#6D28D9] flex items-center justify-center shrink-0">
                     <Sparkles className="w-5 h-5" />
@@ -622,6 +783,16 @@ export const ChatbotScreen: React.FC = () => {
                     </p>
                   </div>
                 </div>
+                {canManageAi && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectAttendanceMode('disabled')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold transition-colors cursor-pointer shrink-0"
+                  >
+                    <PowerOff className="w-3.5 h-3.5" />
+                    Desativar Agente de IA
+                  </button>
+                )}
               </div>
 
               {/* Agent Identity, Tone, Max Turns, Fallback Sector */}
