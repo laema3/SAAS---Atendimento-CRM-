@@ -594,6 +594,9 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
       dailyAttendances: Array.isArray(rawComp.dailyAttendances)
         ? rawComp.dailyAttendances
         : [],
+      internalMessages: Array.isArray(rawComp.internalMessages)
+        ? rawComp.internalMessages
+        : [],
       businessHours: rawComp.businessHours || LAEMA_PRIMARY_COMPANY.businessHours,
       chatbot: rawComp.chatbot || LAEMA_PRIMARY_COMPANY.chatbot,
       settings: rawComp.settings
@@ -691,6 +694,9 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
       auditLogs: Array.isArray(rawComp.auditLogs) ? rawComp.auditLogs : [],
       dailyAttendances: Array.isArray(rawComp.dailyAttendances)
         ? rawComp.dailyAttendances
+        : [],
+      internalMessages: Array.isArray(rawComp.internalMessages)
+        ? rawComp.internalMessages
         : [],
       businessHours: rawComp.businessHours || LS_GUARATO_COMPANY.businessHours,
       chatbot: rawComp.chatbot || LS_GUARATO_COMPANY.chatbot,
@@ -1003,9 +1009,12 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
     name: isLegacyName ? LS_GUARATO_COMPANY.name : rawComp.name!,
     sectors: baseSectors,
     users: sortUsersAlphabetically(normalizedUsers),
-    contacts: baseContacts,
-    conversations: normalizedConversations,
-    pendingTransferAlert: normalizedTransferAlert,
+      contacts: baseContacts,
+      conversations: normalizedConversations,
+      internalMessages: Array.isArray(rawComp.internalMessages)
+        ? rawComp.internalMessages
+        : [],
+      pendingTransferAlert: normalizedTransferAlert,
     contactsResetEpoch: Math.max(rawComp.contactsResetEpoch || 0, 3),
     businessHours: rawComp.businessHours || LS_GUARATO_COMPANY.businessHours,
     chatbot: rawComp.chatbot || LS_GUARATO_COMPANY.chatbot,
@@ -1985,6 +1994,35 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   };
 
+  const mergeInternalMessages = (
+    msgsA: InternalChatMessage[] = [],
+    msgsB: InternalChatMessage[] = []
+  ): InternalChatMessage[] => {
+    const byId = new Map<string, InternalChatMessage>();
+    const upsert = (m: InternalChatMessage) => {
+      if (!m || !m.id) return;
+      const prev = byId.get(m.id);
+      if (!prev) {
+        byId.set(m.id, m);
+        return;
+      }
+      const mergedReads = Array.from(
+        new Set([...(prev.readByUsers || []), ...(m.readByUsers || [])])
+      );
+      byId.set(m.id, {
+        ...prev,
+        ...m,
+        read: Boolean(prev.read || m.read),
+        ...(mergedReads.length > 0 ? { readByUsers: mergedReads } : {}),
+      });
+    };
+    for (const m of msgsA) upsert(m);
+    for (const m of msgsB) upsert(m);
+    return Array.from(byId.values())
+      .sort((a, b) => (a.timestampMs || 0) - (b.timestampMs || 0) || a.id.localeCompare(b.id))
+      .slice(-300);
+  };
+
   // Compact operational fingerprint so config-only edits NEVER rewrite the large operational workspace doc
   const extractOperationalFingerprint = (comp: CompanyWorkspace): string =>
     JSON.stringify({
@@ -1998,6 +2036,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       dailyAttendances: comp.dailyAttendances,
       pendingTransferAlert: comp.pendingTransferAlert,
       contactsResetEpoch: comp.contactsResetEpoch,
+      internalMessages: comp.internalMessages || [],
     });
 
   // Guarantee operational workspace JSON stays within budget (20MB for PostgreSQL/Server, 850KB for Firestore fallback)
@@ -2214,11 +2253,25 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const localContacts = Array.isArray(localRaw.contacts) ? localRaw.contacts : [];
     const localConvs = Array.isArray(localRaw.conversations) ? localRaw.conversations : [];
-    if (localContacts.length === 0 && localConvs.length === 0) {
+    const localInternalMsgs = Array.isArray(localRaw.internalMessages)
+      ? localRaw.internalMessages
+      : [];
+    if (localContacts.length === 0 && localConvs.length === 0 && localInternalMsgs.length === 0) {
       return { workspace: serverWs, restoredFromLocal: false };
     }
 
     let restoredFromLocal = false;
+
+    const serverInternalIds = new Set(
+      (serverWs.internalMessages || []).map((m) => m.id)
+    );
+    if (localInternalMsgs.some((m) => m && m.id && !serverInternalIds.has(m.id))) {
+      restoredFromLocal = true;
+    }
+    const mergedInternalMessages = mergeInternalMessages(
+      localInternalMsgs,
+      serverWs.internalMessages || []
+    );
 
     const contactMap = new Map<string, Contact>();
     for (const c of serverWs.contacts || []) {
@@ -2325,6 +2378,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ...serverWs,
         contacts: mergedContacts,
         conversations: mergedConversations,
+        internalMessages: mergedInternalMessages,
         followups: mergedFollowups,
         deals: mergedDeals,
         invoices: mergedInvoices,
@@ -2515,6 +2569,58 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ? extractCompanyConfig(prev)
         : {};
 
+      const remoteInternalMsgs = Array.isArray(remoteCompany.internalMessages)
+        ? remoteCompany.internalMessages
+        : [];
+      const localInternalMsgs = Array.isArray(prev.internalMessages)
+        ? prev.internalMessages
+        : [];
+      const finalInternalMessages = isAuthoritativeReset
+        ? remoteInternalMsgs
+        : mergeInternalMessages(localInternalMsgs, remoteInternalMsgs);
+
+      const currentUid = activeUserRef.current?.id;
+      if (!isInitialLoad && currentUid) {
+        const localIds = new Set(localInternalMsgs.map((m) => m.id));
+        const newlyReceivedForMe = finalInternalMessages.filter((m) => {
+          if (localIds.has(m.id)) return false;
+          if (seenInternalMsgIdsRef.current.has(m.id)) return false;
+          if (m.senderId === currentUid) return false;
+          const isForMe =
+            !m.recipientId || m.recipientId === 'all' || m.recipientId === currentUid;
+          if (!isForMe) return false;
+          const isReadByMe = Array.isArray(m.readByUsers)
+            ? m.readByUsers.includes(currentUid)
+            : Boolean(m.recipientId && m.recipientId !== 'all' && m.read);
+          return !isReadByMe;
+        });
+
+        if (newlyReceivedForMe.length > 0) {
+          for (const incomingInternal of newlyReceivedForMe) {
+            seenInternalMsgIdsRef.current.add(incomingInternal.id);
+          }
+          const latestMsg = newlyReceivedForMe[newlyReceivedForMe.length - 1];
+          const isPrivate = latestMsg.recipientId && latestMsg.recipientId !== 'all';
+          window.setTimeout(() => {
+            playNotificationChime();
+            addNotification({
+              type: 'mensagem',
+              title: isPrivate
+                ? `Mensagem privada de ${latestMsg.senderName}`
+                : `Nova mensagem interna de ${latestMsg.senderName}`,
+              description: latestMsg.text.slice(0, 90),
+              time: latestMsg.timestamp || formatCurrentTime(),
+              targetSection: 'setores',
+              targetId: latestMsg.id,
+            });
+          }, 0);
+        }
+      } else {
+        for (const m of finalInternalMessages) {
+          seenInternalMsgIdsRef.current.add(m.id);
+        }
+      }
+
       const nextWorkspace = upgradeToLSGuaratoWorkspace({
         ...remoteCompany,
         ...configOverlay,
@@ -2528,6 +2634,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : localUsers,
         contacts: finalContacts,
         conversations: finalConversations,
+        internalMessages: finalInternalMessages,
         appointments: Array.isArray(remoteCompany.appointments)
           ? remoteCompany.appointments
           : prev.appointments || [],
@@ -2853,7 +2960,6 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       lastRemoteUpdatedAtRef.current = nowTs;
-      lastAppliedServerTsRef.current = nowTs;
       if (configChanged) {
         lastSavedConfigJsonRef.current = nextConfigJson;
         lastAppliedConfigTsRef.current = nowTs;
@@ -2881,6 +2987,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       })
         .then((r) => (r.ok ? r.json() : null))
         .then((res) => {
+          if (typeof res?.updatedAt === 'number' && res.updatedAt > 0) {
+            lastAppliedServerTsRef.current = Math.max(
+              lastAppliedServerTsRef.current,
+              res.updatedAt
+            );
+          }
           if (res?.storageEngine === 'postgres') {
             postgresBackendActiveRef.current = true;
             setCloudSyncStatus('synced');
@@ -3129,6 +3241,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const lastIncomingTsRef = useRef<number>(0);
   const lastMetaIncomingTsRef = useRef<number>(Date.now());
   const seenIncomingIdsRef = useRef<Set<string>>(new Set());
+  const seenInternalMsgIdsRef = useRef<Set<string>>(new Set());
   const seenMetaIdsRef = useRef<Set<string>>(new Set());
   const seenFollowUpEventsRef = useRef<Set<string>>(new Set());
   const autoReplyCooldownRef = useRef<Map<string, number>>(new Map());
@@ -5680,10 +5793,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         .then((r) => (r.ok ? r.json() : null))
         .catch(() => null);
 
+      const serverUpdatedTs =
+        typeof serverRes?.updatedAt === 'number' && serverRes.updatedAt > 0
+          ? serverRes.updatedAt
+          : lastAppliedServerTsRef.current;
       lastRemoteUpdatedAtRef.current = nowTs;
       lastAppliedConfigTsRef.current = nowTs;
       lastAppliedFirestoreTsRef.current = nowTs;
-      lastAppliedServerTsRef.current = nowTs;
+      lastAppliedServerTsRef.current = serverUpdatedTs;
       lastSavedConfigJsonRef.current = nextConfigJson;
       lastSavedOperationalJsonRef.current = nextOperationalJson;
       hasRemoteConfigDocRef.current = true;
@@ -6394,17 +6511,21 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (text: string, recipientId?: string, recipientName?: string) => {
       const trimmed = text.trim();
       if (!trimmed) return;
+      const nowMs = Date.now();
       const msg: InternalChatMessage = {
-        id: `imsg-${Date.now()}`,
+        id: `imsg-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
         senderId: activeUser.id,
         senderName: activeUser.name,
         recipientId: recipientId || 'all',
         recipientName: recipientName || 'Equipe',
         text: trimmed,
         timestamp: formatCurrentTime(),
-        timestampMs: Date.now(),
+        timestampMs: nowMs,
         read: false,
+        readByUsers: [activeUser.id],
       };
+      seenInternalMsgIdsRef.current.add(msg.id);
+      lastLocalMutationAtRef.current = nowMs;
       hasPendingLocalWorkspaceEditRef.current = true;
       isApplyingRemoteRef.current = false;
       setActiveCompany((comp) => ({
@@ -6416,20 +6537,38 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const markInternalMessagesAsRead = useCallback(() => {
+    const currentMsgs = activeCompanyRef.current.internalMessages || [];
+    const hasUnreadForMe = currentMsgs.some((m) => {
+      if (m.senderId === activeUser.id) return false;
+      const isForMe =
+        !m.recipientId || m.recipientId === 'all' || m.recipientId === activeUser.id;
+      if (!isForMe) return false;
+      const isReadByMe = Array.isArray(m.readByUsers)
+        ? m.readByUsers.includes(activeUser.id)
+        : Boolean(m.recipientId && m.recipientId !== 'all' && m.read);
+      return !isReadByMe;
+    });
+    if (!hasUnreadForMe) return;
+
+    lastLocalMutationAtRef.current = Date.now();
     hasPendingLocalWorkspaceEditRef.current = true;
     isApplyingRemoteRef.current = false;
     setActiveCompany((comp) => {
       let updated = false;
       const nextMsgs = (comp.internalMessages || []).map((m) => {
         if (m.senderId === activeUser.id) return m;
-        const isForMe = !m.recipientId || m.recipientId === 'all' || m.recipientId === activeUser.id;
+        const isForMe =
+          !m.recipientId || m.recipientId === 'all' || m.recipientId === activeUser.id;
         if (!isForMe) return m;
-        const readList = m.readByUsers || [];
-        if (!readList.includes(activeUser.id)) {
+        const readList = Array.isArray(m.readByUsers) ? m.readByUsers : [];
+        const isReadByMe = Array.isArray(m.readByUsers)
+          ? readList.includes(activeUser.id)
+          : Boolean(m.recipientId && m.recipientId !== 'all' && m.read);
+        if (!isReadByMe) {
           updated = true;
           return {
             ...m,
-            readByUsers: [...readList, activeUser.id],
+            readByUsers: Array.from(new Set([...readList, activeUser.id])),
             read: true,
           };
         }

@@ -343,18 +343,24 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [visibleNavItems, activeSection, setActiveSection]);
 
+  const unreadInternalCount = useMemo(() => {
+    return (activeCompany.internalMessages || []).filter((m) => {
+      if (m.senderId === activeUser.id) return false;
+      const isForMe =
+        !m.recipientId || m.recipientId === 'all' || m.recipientId === activeUser.id;
+      if (!isForMe) return false;
+      const isReadByMe = Array.isArray(m.readByUsers)
+        ? m.readByUsers.includes(activeUser.id)
+        : Boolean(m.recipientId && m.recipientId !== 'all' && m.read);
+      return !isReadByMe;
+    }).length;
+  }, [activeCompany.internalMessages, activeUser.id]);
+
   const getBadgeCount = (id: SectionId): number => {
     if (id === 'caixa') return unreadInboxCount;
     if (id === 'followups') return pendingFollowupsCount;
     if (id === 'cobrancas') return overdueInvoicesCount;
-    if (id === 'setores') {
-      return (activeCompany.internalMessages || []).filter((m) => {
-        if (m.senderId === activeUser.id) return false;
-        const isForMe = !m.recipientId || m.recipientId === 'all' || m.recipientId === activeUser.id;
-        const readList = m.readByUsers || [];
-        return isForMe && !readList.includes(activeUser.id);
-      }).length;
-    }
+    if (id === 'setores') return unreadInternalCount;
     return 0;
   };
 
@@ -728,10 +734,15 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-2 rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+              className="lg:hidden relative p-2 rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
               aria-label="Abrir menu"
             >
               <Menu className="w-4 h-4" />
+              {unreadInternalCount > 0 && (
+                <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums animate-pulse ring-2 ring-red-300 shadow-xs">
+                  {unreadInternalCount}
+                </span>
+              )}
             </button>
 
             {/* Horizontal Green Accent Bar from Screenshot */}

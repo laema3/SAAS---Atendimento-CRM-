@@ -279,10 +279,10 @@ export const isSectionAllowedForUser = (
   if (user.role === 'master') {
     return true;
   }
+  if (sectionId === 'setores') return true;
   if (user.allowedSections && Array.isArray(user.allowedSections)) {
     return user.allowedSections.includes(sectionId);
   }
-  if (sectionId === 'setores') return true;
   if (user.role === 'administrativo') {
     return DEFAULT_ADMIN_SECTIONS.includes(sectionId);
   }

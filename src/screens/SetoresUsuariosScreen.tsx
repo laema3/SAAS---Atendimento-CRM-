@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -53,15 +53,37 @@ export const SetoresUsuariosScreen: React.FC = () => {
     markInternalMessagesAsRead,
   } = useCrm();
 
-  const [screenTab, setScreenTab] = useState<'setores_usuarios' | 'monitor_chat'>('setores_usuarios');
+  const unreadInternalCount = useMemo(() => {
+    return (activeCompany.internalMessages || []).filter((m) => {
+      if (m.senderId === activeUser.id) return false;
+      const isForMe =
+        !m.recipientId || m.recipientId === 'all' || m.recipientId === activeUser.id;
+      if (!isForMe) return false;
+      const isReadByMe = Array.isArray(m.readByUsers)
+        ? m.readByUsers.includes(activeUser.id)
+        : Boolean(m.recipientId && m.recipientId !== 'all' && m.read);
+      return !isReadByMe;
+    }).length;
+  }, [activeCompany.internalMessages, activeUser.id]);
+
+  const [screenTab, setScreenTab] = useState<'setores_usuarios' | 'monitor_chat'>(() =>
+    unreadInternalCount > 0 ? 'monitor_chat' : 'setores_usuarios'
+  );
   const [internalText, setInternalText] = useState('');
   const [internalRecipientId, setInternalRecipientId] = useState<string>('all');
+  const chatEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (screenTab === 'monitor_chat') {
       markInternalMessagesAsRead();
     }
   }, [screenTab, markInternalMessagesAsRead, activeCompany.internalMessages]);
+
+  useEffect(() => {
+    if (screenTab === 'monitor_chat') {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [screenTab, activeCompany.internalMessages?.length]);
 
   const isAdminOrMaster =
     activeUser.role === 'master' || activeUser.role === 'administrativo';
@@ -603,6 +625,11 @@ export const SetoresUsuariosScreen: React.FC = () => {
         >
           <Activity className="w-4 h-4" />
           <span>Monitor em Tempo Real & Chat Interno</span>
+          {unreadInternalCount > 0 && (
+            <span className="tabular-nums text-xs font-bold px-2 py-0.5 rounded-full text-white bg-red-600 animate-pulse ring-2 ring-red-300 leading-none">
+              {unreadInternalCount}
+            </span>
+          )}
         </button>
       </div>
 
@@ -750,40 +777,62 @@ export const SetoresUsuariosScreen: React.FC = () => {
                   );
                 }
 
-                return visibleMsgs.map((m) => {
-                  const isMe = m.senderId === activeUser.id;
-                  const isPrivate = m.recipientId && m.recipientId !== 'all';
-                  const recipientObj = isPrivate ? activeCompany.users.find(u => u.id === m.recipientId) : null;
-                  return (
-                    <div
-                      key={m.id}
-                      className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
-                    >
-                      <div className="flex items-center gap-1.5 mb-1 px-1">
-                        <span className="text-[11px] font-bold text-slate-700">
-                          {m.senderName}
-                        </span>
-                        {isPrivate && (
-                          <span className="px-2 py-0.5 rounded bg-purple-100 text-[#6D28D9] text-[10px] font-semibold">
-                            🔒 Privado para {m.recipientId === activeUser.id ? 'você' : recipientObj?.name || m.recipientName || 'Colega'}
-                          </span>
-                        )}
-                        <span className="text-[10px] text-slate-400 tabular-nums">
-                          {m.timestamp}
-                        </span>
-                      </div>
-                      <div
-                        className={`max-w-[85%] sm:max-w-[70%] rounded-2xl px-4 py-2.5 text-xs sm:text-sm shadow-2xs ${
-                          isMe
-                            ? 'bg-[#6D28D9] text-white rounded-tr-xs'
-                            : 'bg-white text-slate-800 border border-slate-200/80 rounded-tl-xs'
-                        }`}
-                      >
-                        {m.text}
-                      </div>
-                    </div>
-                  );
-                });
+                return (
+                  <>
+                    {visibleMsgs.map((m) => {
+                      const isMe = m.senderId === activeUser.id;
+                      const isPrivate = m.recipientId && m.recipientId !== 'all';
+                      const recipientObj = isPrivate
+                        ? activeCompany.users.find((u) => u.id === m.recipientId)
+                        : null;
+                      return (
+                        <div
+                          key={m.id}
+                          className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5 mb-1 px-1">
+                            <span className="text-[11px] font-bold text-slate-700">
+                              {m.senderName}
+                            </span>
+                            {isPrivate && (
+                              <span className="px-2 py-0.5 rounded bg-purple-100 text-[#6D28D9] text-[10px] font-semibold">
+                                🔒 Privado para{' '}
+                                {m.recipientId === activeUser.id
+                                  ? 'você'
+                                  : recipientObj?.name || m.recipientName || 'Colega'}
+                              </span>
+                            )}
+                            {!isMe && m.senderId && (
+                              <button
+                                type="button"
+                                onClick={() => setInternalRecipientId(m.senderId)}
+                                className="px-1.5 py-0.5 rounded bg-slate-200/70 hover:bg-purple-100 text-slate-600 hover:text-[#6D28D9] text-[10px] font-semibold transition-colors"
+                                title={`Responder no privado para ${m.senderName}`}
+                              >
+                                Responder no privado
+                              </button>
+                            )}
+                            <span className="text-[10px] text-slate-400 tabular-nums">
+                              {m.timestamp}
+                            </span>
+                          </div>
+                          <div
+                            className={`max-w-[85%] sm:max-w-[70%] rounded-2xl px-4 py-2.5 text-xs sm:text-sm shadow-2xs ${
+                              isMe
+                                ? 'bg-[#6D28D9] text-white rounded-tr-xs'
+                                : isPrivate && m.recipientId === activeUser.id
+                                ? 'bg-purple-50 text-slate-900 border border-purple-200 rounded-tl-xs'
+                                : 'bg-white text-slate-800 border border-slate-200/80 rounded-tl-xs'
+                            }`}
+                          >
+                            {m.text}
+                          </div>
+                        </div>
+                      );
+                    })}
+                    <div ref={chatEndRef} />
+                  </>
+                );
               })()}
             </div>
 

@@ -565,8 +565,6 @@ export async function saveCompanyWorkspaceRecord(
   if (hasPostgresConfig() && !isPostgresReady()) {
     await initPostgresStore();
   }
-  const updatedAt = typeof body.updatedAt === 'number' ? body.updatedAt : Date.now();
-
   let existingDisk: {
     workspace?: Record<string, unknown> | null;
     config?: Record<string, unknown> | null;
@@ -579,9 +577,18 @@ export async function saveCompanyWorkspaceRecord(
     } catch {}
   }
 
-  // Collect existing server-side users with passwordSyncRev so stale browser tabs/caches
-  // can never overwrite a higher-revision password (including LAEMA master password reset).
+  const prevCached = workspaceTimestampCache.get(paths.companyId);
+  const updatedAt = Math.max(
+    Date.now(),
+    (prevCached?.updatedAt || 0) + 1,
+    (existingDisk.updatedAt || 0) + 1
+  );
+
+  // Collect existing server-side users with passwordSyncRev AND existing internalMessages
+  // so stale browser tabs/caches can never overwrite passwords or drop concurrent internal chat messages.
   const existingUsersByKey = new Map<string, { password?: string; passwordSyncRev: number }>();
+  const existingInternalMsgs: Record<string, unknown>[] = [];
+  let maxExistingResetEpoch = Number(existingDisk.workspace?.contactsResetEpoch) || 0;
   const registerExistingUsers = (src: unknown) => {
     if (!Array.isArray(src)) return;
     for (const entry of src) {
@@ -602,8 +609,17 @@ export async function saveCompanyWorkspaceRecord(
       }
     }
   };
+  const collectInternalMsgs = (src: unknown) => {
+    if (!Array.isArray(src)) return;
+    for (const item of src) {
+      if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).id === 'string') {
+        existingInternalMsgs.push(item as Record<string, unknown>);
+      }
+    }
+  };
   registerExistingUsers(existingDisk.config?.users);
   registerExistingUsers(existingDisk.workspace?.users);
+  collectInternalMsgs(existingDisk.workspace?.internalMessages);
   if (isPostgresReady()) {
     const [pgWs, pgCfg] = await Promise.all([
       pgGetRecord<Record<string, unknown>>(paths.pgWorkspaceKey),
@@ -611,7 +627,53 @@ export async function saveCompanyWorkspaceRecord(
     ]);
     registerExistingUsers(pgCfg?.payload?.users);
     registerExistingUsers(pgWs?.payload?.users);
+    collectInternalMsgs(pgWs?.payload?.internalMessages);
+    const pgEpoch = Number(pgWs?.payload?.contactsResetEpoch) || 0;
+    if (pgEpoch > maxExistingResetEpoch) maxExistingResetEpoch = pgEpoch;
   }
+
+  const mergeServerInternalMessages = (
+    incomingWorkspace: Record<string, unknown>
+  ): Record<string, unknown> => {
+    const incomingEpoch = Number(incomingWorkspace.contactsResetEpoch) || 0;
+    if (incomingEpoch > maxExistingResetEpoch) {
+      return incomingWorkspace;
+    }
+    const incomingMsgs = Array.isArray(incomingWorkspace.internalMessages)
+      ? (incomingWorkspace.internalMessages as Record<string, unknown>[])
+      : [];
+    const byId = new Map<string, Record<string, unknown>>();
+    const upsertMsg = (m: Record<string, unknown>) => {
+      if (!m || typeof m !== 'object' || typeof m.id !== 'string' || !m.id) return;
+      const prev = byId.get(m.id);
+      if (!prev) {
+        byId.set(m.id, m);
+        return;
+      }
+      const prevReads = Array.isArray(prev.readByUsers)
+        ? (prev.readByUsers as string[])
+        : [];
+      const currReads = Array.isArray(m.readByUsers)
+        ? (m.readByUsers as string[])
+        : [];
+      const mergedReads = Array.from(new Set([...prevReads, ...currReads]));
+      byId.set(m.id, {
+        ...prev,
+        ...m,
+        read: Boolean(prev.read || m.read),
+        ...(mergedReads.length > 0 ? { readByUsers: mergedReads } : {}),
+      });
+    };
+    for (const m of existingInternalMsgs) upsertMsg(m);
+    for (const m of incomingMsgs) upsertMsg(m);
+    const mergedList = Array.from(byId.values())
+      .sort((a, b) => (Number(a.timestampMs) || 0) - (Number(b.timestampMs) || 0))
+      .slice(-300);
+    return {
+      ...incomingWorkspace,
+      internalMessages: mergedList,
+    };
+  };
 
   const protectUserPasswords = (
     obj: Record<string, unknown> | undefined
@@ -659,12 +721,14 @@ export async function saveCompanyWorkspaceRecord(
     body.config && typeof body.config === 'object'
       ? protectUserPasswords({ ...body.config })
       : undefined;
-  const normalizedWorkspace =
+  const normalizedWorkspaceRaw =
     body.workspace && typeof body.workspace === 'object'
       ? protectUserPasswords({ ...body.workspace, id: paths.companyId })
       : undefined;
+  const normalizedWorkspace = normalizedWorkspaceRaw
+    ? mergeServerInternalMessages(normalizedWorkspaceRaw)
+    : undefined;
 
-  const prevCached = workspaceTimestampCache.get(paths.companyId);
   workspaceTimestampCache.set(paths.companyId, {
     updatedAt,
     configUpdatedAt: normalizedConfig ? updatedAt : prevCached?.configUpdatedAt || updatedAt,
