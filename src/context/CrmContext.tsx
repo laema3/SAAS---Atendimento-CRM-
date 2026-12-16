@@ -374,7 +374,10 @@ interface CrmContextValue {
   openConfigTab: (tabId: string) => void;
   clearConfigInitialTab: () => void;
   setActiveUserId: (userId: string) => void;
-  updateActiveCompany: (updater: (company: CompanyWorkspace) => CompanyWorkspace) => void;
+  updateActiveCompany: (
+    updater: (company: CompanyWorkspace) => CompanyWorkspace,
+    options?: { immediate?: boolean }
+  ) => void;
   isAuthenticated: boolean;
   login: (emailOrName: string, pass: string) => boolean;
   logout: () => void;
@@ -942,11 +945,13 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
   });
 
   const validUserIds = new Set(normalizedUsers.map((u) => u.id));
-  const normalizeUserId = (uid?: string): string => {
+  const normalizeUserId = (uid?: string, preserveUnknown = false): string => {
     if (!uid || LEGACY_TEST_USER_IDS.has(uid)) return '';
     if (OLD_USER_ID_TO_CANONICAL[uid]) return OLD_USER_ID_TO_CANONICAL[uid];
     if (validUserIds.has(uid)) return uid;
-    return '';
+    // Preserve valid cross-company linked users (e.g. LAEMA master/admin operating LS Guarato)
+    // when they have actively claimed or been assigned a conversation.
+    return preserveUnknown ? uid : '';
   };
 
   // 3. Normalize contacts first so we can match conversations by phone number
@@ -1013,7 +1018,14 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
     const hadLegacyAssignee = Boolean(
       conv.assigneeId && LEGACY_TEST_USER_IDS.has(conv.assigneeId)
     );
-    const normAssignee = normalizeUserId(conv.assigneeId);
+    const isLegitimatelyLocked =
+      Boolean(conv.claimedByAssignee) ||
+      (conv.transfersCount || 0) > 0 ||
+      conv.aiTriageStatus === 'assumido_humano';
+    const normAssignee = normalizeUserId(
+      conv.assigneeId,
+      isLegitimatelyLocked || conv.status === 'finalizada'
+    );
     const assignedUser = normalizedUsers.find((u) => u.id === normAssignee);
     let normSector = normalizeSectorId(conv.sectorId || 'sec-comercial');
     if (
@@ -1024,11 +1036,6 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
     ) {
       normSector = assignedUser.sectorIds[0];
     }
-
-    const isLegitimatelyLocked =
-      Boolean(conv.claimedByAssignee) ||
-      (conv.transfersCount || 0) > 0 ||
-      conv.aiTriageStatus === 'assumido_humano';
 
     return {
       ...conv,
@@ -2188,6 +2195,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const hasRemoteConfigDocRef = useRef<boolean>(initial.configUpdatedAt > 0);
   const hasPendingLocalConfigEditRef = useRef<boolean>(false);
   const hasPendingLocalWorkspaceEditRef = useRef<boolean>(false);
+  const immediatePushRequestedRef = useRef<boolean>(false);
+  const firstPendingWorkspaceEditAtRef = useRef<number>(0);
   const isApplyingRemoteRef = useRef<boolean>(false);
   const lastRemoteUpdatedAtRef = useRef<number>(
     Math.max(initial.configUpdatedAt, initial.workspaceUpdatedAt)
@@ -2916,6 +2925,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       let finalContacts: Contact[];
       let finalConversations: Conversation[];
+      let anyLocalOperationalPreserved = false;
 
       if (isAuthoritativeReset) {
         // Server bumped contactsResetEpoch (e.g. tenant isolation reset): replace local cache authoritatively
@@ -2969,6 +2979,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               }
               msgIndexById.set(m.id, mergedMsgs.length);
               mergedMsgs.push(m);
+            }
+            if (mergedMsgs.length > (rc.messages || []).length) {
+              anyLocalOperationalPreserved = true;
             }
             mergedMsgs.sort((a, b) => {
               const ta = a.timestampMs || parseMessageTimestampMs(a.timestamp, a.id);
@@ -3038,8 +3051,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               const remoteClaimTs = getConvClaimTs(rc);
               const localReleaseTs = getConvReleaseTs(lc);
               const remoteReleaseTs = getConvReleaseTs(rc);
+              const localClaimIsFresh =
+                localClaimed &&
+                localClaimTs > 0 &&
+                Date.now() - localClaimTs < 30_000;
               if (localClaimed && !remoteClaimed) {
-                if (remoteReleaseTs > localClaimTs && remoteReleaseTs > 0) {
+                if (
+                  !localClaimIsFresh &&
+                  remoteReleaseTs > localClaimTs &&
+                  remoteReleaseTs > 0
+                ) {
                   baseConv = rc;
                 } else {
                   baseConv = lc;
@@ -3062,7 +3083,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               }
             }
             if (preservedLocalClaim) {
+              anyLocalOperationalPreserved = true;
               hasPendingLocalWorkspaceEditRef.current = true;
+              immediatePushRequestedRef.current = true;
             }
             const closedByLifecycle = isConversationLatestLifecycleClosed(mergedMsgs);
             const closedSource =
@@ -3097,6 +3120,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 : {
                     ...lc,
                     ...baseConv,
+                    status:
+                      baseConv.status === 'finalizada' && !closedByLifecycle
+                        ? 'aberta'
+                        : baseConv.status,
                     messages: mergedMsgs,
                     lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
                     lastMessageTime:
@@ -3287,8 +3314,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!preserveAuthoritativeConfig) {
         lastSavedConfigJsonRef.current = JSON.stringify(extractCompanyConfig(nextWorkspace));
       }
-      lastSavedOperationalJsonRef.current = extractOperationalFingerprint(nextWorkspace);
-      isApplyingRemoteRef.current = true;
+      if (anyLocalOperationalPreserved) {
+        // Keep the push pipeline armed so preserved local claims/messages propagate back to the server immediately
+        hasPendingLocalWorkspaceEditRef.current = true;
+        isApplyingRemoteRef.current = false;
+      } else {
+        lastSavedOperationalJsonRef.current = extractOperationalFingerprint(nextWorkspace);
+        isApplyingRemoteRef.current = true;
+      }
       return nextWorkspace;
     });
     setCloudSyncStatus('synced');
@@ -3598,8 +3631,20 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const shouldPushConfig = hasPendingLocalConfigEditRef.current;
     const shouldPushWorkspace = hasPendingLocalWorkspaceEditRef.current;
 
+    if (firstPendingWorkspaceEditAtRef.current === 0) {
+      firstPendingWorkspaceEditAtRef.current = Date.now();
+    }
+    const elapsedSinceFirstEdit = Date.now() - firstPendingWorkspaceEditAtRef.current;
+    const delayMs = immediatePushRequestedRef.current
+      ? 80
+      : elapsedSinceFirstEdit >= 1200
+      ? 80
+      : Math.max(120, 1200 - elapsedSinceFirstEdit);
+
     const timer = setTimeout(() => {
       const nowTs = Date.now();
+      immediatePushRequestedRef.current = false;
+      firstPendingWorkspaceEditAtRef.current = 0;
       const configObj = extractCompanyConfig(activeCompany);
       const nextConfigJson = JSON.stringify(configObj);
       const nextOperationalJson = extractOperationalFingerprint(activeCompany);
@@ -3726,7 +3771,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           .then(() => setCloudSyncStatus('synced'))
           .catch((err) => handleQuotaOrWriteError(err, 'workspace'));
       }
-    }, 1200);
+    }, delayMs);
 
     return () => clearTimeout(timer);
   }, [activeCompany]);
@@ -6709,11 +6754,15 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateActiveCompany = (
-    updater: (company: CompanyWorkspace) => CompanyWorkspace
+    updater: (company: CompanyWorkspace) => CompanyWorkspace,
+    options?: { immediate?: boolean }
   ) => {
     lastLocalMutationAtRef.current = Date.now();
     hasPendingLocalConfigEditRef.current = true;
     hasPendingLocalWorkspaceEditRef.current = true;
+    if (options?.immediate) {
+      immediatePushRequestedRef.current = true;
+    }
     isApplyingRemoteRef.current = false;
     setActiveCompany((prev) => updater(prev));
   };

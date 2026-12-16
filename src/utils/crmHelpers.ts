@@ -1042,8 +1042,24 @@ export function isReopenLifecycleMessage(m: {
   return false;
 }
 
+export function isClaimLifecycleMessage(m: {
+  id?: string;
+  sender?: string;
+  text?: string;
+}): boolean {
+  const mid = m.id || '';
+  const mtxt = m.text || '';
+  if (mid.startsWith('sys-claim-') || mid.startsWith('msg-claim-')) {
+    return true;
+  }
+  if (m.sender === 'system' && mtxt.startsWith('Atendimento assumido por ')) {
+    return true;
+  }
+  return false;
+}
+
 export function isConversationLatestLifecycleClosed(
-  messages: Array<{ id?: string; sender?: string; text?: string }>
+  messages: Array<{ id?: string; sender?: string; senderName?: string; text?: string }>
 ): boolean {
   for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
     const m = messages[idx];
@@ -1051,10 +1067,13 @@ export function isConversationLatestLifecycleClosed(
     if (isClosingLifecycleMessage(m)) {
       return true;
     }
-    if (isReopenLifecycleMessage(m)) {
+    if (isReopenLifecycleMessage(m) || isClaimLifecycleMessage(m)) {
       return false;
     }
     if (m.sender === 'client') {
+      return false;
+    }
+    if (m.sender === 'agent' && isHumanAttendantMessage(m)) {
       return false;
     }
   }

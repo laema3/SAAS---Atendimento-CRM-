@@ -822,6 +822,309 @@ export async function saveCompanyWorkspaceRecord(
     return { ...obj, users: nextUsers };
   };
 
+  const mergeServerContactsAndConversations = (
+    incomingWorkspace: Record<string, unknown>
+  ): Record<string, unknown> => {
+    const incomingEpoch = Number(incomingWorkspace.contactsResetEpoch) || 0;
+    if (incomingEpoch > maxExistingResetEpoch) {
+      return incomingWorkspace;
+    }
+    const existingWs = existingRec.workspace;
+    if (!existingWs || typeof existingWs !== 'object') {
+      return incomingWorkspace;
+    }
+
+    // 1. Merge contacts (union by id; incoming wins for fields of existing contacts, never drop server contacts)
+    const existingContacts = Array.isArray(existingWs.contacts)
+      ? (existingWs.contacts as Record<string, unknown>[])
+      : [];
+    const incomingContacts = Array.isArray(incomingWorkspace.contacts)
+      ? (incomingWorkspace.contacts as Record<string, unknown>[])
+      : [];
+    const contactById = new Map<string, Record<string, unknown>>();
+    for (const c of existingContacts) {
+      if (c && typeof c === 'object' && typeof c.id === 'string' && c.id) {
+        contactById.set(c.id, c);
+      }
+    }
+    for (const c of incomingContacts) {
+      if (c && typeof c === 'object' && typeof c.id === 'string' && c.id) {
+        const prev = contactById.get(c.id);
+        contactById.set(c.id, prev ? { ...prev, ...c } : c);
+      }
+    }
+
+    // 2. Merge conversations & messages (union by id, never lose active human claims or concurrent messages)
+    const existingConvs = Array.isArray(existingWs.conversations)
+      ? (existingWs.conversations as Record<string, unknown>[])
+      : [];
+    const incomingConvs = Array.isArray(incomingWorkspace.conversations)
+      ? (incomingWorkspace.conversations as Record<string, unknown>[])
+      : [];
+
+    const extractMsgTs = (m: Record<string, unknown>): number => {
+      if (typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000) {
+        return m.timestampMs;
+      }
+      const id = typeof m.id === 'string' ? m.id : '';
+      const match = id.match(/(?:msg|sys|m|wa|claim|close|reopen)[^\d]*(\d{13})/);
+      if (match) {
+        const parsed = Number(match[1]);
+        if (parsed > 946_684_800_000) return parsed;
+      }
+      return 0;
+    };
+
+    const isServerClosingMsg = (m: Record<string, unknown>): boolean => {
+      const mid = typeof m.id === 'string' ? m.id : '';
+      const mtxt = typeof m.text === 'string' ? m.text : '';
+      if (
+        mid.startsWith('sys-autoclose-') ||
+        mid.startsWith('msg-autoclose-') ||
+        mid.startsWith('msg-close-') ||
+        mid.startsWith('sys-close-')
+      ) {
+        return true;
+      }
+      return (
+        m.sender === 'system' &&
+        (mtxt.startsWith('Atendimento finalizado') || mtxt.startsWith('Atendimento fechado'))
+      );
+    };
+
+    const isServerReopenOrClaimMsg = (m: Record<string, unknown>): boolean => {
+      const mid = typeof m.id === 'string' ? m.id : '';
+      const mtxt = typeof m.text === 'string' ? m.text : '';
+      if (
+        mid.startsWith('sys-reopen-') ||
+        mid.startsWith('sys-claim-') ||
+        mid.startsWith('msg-claim-')
+      ) {
+        return true;
+      }
+      return (
+        m.sender === 'system' &&
+        (mtxt.startsWith('Conversa reaberta') || mtxt.startsWith('Atendimento assumido por '))
+      );
+    };
+
+    const getClaimTs = (conv: Record<string, unknown>): number => {
+      let latest =
+        typeof conv.claimedAt === 'number' && conv.claimedAt > 0 ? conv.claimedAt : 0;
+      const msgs = Array.isArray(conv.messages)
+        ? (conv.messages as Record<string, unknown>[])
+        : [];
+      for (let i = msgs.length - 1; i >= 0; i -= 1) {
+        const m = msgs[i];
+        if (!m || typeof m !== 'object') continue;
+        const mid = typeof m.id === 'string' ? m.id : '';
+        const txt = typeof m.text === 'string' ? m.text : '';
+        if (
+          mid.startsWith('sys-claim-') ||
+          (m.sender === 'system' && txt.startsWith('Atendimento assumido por '))
+        ) {
+          const ts = extractMsgTs(m);
+          if (ts > latest) latest = ts;
+          break;
+        }
+      }
+      return latest;
+    };
+
+    const getReleaseTs = (conv: Record<string, unknown>): number => {
+      let latest =
+        typeof conv.claimReleasedAt === 'number' && conv.claimReleasedAt > 0
+          ? conv.claimReleasedAt
+          : 0;
+      const msgs = Array.isArray(conv.messages)
+        ? (conv.messages as Record<string, unknown>[])
+        : [];
+      for (let i = msgs.length - 1; i >= 0; i -= 1) {
+        const m = msgs[i];
+        if (!m || typeof m !== 'object') continue;
+        const mid = typeof m.id === 'string' ? m.id : '';
+        const txt = typeof m.text === 'string' ? m.text : '';
+        if (
+          isServerClosingMsg(m) ||
+          mid.startsWith('sys-reopen-') ||
+          (m.sender === 'system' &&
+            (txt.startsWith('Conversa reaberta') ||
+              txt.includes('reativou a triagem') ||
+              txt.startsWith('Transferido') ||
+              txt.includes('transferida')))
+        ) {
+          const ts = extractMsgTs(m);
+          if (ts > latest) latest = ts;
+          break;
+        }
+      }
+      return latest;
+    };
+
+    const isLatestClosed = (msgs: Record<string, unknown>[]): boolean => {
+      for (let i = msgs.length - 1; i >= 0; i -= 1) {
+        const m = msgs[i];
+        if (!m || typeof m !== 'object') continue;
+        if (isServerClosingMsg(m)) return true;
+        if (isServerReopenOrClaimMsg(m)) return false;
+        if (m.sender === 'client') return false;
+        if (m.sender === 'agent') {
+          const mid = typeof m.id === 'string' ? m.id.toLowerCase() : '';
+          const isAuto =
+            mid.startsWith('wa-ai-') ||
+            mid.startsWith('wa-auto-') ||
+            mid.startsWith('meta-ai-') ||
+            mid.startsWith('meta-auto-') ||
+            mid.startsWith('meta-bot-') ||
+            mid.startsWith('fu-auto-') ||
+            mid.startsWith('msg-autoclose-') ||
+            mid.startsWith('msg-close-');
+          if (!isAuto) return false;
+        }
+      }
+      return false;
+    };
+
+    const convById = new Map<string, Record<string, unknown>>();
+    for (const ec of existingConvs) {
+      if (ec && typeof ec === 'object' && typeof ec.id === 'string' && ec.id) {
+        convById.set(ec.id, ec);
+      }
+    }
+
+    for (const ic of incomingConvs) {
+      if (!ic || typeof ic !== 'object' || typeof ic.id !== 'string' || !ic.id) continue;
+      const ec = convById.get(ic.id);
+      if (!ec) {
+        convById.set(ic.id, ic);
+        continue;
+      }
+
+      // Union messages by id
+      const existingMsgs = Array.isArray(ec.messages)
+        ? (ec.messages as Record<string, unknown>[])
+        : [];
+      const incomingMsgs = Array.isArray(ic.messages)
+        ? (ic.messages as Record<string, unknown>[])
+        : [];
+      const msgIdxById = new Map<string, number>();
+      const mergedMsgs: Record<string, unknown>[] = [];
+      for (const m of [...existingMsgs, ...incomingMsgs]) {
+        if (!m || typeof m !== 'object' || typeof m.id !== 'string' || !m.id) continue;
+        const idx = msgIdxById.get(m.id);
+        if (idx !== undefined) {
+          const prev = mergedMsgs[idx];
+          mergedMsgs[idx] = {
+            ...prev,
+            ...m,
+            mediaUrl: prev.mediaUrl || m.mediaUrl,
+            fileName: prev.fileName || m.fileName,
+            audioTranscription: m.audioTranscription || prev.audioTranscription,
+            audioTranscribedAt: m.audioTranscribedAt || prev.audioTranscribedAt,
+          };
+          continue;
+        }
+        msgIdxById.set(m.id, mergedMsgs.length);
+        mergedMsgs.push(m);
+      }
+      mergedMsgs.sort((a, b) => extractMsgTs(a) - extractMsgTs(b));
+      const trimmedMsgs = mergedMsgs.slice(-120);
+      const lastMsg = trimmedMsgs[trimmedMsgs.length - 1];
+
+      const ecTransfers = Number(ec.transfersCount) || 0;
+      const icTransfers = Number(ic.transfersCount) || 0;
+      let baseConv: Record<string, unknown>;
+      if (icTransfers > ecTransfers) {
+        baseConv = ic;
+      } else if (ecTransfers > icTransfers) {
+        baseConv = ec;
+      } else {
+        const ecClaimed = Boolean(ec.claimedByAssignee && ec.assigneeId);
+        const icClaimed = Boolean(ic.claimedByAssignee && ic.assigneeId);
+        const ecClaimTs = getClaimTs(ec);
+        const icClaimTs = getClaimTs(ic);
+        const ecReleaseTs = getReleaseTs(ec);
+        const icReleaseTs = getReleaseTs(ic);
+
+        if (ecClaimed && !icClaimed) {
+          // Only allow incoming unclaimed payload to clear an active server claim if incoming explicitly released/closed it AFTER it was claimed
+          if (icReleaseTs > ecClaimTs && icReleaseTs > 0) {
+            baseConv = ic;
+          } else {
+            baseConv = ec;
+          }
+        } else if (icClaimed && !ecClaimed) {
+          if (ecReleaseTs > icClaimTs && ecReleaseTs > 0) {
+            baseConv = ec;
+          } else {
+            baseConv = ic;
+          }
+        } else if (ecClaimed && icClaimed) {
+          baseConv = icClaimTs >= ecClaimTs ? ic : ec;
+        } else {
+          baseConv = ic;
+        }
+      }
+
+      const closedNow = isLatestClosed(trimmedMsgs);
+      const closedSrc =
+        ic.status === 'finalizada' ? ic : ec.status === 'finalizada' ? ec : baseConv;
+
+      convById.set(
+        ic.id,
+        closedNow
+          ? {
+              ...ec,
+              ...ic,
+              ...baseConv,
+              status: 'finalizada',
+              unanswered: false,
+              unreadCount: 0,
+              claimedByAssignee: false,
+              aiTriageStatus: undefined,
+              aiTriageTurns: 0,
+              closedAt: closedSrc.closedAt || lastMsg?.timestamp || baseConv.closedAt,
+              closedBy: closedSrc.closedBy || 'Sistema (Automático)',
+              closingReason: closedSrc.closingReason || 'Encerrado automaticamente',
+              closingNote: closedSrc.closingNote,
+              messages: trimmedMsgs,
+              lastMessage:
+                (typeof lastMsg?.text === 'string' && lastMsg.text) ||
+                baseConv.lastMessage ||
+                ic.lastMessage,
+              lastMessageTime:
+                (typeof lastMsg?.timestamp === 'string' && lastMsg.timestamp) ||
+                baseConv.lastMessageTime ||
+                ic.lastMessageTime,
+            }
+          : {
+              ...ec,
+              ...ic,
+              ...baseConv,
+              status:
+                baseConv.status === 'finalizada' && !closedNow
+                  ? 'aberta'
+                  : baseConv.status || 'aberta',
+              messages: trimmedMsgs,
+              lastMessage:
+                (typeof lastMsg?.text === 'string' && lastMsg.text) ||
+                baseConv.lastMessage ||
+                ic.lastMessage,
+              lastMessageTime:
+                (typeof lastMsg?.timestamp === 'string' && lastMsg.timestamp) ||
+                baseConv.lastMessageTime ||
+                ic.lastMessageTime,
+            }
+      );
+    }
+
+    return {
+      ...incomingWorkspace,
+      contacts: Array.from(contactById.values()),
+      conversations: Array.from(convById.values()),
+    };
+  };
+
   const normalizedConfig =
     body.config && typeof body.config === 'object'
       ? protectUserPasswords({ ...body.config })
@@ -831,7 +1134,9 @@ export async function saveCompanyWorkspaceRecord(
       ? protectUserPasswords({ ...body.workspace, id: paths.companyId })
       : undefined;
   const normalizedWorkspace = normalizedWorkspaceRaw
-    ? mergeServerInternalMessages(normalizedWorkspaceRaw)
+    ? mergeServerContactsAndConversations(
+        mergeServerInternalMessages(normalizedWorkspaceRaw)
+      )
     : undefined;
 
   const nextConfigUpdatedAt = normalizedConfig

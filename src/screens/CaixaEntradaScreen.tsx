@@ -1631,21 +1631,25 @@ export const CaixaEntradaScreen: React.FC = () => {
     setSelectedConversationId(convId);
     setMobileView('chat');
     setTransferOpen(false);
-    // Mark unread as read
-    updateActiveCompany((comp) => ({
-      ...comp,
-      conversations: comp.conversations.map((c) =>
-        c.id === convId ? { ...c, unreadCount: 0 } : c
-      ),
-    }));
+    // Only mutate workspace if this conversation actually has unread messages to clear
+    const targetConv = activeCompany.conversations.find((c) => c.id === convId);
+    if (targetConv && (targetConv.unreadCount || 0) > 0) {
+      updateActiveCompany((comp) => ({
+        ...comp,
+        conversations: comp.conversations.map((c) =>
+          c.id === convId && (c.unreadCount || 0) > 0 ? { ...c, unreadCount: 0 } : c
+        ),
+      }));
+    }
   };
 
   const appendMessage = (msg: ChatMessage, isClient = false) => {
     if (!activeConversation) return;
+    const nowMs = Date.now();
     const stampedMsg: ChatMessage =
       typeof msg.timestampMs === 'number' && msg.timestampMs > 946_684_800_000
         ? msg
-        : { ...msg, timestampMs: Date.now() };
+        : { ...msg, timestampMs: nowMs };
     updateActiveCompany((comp) => ({
       ...comp,
       whatsapp: {
@@ -1662,6 +1666,11 @@ export const CaixaEntradaScreen: React.FC = () => {
                 !isClient && (c.claimedByAssignee || c.assigneeId === activeUser.id)
                   ? true
                   : c.claimedByAssignee,
+              claimedAt:
+                !isClient && (c.claimedByAssignee || c.assigneeId === activeUser.id)
+                  ? c.claimedAt || nowMs
+                  : c.claimedAt,
+              claimReleasedAt: !isClient ? undefined : c.claimReleasedAt,
               unanswered: isClient,
               unreadCount: 0,
               lastMessage: stampedMsg.text || stampedMsg.fileName || 'Mídia enviada',
@@ -2672,21 +2681,28 @@ export const CaixaEntradaScreen: React.FC = () => {
     const normalizedMyName = (activeUser.name || '').trim().toLowerCase();
     const alreadySentClaimByMeInCycle = msgsSinceTransfer.some((m) => {
       if (!m) return false;
-      const txt = (m.text || '').toLowerCase();
+      const cleanTxt = (m.text || '').replace(/\*/g, '').toLowerCase();
       if (
         m.sender === 'agent' &&
-        txt.includes('assumi o seu atendimento') &&
+        cleanTxt.includes('assumi o seu atendimento') &&
         ((m.senderName || '').trim().toLowerCase() === normalizedMyName ||
-          (normalizedMyName && txt.includes(normalizedMyName)))
+          (normalizedMyName && cleanTxt.includes(normalizedMyName)))
+      ) {
+        return true;
+      }
+      if (
+        m.sender === 'system' &&
+        normalizedMyName &&
+        cleanTxt.startsWith(`atendimento assumido por ${normalizedMyName}`)
       ) {
         return true;
       }
       return false;
     });
 
-    const lockKey = `${activeConversation.id}:${activeUser.id}:${activeConversation.transfersCount || 0}`;
+    const lockKey = `${activeCompany.id}:${activeConversation.id}:${activeUser.id}:${activeConversation.transfersCount || 0}`;
     const lastLockTs = claimNoticeSentRef.current.get(lockKey) || 0;
-    const recentlySentLock = nowMs - lastLockTs < 60_000;
+    const recentlySentLock = nowMs - lastLockTs < 15 * 60_000;
     const shouldDispatchClaimGreeting = !alreadySentClaimByMeInCycle && !recentlySentLock;
 
     if (shouldDispatchClaimGreeting) {
@@ -2715,44 +2731,47 @@ export const CaixaEntradaScreen: React.FC = () => {
         }
       : null;
 
-    updateActiveCompany((comp) => ({
-      ...comp,
-      contacts: comp.contacts.map((ct) =>
-        ct.id === activeContact.id ? { ...ct, assigneeId: activeUser.id } : ct
-      ),
-      deals: syncDealForConversationEvent(comp, {
-        conversationId: activeConversation.id,
-        contactId: activeContact.id,
-        contactName: activeContact.name,
-        sectorId: activeConversation.sectorId,
-        event: 'claim',
-        serviceHint: activeConversation.lastMessage,
-        extraTextHints: activeConversation.messages
-          .filter((m) => m.sender === 'client')
-          .slice(-5)
-          .map((m) => m.text),
+    updateActiveCompany(
+      (comp) => ({
+        ...comp,
+        contacts: comp.contacts.map((ct) =>
+          ct.id === activeContact.id ? { ...ct, assigneeId: activeUser.id } : ct
+        ),
+        deals: syncDealForConversationEvent(comp, {
+          conversationId: activeConversation.id,
+          contactId: activeContact.id,
+          contactName: activeContact.name,
+          sectorId: activeConversation.sectorId,
+          event: 'claim',
+          serviceHint: activeConversation.lastMessage,
+          extraTextHints: activeConversation.messages
+            .filter((m) => m.sender === 'client')
+            .slice(-5)
+            .map((m) => m.text),
+        }),
+        conversations: comp.conversations.map((c) =>
+          c.id === activeConversation.id
+            ? {
+                ...c,
+                status: 'aberta',
+                assigneeId: activeUser.id,
+                claimedByAssignee: true,
+                claimedAt: nowMs,
+                claimReleasedAt: undefined,
+                aiTriageStatus: 'assumido_humano',
+                unanswered: false,
+                unreadCount: 0,
+                lastMessage: clientClaimMsg ? clientClaimNoticeText : c.lastMessage,
+                lastMessageTime: clientClaimMsg ? nowTime : c.lastMessageTime,
+                messages: clientClaimMsg
+                  ? [...c.messages, sysMsg, clientClaimMsg]
+                  : [...c.messages, sysMsg],
+              }
+            : c
+        ),
       }),
-      conversations: comp.conversations.map((c) =>
-        c.id === activeConversation.id
-          ? {
-              ...c,
-              status: 'aberta',
-              assigneeId: activeUser.id,
-              claimedByAssignee: true,
-              claimedAt: nowMs,
-              claimReleasedAt: undefined,
-              aiTriageStatus: 'assumido_humano',
-              unanswered: false,
-              unreadCount: 0,
-              lastMessage: clientClaimMsg ? clientClaimNoticeText : c.lastMessage,
-              lastMessageTime: clientClaimMsg ? nowTime : c.lastMessageTime,
-              messages: clientClaimMsg
-                ? [...c.messages, sysMsg, clientClaimMsg]
-                : [...c.messages, sysMsg],
-            }
-          : c
-      ),
-    }));
+      { immediate: true }
+    );
 
     const activeChannel: ChannelType =
       activeConversation.channel || activeContact.channel || 'whatsapp';
@@ -2760,7 +2779,7 @@ export const CaixaEntradaScreen: React.FC = () => {
     if (shouldDispatchClaimGreeting) {
       const cycleAnchorId =
         msgsSinceTransfer[0]?.id || String(activeConversation.transfersCount || 0);
-      const claimClientMsgId = `claim-${activeConversation.id}-${activeUser.id}-${cycleAnchorId}`;
+      const claimClientMsgId = `claim-${activeConversation.id}-${activeUser.id}-${activeConversation.transfersCount || 0}-${cycleAnchorId}`;
 
       if (
         (activeChannel === 'instagram' || activeChannel === 'facebook') &&

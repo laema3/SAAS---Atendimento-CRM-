@@ -5195,7 +5195,8 @@ async function bootstrap(): Promise<void> {
           (globalThis as unknown as { __laemaSendDedupe?: Map<string, number> }).__laemaSendDedupe =
             recentMap;
           for (const [k, ts] of recentMap.entries()) {
-            if (now - ts > 120_000) recentMap.delete(k);
+            const ttlMs = k.includes(':claim-') ? 15 * 60_000 : 120_000;
+            if (now - ts > ttlMs) recentMap.delete(k);
           }
           if (recentMap.has(scopedDedupeKey)) {
             res.json({ ok: true, deduplicated: true, sentAt: now, provider: 'meta_cloud' });
@@ -5276,7 +5277,8 @@ async function bootstrap(): Promise<void> {
           recentMap;
 
         for (const [k, ts] of recentMap.entries()) {
-          if (now - ts > 120_000) recentMap.delete(k);
+          const ttlMs = k.includes(':claim-') ? 15 * 60_000 : 120_000;
+          if (now - ts > ttlMs) recentMap.delete(k);
         }
         if (recentMap.has(scopedDedupeKey)) {
           res.json({ ok: true, deduplicated: true, sentAt: now });
