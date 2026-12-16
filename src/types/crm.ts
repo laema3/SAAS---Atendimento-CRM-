@@ -2,6 +2,7 @@ export type SectionId =
   | 'painel'
   | 'caixa'
   | 'agendamentos'
+  | 'pedidos'
   | 'chatbot'
   | 'followups'
   | 'funil'
@@ -20,14 +21,19 @@ export type ChannelType = 'whatsapp' | 'instagram' | 'facebook';
 export type UserRole = 'master' | 'administrativo' | 'usuario';
 
 export type CompanyNiche =
+  | 'advocacia'
+  | 'barbearia'
+  | 'clinica_odontologica'
+  | 'clinica_estetica'
+  | 'salao_beleza'
+  | 'padaria'
+  | 'lanchonete'
+  | 'hamburgueria'
+  | 'supermercado'
+  | 'academia'
+  | 'profissionais_agendamento'
   | 'controle_de_pragas'
   | 'madeireira'
-  | 'supermercado'
-  | 'clinica_estetica'
-  | 'academia'
-  | 'salao_beleza'
-  | 'barbearia'
-  | 'profissionais_agendamento'
   | 'outro'
   | string;
 
@@ -37,22 +43,49 @@ export interface SaasSegmentItem {
   id: string;
   label: string;
   hasScheduling?: boolean;
+  hasWhatsappOrders?: boolean;
 }
 
 export const DEFAULT_SAAS_SEGMENTS: SaasSegmentItem[] = [
-  { id: 'clinica_estetica', label: 'Clínica de Estética', hasScheduling: true },
-  { id: 'academia', label: 'Academia / Studio', hasScheduling: true },
-  { id: 'salao_beleza', label: 'Salão de Beleza', hasScheduling: true },
-  { id: 'barbearia', label: 'Barbearia', hasScheduling: true },
+  { id: 'advocacia', label: 'Advocacia', hasScheduling: true, hasWhatsappOrders: false },
+  { id: 'barbearia', label: 'Barbearia', hasScheduling: true, hasWhatsappOrders: false },
+  {
+    id: 'clinica_odontologica',
+    label: 'Clínica Odontológica',
+    hasScheduling: true,
+    hasWhatsappOrders: false,
+  },
+  {
+    id: 'clinica_estetica',
+    label: 'Clínica de Estética',
+    hasScheduling: true,
+    hasWhatsappOrders: false,
+  },
+  { id: 'salao_beleza', label: 'Salão de Beleza', hasScheduling: true, hasWhatsappOrders: false },
+  { id: 'padaria', label: 'Padaria', hasScheduling: false, hasWhatsappOrders: true },
+  { id: 'lanchonete', label: 'Lanchonete', hasScheduling: false, hasWhatsappOrders: true },
+  { id: 'hamburgueria', label: 'Hamburgueria', hasScheduling: false, hasWhatsappOrders: true },
+  { id: 'supermercado', label: 'Supermercado', hasScheduling: false, hasWhatsappOrders: true },
+  { id: 'academia', label: 'Academia / Studio', hasScheduling: true, hasWhatsappOrders: false },
   {
     id: 'profissionais_agendamento',
     label: 'Profissionais / Consultório (Com Agendamento)',
     hasScheduling: true,
+    hasWhatsappOrders: false,
   },
-  { id: 'controle_de_pragas', label: 'Controle de Pragas / Serviços', hasScheduling: false },
-  { id: 'madeireira', label: 'Madeireira / Materiais', hasScheduling: false },
-  { id: 'supermercado', label: 'Supermercado / Varejo', hasScheduling: false },
-  { id: 'outro', label: 'Outro Segmento / Geral', hasScheduling: false },
+  {
+    id: 'controle_de_pragas',
+    label: 'Controle de Pragas / Serviços',
+    hasScheduling: false,
+    hasWhatsappOrders: false,
+  },
+  {
+    id: 'madeireira',
+    label: 'Madeireira / Materiais',
+    hasScheduling: false,
+    hasWhatsappOrders: false,
+  },
+  { id: 'outro', label: 'Outro Segmento / Geral', hasScheduling: false, hasWhatsappOrders: false },
 ];
 
 export interface TeamUser {
@@ -104,6 +137,13 @@ export const ALL_MENU_SECTIONS: MenuSectionDef[] = [
     label: 'Agendamentos',
     description: 'Agenda por dia e horário (08:00 às 18:00 personalizável)',
     dotColor: '#0EA5E9',
+    category: 'operacional',
+  },
+  {
+    id: 'pedidos',
+    label: 'Pedidos WhatsApp',
+    description: 'Cardápio, catálogo e pedidos recebidos pelo WhatsApp em tempo real',
+    dotColor: '#F59E0B',
     category: 'operacional',
   },
   {
@@ -196,6 +236,7 @@ export const DEFAULT_MASTER_SECTIONS: SectionId[] = [
   'painel',
   'caixa',
   'agendamentos',
+  'pedidos',
   'chatbot',
   'followups',
   'funil',
@@ -214,6 +255,7 @@ export const DEFAULT_ADMIN_SECTIONS: SectionId[] = [
   'painel',
   'caixa',
   'agendamentos',
+  'pedidos',
   'chatbot',
   'followups',
   'funil',
@@ -229,6 +271,7 @@ export const DEFAULT_ATENDENTE_SECTIONS: SectionId[] = [
   'painel',
   'caixa',
   'agendamentos',
+  'pedidos',
   'chatbot',
   'followups',
   'funil',
@@ -265,6 +308,9 @@ export const isSectionEnabledForCompany = (
   }
   if (sectionId === 'marketing') {
     return resolveCompanyFeatures(company).marketingHub;
+  }
+  if (sectionId === 'pedidos') {
+    return resolveCompanyFeatures(company).whatsappOrders;
   }
   if (PROTECTED_MENU_SECTIONS.includes(sectionId)) return true;
   if (sectionId === 'agendamentos') {
@@ -867,6 +913,72 @@ export const DEFAULT_SCHEDULING_CONFIG: SchedulingConfig = {
   ],
 };
 
+export interface CatalogProductItem {
+  id: string;
+  code?: string;
+  name: string;
+  category: string;
+  description?: string;
+  price: number;
+  unit?: string;
+  available: boolean;
+}
+
+export interface WhatsAppOrderConfig {
+  enabled: boolean;
+  catalogTitle: string;
+  welcomePrompt?: string;
+  acceptDelivery: boolean;
+  acceptPickup: boolean;
+  deliveryFee: number;
+  freeDeliveryAbove?: number;
+  estimatedDeliveryMinutes: number;
+  minOrderValue?: number;
+  paymentMethods: string[];
+  pixKey?: string;
+  catalog: CatalogProductItem[];
+}
+
+export type WhatsAppOrderStatus =
+  | 'novo'
+  | 'em_preparo'
+  | 'pronto'
+  | 'saiu_entrega'
+  | 'concluido'
+  | 'cancelado';
+
+export interface WhatsAppOrderLineItem {
+  productId: string;
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  subtotal: number;
+  notes?: string;
+}
+
+export interface WhatsAppOrderItem {
+  id: string;
+  orderNumber: string;
+  contactId?: string;
+  conversationId?: string;
+  clientName: string;
+  clientPhone: string;
+  items: WhatsAppOrderLineItem[];
+  subtotal: number;
+  deliveryFee: number;
+  total: number;
+  fulfillmentType: 'entrega' | 'retirada';
+  deliveryAddress?: string;
+  paymentMethod: string;
+  changeFor?: string;
+  notes?: string;
+  status: WhatsAppOrderStatus;
+  source: 'whatsapp_bot' | 'manual';
+  createdAt: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
 export interface CompanyWorkspace {
   id: string;
   name: string;
@@ -876,6 +988,8 @@ export interface CompanyWorkspace {
   hasScheduling?: boolean;
   schedulingConfig?: SchedulingConfig;
   appointments?: AppointmentItem[];
+  orderConfig?: WhatsAppOrderConfig;
+  orders?: WhatsAppOrderItem[];
   whatsapp: WhatsAppConnectionInfo;
   whatsappConnections?: WhatsAppConnectionLine[];
   businessHours: BusinessHoursConfig;
@@ -945,6 +1059,8 @@ export interface CompanyFeatureFlags {
   whatsappSelfBooking: boolean;
   /** Link exclusivo de agendamento online pelo celular/web */
   publicBookingLink: boolean;
+  /** Cardápio/Catálogo e Pedidos automáticos pelo WhatsApp */
+  whatsappOrders: boolean;
   /** Conexão de Instagram Direct e Facebook Messenger */
   socialChannels: boolean;
   /** Agente de IA / automação nas mensagens de Instagram e Facebook */
@@ -957,7 +1073,7 @@ export interface CompanyFeatureFlags {
 
 export const DEFAULT_PLAN_FEATURES: Record<
   SaasPlanId,
-  Omit<CompanyFeatureFlags, 'scheduling'>
+  Omit<CompanyFeatureFlags, 'scheduling' | 'whatsappOrders'>
 > = {
   starter: {
     whatsappSelfBooking: false,
@@ -985,9 +1101,27 @@ export const DEFAULT_PLAN_FEATURES: Record<
   },
 };
 
+export const WHATSAPP_ORDERS_DEFAULT_NICHES = new Set<string>([
+  'padaria',
+  'lanchonete',
+  'hamburgueria',
+  'supermercado',
+]);
+
+export const SCHEDULING_DEFAULT_NICHES = new Set<string>([
+  'advocacia',
+  'barbearia',
+  'clinica_odontologica',
+  'clinica_estetica',
+  'salao_beleza',
+  'academia',
+  'profissionais_agendamento',
+]);
+
 export function resolveCompanyFeatures(
   company?: {
     id?: string;
+    niche?: CompanyNiche;
     hasScheduling?: boolean;
     enabledFeatures?: Partial<CompanyFeatureFlags>;
     disabledSections?: SectionId[];
@@ -1000,19 +1134,27 @@ export function resolveCompanyFeatures(
       ? raw.scheduling
       : typeof company?.hasScheduling === 'boolean'
       ? company.hasScheduling
+      : company?.niche && SCHEDULING_DEFAULT_NICHES.has(company.niche)
+      ? true
       : !(company?.disabledSections || []).includes('agendamentos');
 
   const whatsappSelfBooking =
     scheduling &&
     (typeof raw?.whatsappSelfBooking === 'boolean'
       ? raw.whatsappSelfBooking
-      : isLaema);
+      : isLaema || Boolean(company?.niche && SCHEDULING_DEFAULT_NICHES.has(company.niche)));
 
   const publicBookingLink =
     scheduling &&
     (typeof raw?.publicBookingLink === 'boolean'
       ? raw.publicBookingLink
-      : isLaema);
+      : isLaema || Boolean(company?.niche && SCHEDULING_DEFAULT_NICHES.has(company.niche)));
+
+  const whatsappOrders =
+    typeof raw?.whatsappOrders === 'boolean'
+      ? raw.whatsappOrders
+      : isLaema ||
+        Boolean(company?.niche && WHATSAPP_ORDERS_DEFAULT_NICHES.has(company.niche));
 
   const socialChannels =
     typeof raw?.socialChannels === 'boolean' ? raw.socialChannels : isLaema;
@@ -1032,6 +1174,7 @@ export function resolveCompanyFeatures(
     scheduling,
     whatsappSelfBooking,
     publicBookingLink,
+    whatsappOrders,
     socialChannels,
     socialAiTriage,
     socialKanbanSync,

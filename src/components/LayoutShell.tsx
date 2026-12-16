@@ -25,6 +25,7 @@ import {
   Moon,
   Settings,
   Share2,
+  ShoppingBag,
   Smartphone,
   Sun,
   Users,
@@ -78,6 +79,13 @@ export const NAV_ITEMS: NavItemDef[] = [
     icon: Calendar,
     dotColor: '#0EA5E9',
     badgeBg: '#0369A1',
+  },
+  {
+    id: 'pedidos',
+    label: 'Pedidos WhatsApp',
+    icon: ShoppingBag,
+    dotColor: '#F59E0B',
+    badgeBg: '#B45309',
   },
   {
     id: 'chatbot',
@@ -325,6 +333,18 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     [activeCompany.invoices]
   );
 
+  const openOrdersCount = useMemo(
+    () =>
+      (activeCompany.orders || []).filter(
+        (o) =>
+          o.status === 'novo' ||
+          o.status === 'em_preparo' ||
+          o.status === 'pronto' ||
+          o.status === 'saiu_entrega'
+      ).length,
+    [activeCompany.orders]
+  );
+
   const unreadNotifsCount = useMemo(
     () => notifications.filter((n) => !n.read).length,
     [notifications]
@@ -378,6 +398,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const getBadgeCount = (id: SectionId): number => {
     if (id === 'caixa') return unreadInboxCount;
+    if (id === 'pedidos') return openOrdersCount;
     if (id === 'followups') return pendingFollowupsCount;
     if (id === 'cobrancas') return overdueInvoicesCount;
     if (id === 'setores') return unreadInternalCount;

@@ -21,6 +21,8 @@ import {
   RotateCcw,
   Save,
   ShieldAlert,
+  ShoppingBag,
+  Sparkles,
   Sun,
   Tag,
   Trash2,
@@ -29,6 +31,11 @@ import {
   Zap,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
+import {
+  applyNicheBlueprintToWorkspace,
+  buildDefaultOrderConfigForNiche,
+  getNicheBlueprint,
+} from '../data/nicheBlueprints';
 import { ThemeMode, useTheme } from '../context/ThemeContext';
 import {
   ALL_MENU_SECTIONS,
@@ -46,6 +53,7 @@ import {
   SectionId,
   TeamUser,
   UserRole,
+  WHATSAPP_ORDERS_DEFAULT_NICHES,
   cleanPixKeyValue,
   getMenuSectionLabel,
   isSectionAllowedForUser,
@@ -720,21 +728,34 @@ export const ConfiguracoesScreen: React.FC = () => {
     const nextLogo = compLogoUrl.trim();
     const nicheChanged = compNiche !== activeCompany.niche;
     const matchedSeg = saasSegments.find((s) => s.id === compNiche);
+    const bp = getNicheBlueprint(compNiche);
 
     updateActiveCompany((comp) => {
-      const nextHasScheduling =
-        nicheChanged && matchedSeg && typeof matchedSeg.hasScheduling === 'boolean'
+      const nextHasScheduling = nicheChanged
+        ? bp
+          ? bp.defaultFeatures.scheduling
+          : matchedSeg && typeof matchedSeg.hasScheduling === 'boolean'
           ? matchedSeg.hasScheduling
-          : comp.hasScheduling;
+          : comp.hasScheduling
+        : comp.hasScheduling;
+
+      const nextHasOrders = nicheChanged
+        ? bp
+          ? bp.defaultFeatures.whatsappOrders
+          : matchedSeg && typeof matchedSeg.hasWhatsappOrders === 'boolean'
+          ? matchedSeg.hasWhatsappOrders
+          : WHATSAPP_ORDERS_DEFAULT_NICHES.has(compNiche)
+        : Boolean(comp.enabledFeatures?.whatsappOrders);
 
       const baseDisabled = Array.isArray(comp.disabledSections)
-        ? comp.disabledSections.filter((s) => s !== 'agendamentos')
+        ? comp.disabledSections.filter((s) => s !== 'agendamentos' && s !== 'pedidos')
         : comp.id === 'laema'
         ? []
         : (['redes_sociais'] as SectionId[]);
-      const nextDisabled: SectionId[] = nextHasScheduling
-        ? baseDisabled
-        : Array.from(new Set([...baseDisabled, 'agendamentos' as SectionId]));
+      const nextDisabledSet = new Set<SectionId>(baseDisabled);
+      if (!nextHasScheduling) nextDisabledSet.add('agendamentos');
+      if (!nextHasOrders) nextDisabledSet.add('pedidos');
+      const nextDisabled = Array.from(nextDisabledSet);
 
       return {
         ...comp,
@@ -743,18 +764,52 @@ export const ConfiguracoesScreen: React.FC = () => {
         logoUrl: nextLogo,
         niche: compNiche,
         hasScheduling: nextHasScheduling,
+        enabledFeatures: nicheChanged
+          ? {
+              ...(comp.enabledFeatures || {}),
+              scheduling: Boolean(nextHasScheduling),
+              whatsappSelfBooking: bp
+                ? bp.defaultFeatures.whatsappSelfBooking
+                : Boolean(nextHasScheduling),
+              publicBookingLink: bp
+                ? bp.defaultFeatures.publicBookingLink
+                : Boolean(nextHasScheduling),
+              whatsappOrders: nextHasOrders,
+            }
+          : comp.enabledFeatures,
         schedulingConfig: comp.schedulingConfig
           ? { ...comp.schedulingConfig, enabled: Boolean(nextHasScheduling) }
           : comp.schedulingConfig,
-        disabledSections:
-          nicheChanged && matchedSeg && typeof matchedSeg.hasScheduling === 'boolean'
-            ? nextDisabled
-            : comp.disabledSections,
+        orderConfig:
+          nicheChanged && nextHasOrders && !comp.orderConfig
+            ? buildDefaultOrderConfigForNiche(compNiche, true)
+            : comp.orderConfig,
+        disabledSections: nicheChanged ? nextDisabled : comp.disabledSections,
       };
     });
     void refreshSaasCompanies();
     logAudit('Atualizou dados cadastrais e logo da empresa', nextName);
     showToast('Dados da empresa e logomarca salvos com sucesso!', 'success');
+  };
+
+  const handleApplyNicheBlueprint = () => {
+    const bp = getNicheBlueprint(compNiche);
+    if (!bp) return;
+    const nextName = compName.trim() || activeCompany.name;
+    updateActiveCompany((comp) =>
+      applyNicheBlueprintToWorkspace(comp, compNiche, {
+        preserveExistingContactsAndConversations: true,
+        companyNameOverride: nextName,
+      })
+    );
+    void refreshSaasCompanies();
+    logAudit(`Aplicou modelo pré-configurado do nicho ${bp.label}`, nextName);
+    showToast(
+      `Modelo "${bp.label}" aplicado! Etiquetas, respostas rápidas, horários, menu do bot e ${
+        bp.category === 'pedidos' ? 'cardápio de pedidos' : 'serviços de agendamento'
+      } foram configurados sem apagar seus contatos ou conversas.`,
+      'success'
+    );
   };
 
   const handleSendInvite = (e: React.FormEvent) => {
@@ -1579,13 +1634,55 @@ export const ConfiguracoesScreen: React.FC = () => {
                   {saasSegments.map((seg) => (
                     <option key={seg.id} value={seg.id}>
                       {seg.label}
-                      {seg.hasScheduling ? ' • (Com Agendamento)' : ''}
+                      {seg.hasScheduling ? ' • (Agendamento)' : ''}
+                      {seg.hasWhatsappOrders ? ' • (Pedidos WhatsApp)' : ''}
                     </option>
                   ))}
                   {!saasSegments.some((s) => s.id === compNiche) && compNiche && (
                     <option value={compNiche}>{compNiche}</option>
                   )}
                 </select>
+                {(() => {
+                  const bp = getNicheBlueprint(compNiche);
+                  if (!bp) return null;
+                  return (
+                    <div className="mt-3 rounded-xl border border-violet-200 bg-violet-50/50 p-4 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-xs font-bold text-violet-950">
+                          {bp.category === 'pedidos' ? (
+                            <ShoppingBag className="w-4 h-4 text-amber-600" />
+                          ) : (
+                            <Calendar className="w-4 h-4 text-sky-600" />
+                          )}
+                          Modelo pronto para {bp.label}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleApplyNicheBlueprint}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold transition-colors cursor-pointer"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          Aplicar modelo do nicho
+                        </button>
+                      </div>
+                      <p className="text-xs text-slate-600 leading-relaxed">{bp.summary}</p>
+                      <ul className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        {bp.highlights.map((hl, idx) => (
+                          <li
+                            key={idx}
+                            className="flex items-start gap-1.5 text-xs text-slate-700"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                            <span>{hl}</span>
+                          </li>
+                        ))}
+                      </ul>
+                      <p className="text-[11px] text-slate-500">
+                        Seguro: aplicar o modelo configura etiquetas, respostas rápidas, horários, menu do bot e {bp.category === 'pedidos' ? 'cardápio de pedidos WhatsApp' : 'serviços e agenda online'} preservando seus contatos e conversas atuais.
+                      </p>
+                    </div>
+                  );
+                })()}
               </div>
               <button
                 type="submit"

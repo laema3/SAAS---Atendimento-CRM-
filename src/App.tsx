@@ -17,6 +17,7 @@ import { LoginScreen } from './screens/LoginScreen';
 import { LandingPageScreen } from './screens/LandingPageScreen';
 import { MarketingScreen } from './screens/MarketingScreen';
 import { PainelScreen } from './screens/PainelScreen';
+import { PedidosScreen } from './screens/PedidosScreen';
 import { PublicBookingScreen } from './screens/PublicBookingScreen';
 import { RedesSociaisScreen } from './screens/RedesSociaisScreen';
 import { RelatoriosScreen } from './screens/RelatoriosScreen';
@@ -47,6 +48,12 @@ const ActiveScreenRouter: React.FC = () => {
       return <CaixaEntradaScreen />;
     case 'agendamentos':
       return <AgendamentosScreen />;
+    case 'pedidos':
+      return isSectionEnabledForCompany(activeCompany, 'pedidos') ? (
+        <PedidosScreen />
+      ) : (
+        <PainelScreen />
+      );
     case 'chatbot':
       return <ChatbotScreen />;
     case 'followups':

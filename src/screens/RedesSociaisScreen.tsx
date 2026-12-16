@@ -32,7 +32,9 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  ShoppingBag,
   Smartphone,
+  Sparkles,
   Tag,
   Trash2,
   Unlock,
@@ -41,6 +43,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
+import { getNicheBlueprint } from '../data/nicheBlueprints';
 import {
   disconnectMeta,
   getMetaOAuthUrl,
@@ -51,6 +54,8 @@ import {
 import {
   DEFAULT_PLAN_FEATURES,
   NicheType,
+  SCHEDULING_DEFAULT_NICHES,
+  WHATSAPP_ORDERS_DEFAULT_NICHES,
   resolveCompanyFeatures,
   SaasCompanyStatus,
   SaasCompanySummary,
@@ -79,15 +84,20 @@ const PLAN_LABELS: Record<SaasPlanId, { label: string; color: string; defaultPri
   },
 };
 
-const NICHE_LABELS: Record<NicheType, string> = {
-  clinica_estetica: 'Clínica de Estética',
-  academia: 'Academia / Studio',
-  salao_beleza: 'Salão de Beleza',
+const NICHE_LABELS: Record<string, string> = {
+  advocacia: 'Advocacia',
   barbearia: 'Barbearia',
+  clinica_odontologica: 'Clínica Odontológica',
+  clinica_estetica: 'Clínica de Estética',
+  salao_beleza: 'Salão de Beleza',
+  padaria: 'Padaria',
+  lanchonete: 'Lanchonete',
+  hamburgueria: 'Hamburgueria',
+  supermercado: 'Supermercado',
+  academia: 'Academia / Studio',
   profissionais_agendamento: 'Profissionais / Consultório (Com Agendamento)',
   controle_de_pragas: 'Controle de Pragas / Serviços',
   madeireira: 'Madeireira / Materiais',
-  supermercado: 'Supermercado / Varejo',
   outro: 'Outro Segmento / Geral',
 };
 
@@ -133,8 +143,9 @@ export const RedesSociaisScreen: React.FC = () => {
   const [compCnpj, setCompCnpj] = useState('');
   const [compNiche, setCompNiche] = useState<NicheType>('clinica_estetica');
   const [compHasScheduling, setCompHasScheduling] = useState<boolean>(true);
-  const [compWhatsappSelfBooking, setCompWhatsappSelfBooking] = useState<boolean>(false);
-  const [compPublicBookingLink, setCompPublicBookingLink] = useState<boolean>(false);
+  const [compWhatsappSelfBooking, setCompWhatsappSelfBooking] = useState<boolean>(true);
+  const [compPublicBookingLink, setCompPublicBookingLink] = useState<boolean>(true);
+  const [compWhatsappOrders, setCompWhatsappOrders] = useState<boolean>(false);
   const [compSocialChannels, setCompSocialChannels] = useState<boolean>(false);
   const [compSocialAiTriage, setCompSocialAiTriage] = useState<boolean>(false);
   const [compSocialKanbanSync, setCompSocialKanbanSync] = useState<boolean>(false);
@@ -170,14 +181,34 @@ export const RedesSociaisScreen: React.FC = () => {
 
   const handleSelectCompanyNiche = (nextNiche: NicheType) => {
     setCompNiche(nextNiche);
+    const bp = getNicheBlueprint(nextNiche);
     const seg = segments.find((s) => s.id === nextNiche);
-    if (seg && typeof seg.hasScheduling === 'boolean') {
-      setCompHasScheduling(seg.hasScheduling);
-      if (!seg.hasScheduling) {
-        setCompWhatsappSelfBooking(false);
-        setCompPublicBookingLink(false);
-      }
+    const nextSched =
+      bp !== null
+        ? bp.defaultFeatures.scheduling
+        : seg && typeof seg.hasScheduling === 'boolean'
+        ? seg.hasScheduling
+        : SCHEDULING_DEFAULT_NICHES.has(nextNiche);
+    const nextOrders =
+      bp !== null
+        ? bp.defaultFeatures.whatsappOrders
+        : seg && typeof seg.hasWhatsappOrders === 'boolean'
+        ? seg.hasWhatsappOrders
+        : WHATSAPP_ORDERS_DEFAULT_NICHES.has(nextNiche);
+
+    setCompHasScheduling(nextSched);
+    if (nextSched) {
+      setCompWhatsappSelfBooking(
+        bp ? bp.defaultFeatures.whatsappSelfBooking : DEFAULT_PLAN_FEATURES[compPlan].whatsappSelfBooking
+      );
+      setCompPublicBookingLink(
+        bp ? bp.defaultFeatures.publicBookingLink : DEFAULT_PLAN_FEATURES[compPlan].publicBookingLink
+      );
+    } else {
+      setCompWhatsappSelfBooking(false);
+      setCompPublicBookingLink(false);
     }
+    setCompWhatsappOrders(nextOrders);
   };
 
   const handleToggleCompanySchedulingChoice = async (useScheduling: boolean) => {
@@ -471,17 +502,30 @@ export const RedesSociaisScreen: React.FC = () => {
     setEditingCompanyId(null);
     setCompName('');
     setCompCnpj('');
-    const defaultSeg = segments[0] || { id: 'clinica_estetica', hasScheduling: true };
+    const defaultSeg = segments[0] || {
+      id: 'advocacia',
+      hasScheduling: true,
+      hasWhatsappOrders: false,
+    };
     setCompNiche(defaultSeg.id);
-    const initialScheduling = Boolean(defaultSeg.hasScheduling ?? true);
+    const bp = getNicheBlueprint(defaultSeg.id);
+    const initialScheduling = bp
+      ? bp.defaultFeatures.scheduling
+      : Boolean(defaultSeg.hasScheduling ?? true);
+    const initialOrders = bp
+      ? bp.defaultFeatures.whatsappOrders
+      : Boolean(defaultSeg.hasWhatsappOrders ?? WHATSAPP_ORDERS_DEFAULT_NICHES.has(defaultSeg.id));
     setCompHasScheduling(initialScheduling);
+    setCompWhatsappOrders(initialOrders);
     const defaultPlan: SaasPlanId = 'profissional';
     setCompPlan(defaultPlan);
     setCompWhatsappSelfBooking(
-      initialScheduling && DEFAULT_PLAN_FEATURES[defaultPlan].whatsappSelfBooking
+      initialScheduling &&
+        (bp ? bp.defaultFeatures.whatsappSelfBooking : DEFAULT_PLAN_FEATURES[defaultPlan].whatsappSelfBooking)
     );
     setCompPublicBookingLink(
-      initialScheduling && DEFAULT_PLAN_FEATURES[defaultPlan].publicBookingLink
+      initialScheduling &&
+        (bp ? bp.defaultFeatures.publicBookingLink : DEFAULT_PLAN_FEATURES[defaultPlan].publicBookingLink)
     );
     setCompSocialChannels(DEFAULT_PLAN_FEATURES[defaultPlan].socialChannels);
     setCompSocialAiTriage(DEFAULT_PLAN_FEATURES[defaultPlan].socialAiTriage);
@@ -508,6 +552,7 @@ export const RedesSociaisScreen: React.FC = () => {
     const seg = segments.find((s) => s.id === targetNiche);
     const resolvedFeatures = resolveCompanyFeatures({
       id: comp.id,
+      niche: targetNiche,
       hasScheduling:
         typeof comp.hasScheduling === 'boolean'
           ? comp.hasScheduling
@@ -517,6 +562,7 @@ export const RedesSociaisScreen: React.FC = () => {
     setCompHasScheduling(resolvedFeatures.scheduling);
     setCompWhatsappSelfBooking(resolvedFeatures.whatsappSelfBooking);
     setCompPublicBookingLink(resolvedFeatures.publicBookingLink);
+    setCompWhatsappOrders(resolvedFeatures.whatsappOrders);
     setCompSocialChannels(resolvedFeatures.socialChannels);
     setCompSocialAiTriage(resolvedFeatures.socialAiTriage);
     setCompSocialKanbanSync(resolvedFeatures.socialKanbanSync);
@@ -593,6 +639,7 @@ export const RedesSociaisScreen: React.FC = () => {
         scheduling: compHasScheduling,
         whatsappSelfBooking: compHasScheduling && compWhatsappSelfBooking,
         publicBookingLink: compHasScheduling && compPublicBookingLink,
+        whatsappOrders: compWhatsappOrders,
         socialChannels: compSocialChannels,
         socialAiTriage: compSocialChannels && compSocialAiTriage,
         socialKanbanSync: compSocialChannels && compSocialKanbanSync,
@@ -1080,6 +1127,13 @@ export const RedesSociaisScreen: React.FC = () => {
                             <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-teal-50 text-teal-700 border border-teal-200">
                               <Link2 className="w-3.5 h-3.5" />
                               Link Agendamento
+                            </span>
+                          )}
+
+                          {resolveCompanyFeatures(comp).whatsappOrders && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                              <ShoppingBag className="w-3.5 h-3.5" />
+                              Pedidos WhatsApp
                             </span>
                           )}
 
@@ -1682,7 +1736,9 @@ export const RedesSociaisScreen: React.FC = () => {
                     >
                       {segments.map((seg) => (
                         <option key={seg.id} value={seg.id}>
-                          {seg.label} {seg.hasScheduling ? '• (Com Agendamento)' : ''}
+                          {seg.label}
+                          {seg.hasScheduling ? ' • (Agendamento)' : ''}
+                          {seg.hasWhatsappOrders ? ' • (Pedidos WhatsApp)' : ''}
                         </option>
                       ))}
                       {!segments.some((s) => s.id === compNiche) && compNiche && (
@@ -1791,6 +1847,46 @@ export const RedesSociaisScreen: React.FC = () => {
                       </button>
                     </div>
                   </div>
+
+                  {/* Preview automático das particularidades do nicho */}
+                  {(() => {
+                    const activeBlueprint = getNicheBlueprint(compNiche);
+                    if (!activeBlueprint) return null;
+                    return (
+                      <div className="sm:col-span-2 rounded-xl border border-violet-200 bg-violet-50/60 p-3.5 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs font-bold text-violet-950">
+                            <Sparkles className="w-4 h-4 text-[#6D28D9]" />
+                            Pacote pronto do nicho: {activeBlueprint.label}
+                          </div>
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-white border border-violet-200 text-violet-800">
+                            {activeBlueprint.category === 'pedidos'
+                              ? 'Pedidos & Cardápio WhatsApp'
+                              : 'Autoagendamento & Agenda'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 leading-relaxed">
+                          {activeBlueprint.summary}
+                        </p>
+                        <ul className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-0.5">
+                          {activeBlueprint.highlights.map((hl, idx) => (
+                            <li
+                              key={idx}
+                              className="flex items-start gap-1.5 text-[11px] text-slate-700"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                              <span>{hl}</span>
+                            </li>
+                          ))}
+                        </ul>
+                        {!editingCompanyId && (
+                          <div className="text-[11px] text-violet-700 font-medium pt-0.5">
+                            Ao cadastrar a empresa, setores, etiquetas, funil, respostas rápidas, horários, menu do bot e {activeBlueprint.category === 'pedidos' ? 'cardápio inicial' : 'serviços/profissionais de agenda'} já vêm prontos automaticamente.
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -2039,6 +2135,24 @@ export const RedesSociaisScreen: React.FC = () => {
                         </div>
                         <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
                           Página exclusiva para o cliente agendar pelo celular (enviada no WhatsApp e copiável na Agenda).
+                        </p>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-white border border-slate-200 hover:border-amber-300 cursor-pointer transition-colors">
+                      <input
+                        type="checkbox"
+                        checked={compWhatsappOrders}
+                        onChange={(e) => setCompWhatsappOrders(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-amber-600 focus:ring-amber-600"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                          <ShoppingBag className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                          Pedidos pelo WhatsApp (Cardápio / Delivery)
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                          Libera a aba Pedidos WhatsApp, cardápio/catálogo interativo 24h, cálculo de entrega e avisos de status.
                         </p>
                       </div>
                     </label>

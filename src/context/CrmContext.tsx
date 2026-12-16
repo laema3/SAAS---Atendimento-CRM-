@@ -51,6 +51,7 @@ import {
   TeamUser,
   UserRole,
   WhatsAppConnectionLine,
+  WhatsAppOrderItem,
   ALL_MENU_SECTIONS,
   DEFAULT_CLOSING_CLIENT_MESSAGE,
   DEFAULT_CLOSING_REASONS,
@@ -71,6 +72,11 @@ import {
   formatIsoDateBr,
   processWhatsAppBookingTurn,
 } from '../utils/schedulingHelpers';
+import {
+  WaOrderSession,
+  formatCurrencyBrl,
+  processWhatsAppOrderTurn,
+} from '../utils/whatsappOrderHelpers';
 import {
   INITIAL_COMPANY,
   INITIAL_NOTIFICATIONS,
@@ -2235,6 +2241,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     | 'hasScheduling'
     | 'enabledFeatures'
     | 'schedulingConfig'
+    | 'orderConfig'
     | 'businessHours'
     | 'chatbot'
     | 'settings'
@@ -2265,6 +2272,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       hasScheduling: comp.hasScheduling,
       enabledFeatures: comp.enabledFeatures,
       schedulingConfig: comp.schedulingConfig,
+      orderConfig: comp.orderConfig,
       businessHours: comp.businessHours,
       chatbot: comp.chatbot,
       settings: comp.settings,
@@ -2361,6 +2369,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       contacts: comp.contacts,
       conversations: comp.conversations,
       appointments: comp.appointments,
+      orders: comp.orders || [],
       deals: comp.deals,
       followups: comp.followups,
       invoices: comp.invoices,
@@ -2522,6 +2531,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ? remoteConfig.enabledFeatures
             : prev.enabledFeatures,
         schedulingConfig: remoteConfig.schedulingConfig ?? prev.schedulingConfig,
+        orderConfig: remoteConfig.orderConfig ?? prev.orderConfig,
         businessHours: remoteConfig.businessHours ?? prev.businessHours,
         chatbot: remoteConfig.chatbot ?? prev.chatbot,
         settings: remoteConfig.settings
@@ -2816,12 +2826,28 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ? localRaw.invoices
         : [];
 
+    const mergedOrdersMap = new Map<string, WhatsAppOrderItem>();
+    for (const o of Array.isArray(localRaw.orders) ? localRaw.orders : []) {
+      if (o?.id) mergedOrdersMap.set(o.id, o);
+    }
+    for (const o of Array.isArray(serverWs.orders) ? serverWs.orders : []) {
+      if (!o?.id) continue;
+      const prevO = mergedOrdersMap.get(o.id);
+      if (!prevO || (o.updatedAtMs || o.createdAtMs || 0) >= (prevO.updatedAtMs || prevO.createdAtMs || 0)) {
+        mergedOrdersMap.set(o.id, o);
+      }
+    }
+    const mergedOrders = Array.from(mergedOrdersMap.values()).sort(
+      (a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0)
+    );
+
     return {
       workspace: upgradeToLSGuaratoWorkspace({
         ...serverWs,
         contacts: mergedContacts,
         conversations: mergedConversations,
         internalMessages: mergedInternalMessages,
+        orders: mergedOrders,
         followups: mergedFollowups,
         deals: mergedDeals,
         invoices: mergedInvoices,
@@ -3289,6 +3315,23 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
 
+      const mergedOrdersMap = new Map<string, WhatsAppOrderItem>();
+      if (!isAuthoritativeReset) {
+        for (const o of Array.isArray(prev.orders) ? prev.orders : []) {
+          if (o?.id) mergedOrdersMap.set(o.id, o);
+        }
+      }
+      for (const o of Array.isArray(remoteCompany.orders) ? remoteCompany.orders : []) {
+        if (!o?.id) continue;
+        const prevO = mergedOrdersMap.get(o.id);
+        if (!prevO || (o.updatedAtMs || o.createdAtMs || 0) >= (prevO.updatedAtMs || prevO.createdAtMs || 0)) {
+          mergedOrdersMap.set(o.id, o);
+        }
+      }
+      const finalOrders = Array.from(mergedOrdersMap.values()).sort(
+        (a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0)
+      );
+
       const nextWorkspace = upgradeToLSGuaratoWorkspace({
         ...remoteCompany,
         ...configOverlay,
@@ -3306,6 +3349,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         appointments: Array.isArray(remoteCompany.appointments)
           ? remoteCompany.appointments
           : prev.appointments || [],
+        orders: finalOrders,
+        orderConfig: preserveAuthoritativeConfig
+          ? prev.orderConfig
+          : remoteCompany.orderConfig || prev.orderConfig,
         businessHours: preserveAuthoritativeConfig
           ? prev.businessHours
           : remoteCompany.businessHours || prev.businessHours || INITIAL_COMPANY.businessHours,
@@ -3990,6 +4037,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const seenFollowUpEventsRef = useRef<Set<string>>(new Set());
   const autoReplyCooldownRef = useRef<Map<string, number>>(new Map());
   const waBookingSessionsRef = useRef<Map<string, WhatsAppBookingSession>>(new Map());
+  const waOrderSessionsRef = useRef<Map<string, WaOrderSession>>(new Map());
   const aiTriageInFlightRef = useRef<Set<string>>(new Set());
   const autoCloseTriggeredRef = useRef<Set<string>>(new Set());
   const activeCompanyRef = useRef<CompanyWorkspace>(activeCompany);
@@ -4006,6 +4054,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     seenIncomingIdsRef.current.clear();
     seenAlertedClientMsgIdsRef.current.clear();
     waBookingSessionsRef.current.clear();
+    waOrderSessionsRef.current.clear();
     aiTriageInFlightRef.current.clear();
     autoCloseTriggeredRef.current.clear();
     lastAutoSyncedContactsCountRef.current = -1;
@@ -4904,9 +4953,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   autoReplyCooldownRef.current.delete(`ooh:${normalizedIncomingKey}`);
                   autoReplyCooldownRef.current.delete(`booking-link:${normalizedIncomingKey}`);
                   waBookingSessionsRef.current.delete(bookingSessionKey);
+                  waOrderSessionsRef.current.delete(bookingSessionKey);
                 }
                 if (wasClaimedByHuman) {
                   waBookingSessionsRef.current.delete(bookingSessionKey);
+                  waOrderSessionsRef.current.delete(bookingSessionKey);
                 }
 
                 let autoReplyText: string | null = null;
@@ -4915,7 +4966,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 let autoRouteSectorId: string | undefined;
                 let waitingForHumanAgent = false;
                 let bookingHandled = false;
+                let orderHandled = false;
                 let createdBookingAppointment: AppointmentItem | null = null;
+                let createdWhatsAppOrder: WhatsAppOrderItem | null = null;
 
                 const companyFeatures = resolveCompanyFeatures(currentComp);
                 const publicBookingUrl = companyFeatures.publicBookingLink
@@ -4928,6 +4981,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     ? `\n\n📅 _Para agendar um horário automaticamente por aqui, digite *agendar*._`
                     : companyFeatures.scheduling && publicBookingUrl
                     ? `\n\n📅 _Agende seu horário online:_ ${publicBookingUrl}`
+                    : '';
+                const orderWelcomeHint =
+                  companyFeatures.whatsappOrders && currentComp.orderConfig?.enabled !== false
+                    ? `\n\n🛒 _Para ver o cardápio e fazer seu pedido automaticamente, digite *pedir* ou *cardápio*._`
                     : '';
 
                 const chatbotEnabled = currentComp.chatbot.enabled !== false;
@@ -5022,8 +5079,59 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   }
                 }
 
-                if (bookingHandled) {
-                  // Handled by self-booking engine; skip generic OOH / AI / welcome menu for this turn
+                // 24/7 Interactive WhatsApp Orders & Delivery Catalog Bot
+                if (
+                  !bookingHandled &&
+                  chatbotEnabled &&
+                  companyFeatures.whatsappOrders &&
+                  currentComp.orderConfig?.enabled !== false &&
+                  !wasClaimedByHuman &&
+                  mergedConv &&
+                  mergedConv.status !== 'finalizada' &&
+                  trimmedIncoming
+                ) {
+                  const matchedContactForOrder = preview.nextContacts.find(
+                    (ct) => ct.id === mergedConv.contactId
+                  );
+                  const orderClientName =
+                    matchedContactForOrder?.name || msg.pushName || msg.phone;
+                  const existingOrderSession =
+                    waOrderSessionsRef.current.get(bookingSessionKey) || null;
+
+                  const orderTurn = processWhatsAppOrderTurn({
+                    company: currentComp,
+                    existingSession: existingOrderSession,
+                    incomingText: trimmedIncoming,
+                    clientName: orderClientName,
+                    clientPhone: msg.phone,
+                    contactId: mergedConv.contactId,
+                    conversationId: mergedConv.id,
+                  });
+
+                  if (orderTurn.handled && orderTurn.replyText) {
+                    orderHandled = true;
+                    if (orderTurn.nextSession) {
+                      waOrderSessionsRef.current.set(
+                        bookingSessionKey,
+                        orderTurn.nextSession
+                      );
+                    } else {
+                      waOrderSessionsRef.current.delete(bookingSessionKey);
+                    }
+                    autoReplyText = orderTurn.replyText;
+                    autoReplySenderName = 'Pedidos WhatsApp';
+                    autoReplyDedupeKey = `auto-order-${msg.id}`;
+                    if (orderTurn.cancelledByUser) {
+                      waitingForHumanAgent = true;
+                    }
+                    if (orderTurn.createdOrder) {
+                      createdWhatsAppOrder = orderTurn.createdOrder;
+                    }
+                  }
+                }
+
+                if (bookingHandled || orderHandled) {
+                  // Handled by self-booking or WhatsApp orders engine; skip generic OOH / AI / welcome menu for this turn
                 } else if (
                   chatbotEnabled &&
                   !hoursEval.isOpen &&
@@ -5397,8 +5505,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                           }
                         );
                         autoReplyText = menuLines
-                          ? `${welcomeText}\n\n${menuLines}${bookingWelcomeHint}`
-                          : `${welcomeText}${bookingWelcomeHint}`;
+                          ? `${welcomeText}\n\n${menuLines}${bookingWelcomeHint}${orderWelcomeHint}`
+                          : `${welcomeText}${bookingWelcomeHint}${orderWelcomeHint}`;
                         autoReplySenderName = 'Atendimento automático (Boas-vindas)';
                         autoReplyDedupeKey = `auto-welcome-${msg.id}`;
                       }
@@ -5409,6 +5517,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 if (autoReplyText) {
                   const finalTextToSend = autoReplyText;
                   const newAppt = createdBookingAppointment;
+                  const newOrder = createdWhatsAppOrder;
                   const autoChatMsg = {
                     id: `wa-auto-${msg.id}`,
                     sender: 'agent' as const,
@@ -5429,6 +5538,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                         timestampMs: Date.now() + 1,
                       }
                     : null;
+                  const orderSysMsg = newOrder
+                    ? {
+                        id: `sys-ord-${newOrder.id}`,
+                        sender: 'system' as const,
+                        type: 'system' as const,
+                        text: `Pedido ${newOrder.orderNumber} recebido pelo WhatsApp (${newOrder.fulfillmentType === 'entrega' ? 'Entrega' : 'Retirada'} · ${formatCurrencyBrl(newOrder.total)} · ${newOrder.paymentMethod}).`,
+                        timestamp: timeStr,
+                        timestampMs: Date.now() + 2,
+                      }
+                    : null;
 
                   hasPendingLocalWorkspaceEditRef.current = true;
                   isApplyingRemoteRef.current = false;
@@ -5443,9 +5562,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       );
                       const nextMsgs = alreadyLogged
                         ? c.messages
-                        : bookingSysMsg
-                        ? [...c.messages, autoChatMsg, bookingSysMsg]
-                        : [...c.messages, autoChatMsg];
+                        : [
+                            ...c.messages,
+                            autoChatMsg,
+                            ...(bookingSysMsg ? [bookingSysMsg] : []),
+                            ...(orderSysMsg ? [orderSysMsg] : []),
+                          ];
                       return {
                         ...c,
                         sectorId: autoRouteSectorId || c.sectorId,
@@ -5485,11 +5607,17 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       newAppt && !prevAppts.some((a) => a.id === newAppt.id)
                         ? [newAppt, ...prevAppts]
                         : prevAppts;
+                    const prevOrders = Array.isArray(comp.orders) ? comp.orders : [];
+                    const nextOrders =
+                      newOrder && !prevOrders.some((o) => o.id === newOrder.id)
+                        ? [newOrder, ...prevOrders]
+                        : prevOrders;
                     return {
                       ...comp,
                       conversations: nextConversations,
                       deals: nextDeals,
                       appointments: nextAppointments,
+                      orders: nextOrders,
                       whatsapp: {
                         ...comp.whatsapp,
                         messagesToday: comp.whatsapp.messagesToday + 1,
@@ -5513,6 +5641,31 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                         ...prev,
                       ].slice(0, 20)
                     );
+                  }
+
+                  if (newOrder) {
+                    setNotifications((prev) =>
+                      [
+                        {
+                          id: `notif-ord-${newOrder.id}`,
+                          type: 'mensagem' as const,
+                          title: `Novo pedido ${newOrder.orderNumber} via WhatsApp`,
+                          description: `${newOrder.clientName} · ${formatCurrencyBrl(newOrder.total)} (${newOrder.fulfillmentType === 'entrega' ? 'Delivery' : 'Retirada'})`,
+                          time: timeStr,
+                          read: false,
+                          targetSection: 'pedidos' as const,
+                          targetId: newOrder.id,
+                        },
+                        ...prev,
+                      ].slice(0, 20)
+                    );
+                    dispatchAttentionAlert({
+                      title: `Novo pedido ${newOrder.orderNumber}`,
+                      description: `${newOrder.clientName} · ${formatCurrencyBrl(newOrder.total)}`,
+                      tag: `ord-${newOrder.id}`,
+                      targetSection: 'pedidos',
+                      targetId: newOrder.id,
+                    });
                   }
 
                   void sendWhatsAppMessage(

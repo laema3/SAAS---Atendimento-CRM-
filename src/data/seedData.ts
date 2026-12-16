@@ -16,29 +16,65 @@ export const NICHE_META: Record<
   CompanyNiche,
   { label: string; fieldLabel: string; propertyLabel: string; placeholder: string }
 > = {
-  clinica_estetica: {
-    label: 'Clínica de Estética',
-    fieldLabel: 'Procedimento / Tratamento',
-    propertyLabel: 'Área / Protocolo',
-    placeholder: 'Ex.: Limpeza de pele, drenagem linfática, botox',
-  },
-  academia: {
-    label: 'Academia / Studio',
-    fieldLabel: 'Modalidade / Treino',
-    propertyLabel: 'Plano / Objetivo',
-    placeholder: 'Ex.: Musculação, avaliação física, pilates',
-  },
-  salao_beleza: {
-    label: 'Salão de Beleza',
-    fieldLabel: 'Serviço desejado',
-    propertyLabel: 'Preferência / Profissional',
-    placeholder: 'Ex.: Corte e escova, mechas, manicure',
+  advocacia: {
+    label: 'Advocacia',
+    fieldLabel: 'Área jurídica / Demanda',
+    propertyLabel: 'Tipo de caso / Processo',
+    placeholder: 'Ex.: Trabalhista, Cível, Previdenciário, Contrato',
   },
   barbearia: {
     label: 'Barbearia',
     fieldLabel: 'Corte / Barba',
     propertyLabel: 'Barbeiro / Estilo',
     placeholder: 'Ex.: Combo corte + barba, degradê, sobrancelha',
+  },
+  clinica_odontologica: {
+    label: 'Clínica Odontológica',
+    fieldLabel: 'Tratamento / Procedimento',
+    propertyLabel: 'Convênio / Particular',
+    placeholder: 'Ex.: Avaliação, limpeza, clareamento, ortodontia, implante',
+  },
+  clinica_estetica: {
+    label: 'Clínica de Estética',
+    fieldLabel: 'Procedimento / Tratamento',
+    propertyLabel: 'Área / Protocolo',
+    placeholder: 'Ex.: Limpeza de pele, drenagem linfática, botox, laser',
+  },
+  salao_beleza: {
+    label: 'Salão de Beleza',
+    fieldLabel: 'Serviço desejado',
+    propertyLabel: 'Preferência / Profissional',
+    placeholder: 'Ex.: Corte e escova, mechas, manicure, maquiagem',
+  },
+  padaria: {
+    label: 'Padaria',
+    fieldLabel: 'Pedido / Encomenda',
+    propertyLabel: 'Entrega / Retirada',
+    placeholder: 'Ex.: Pão francês, bolo confeitado, kit café da manhã, salgados',
+  },
+  lanchonete: {
+    label: 'Lanchonete',
+    fieldLabel: 'Lanche / Combo',
+    propertyLabel: 'Entrega / Retirada',
+    placeholder: 'Ex.: X-Salada, porção de batata, suco natural, combo',
+  },
+  hamburgueria: {
+    label: 'Hamburgueria',
+    fieldLabel: 'Burger / Combo',
+    propertyLabel: 'Ponto da carne / Delivery',
+    placeholder: 'Ex.: Smash duplo, burger artesanal, combo com fritas e milkshake',
+  },
+  supermercado: {
+    label: 'Supermercado',
+    fieldLabel: 'Pedido / Lista de compras',
+    propertyLabel: 'Perfil do cliente / Entrega',
+    placeholder: 'Ex.: Compras da semana, hortifrúti, açougue, cesta básica',
+  },
+  academia: {
+    label: 'Academia / Studio',
+    fieldLabel: 'Modalidade / Treino',
+    propertyLabel: 'Plano / Objetivo',
+    placeholder: 'Ex.: Musculação, avaliação física, pilates',
   },
   profissionais_agendamento: {
     label: 'Profissionais / Consultório',
@@ -57,12 +93,6 @@ export const NICHE_META: Record<
     fieldLabel: 'Madeira / Material',
     propertyLabel: 'Tipo de obra',
     placeholder: 'Ex.: Vigas de garapeira, compensado naval, deck cumaru',
-  },
-  supermercado: {
-    label: 'Supermercado',
-    fieldLabel: 'Pedido / Categoria',
-    propertyLabel: 'Perfil do cliente',
-    placeholder: 'Ex.: Cesta básica empresarial, hortifrúti atacado',
   },
   outro: {
     label: 'Outro segmento',

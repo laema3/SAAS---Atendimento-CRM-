@@ -21,10 +21,17 @@ import type {
 import {
   DEFAULT_CLOSING_REASONS,
   DEFAULT_MASTER_SECTIONS,
+  DEFAULT_SAAS_SEGMENTS,
   DEFAULT_SCHEDULING_CONFIG,
   LAEMA_MASTER_PASS_REV,
+  SCHEDULING_DEFAULT_NICHES,
+  WHATSAPP_ORDERS_DEFAULT_NICHES,
   resolveCompanyFeatures,
 } from '../src/types/crm.ts';
+import {
+  buildDefaultOrderConfigForNiche,
+  getNicheBlueprint,
+} from '../src/data/nicheBlueprints.ts';
 import {
   hasPostgresConfig,
   initPostgresStore,
@@ -1118,10 +1125,35 @@ export async function saveCompanyWorkspaceRecord(
       );
     }
 
+    const orderById = new Map<string, Record<string, unknown>>();
+    const existingOrders = Array.isArray(existingWs.orders)
+      ? (existingWs.orders as Array<Record<string, unknown>>)
+      : [];
+    const incomingOrders = Array.isArray(incomingWorkspace.orders)
+      ? (incomingWorkspace.orders as Array<Record<string, unknown>>)
+      : [];
+    for (const o of existingOrders) {
+      if (o && typeof o.id === 'string' && o.id) orderById.set(o.id, o);
+    }
+    for (const o of incomingOrders) {
+      if (!o || typeof o.id !== 'string' || !o.id) continue;
+      const prev = orderById.get(o.id);
+      if (!prev) {
+        orderById.set(o.id, o);
+      } else {
+        const prevTs = Number(prev.updatedAtMs || prev.createdAtMs || 0);
+        const nextTs = Number(o.updatedAtMs || o.createdAtMs || 0);
+        orderById.set(o.id, nextTs >= prevTs ? { ...prev, ...o } : prev);
+      }
+    }
+
     return {
       ...incomingWorkspace,
       contacts: Array.from(contactById.values()),
       conversations: Array.from(convById.values()),
+      orders: Array.from(orderById.values()).sort(
+        (a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0)
+      ),
     };
   };
 
@@ -1426,20 +1458,13 @@ export async function saveSaasRegistry(
   await Promise.all([diskTask, pgTask]);
 }
 
-const SCHEDULING_DEFAULT_NICHES = new Set([
-  'clinica_estetica',
-  'academia',
-  'salao_beleza',
-  'barbearia',
-  'profissionais_agendamento',
-]);
-
 export function buildNewTenantWorkspace(params: {
   id: string;
   name: string;
   cnpj: string;
   niche: CompanyNiche;
   hasScheduling?: boolean;
+  hasWhatsappOrders?: boolean;
   enabledFeatures?: Partial<CompanyFeatureFlags>;
   status: SaasCompanyStatus;
   plan: SaasPlanId;
@@ -1451,22 +1476,39 @@ export function buildNewTenantWorkspace(params: {
   masterPassword: string;
   masterLinkedCompanyIds?: string[];
 }): CompanyWorkspace {
+  const blueprint = getNicheBlueprint(params.niche);
+
   const effectiveHasScheduling =
     typeof params.enabledFeatures?.scheduling === 'boolean'
       ? params.enabledFeatures.scheduling
       : typeof params.hasScheduling === 'boolean'
       ? params.hasScheduling
+      : blueprint
+      ? blueprint.defaultFeatures.scheduling
       : SCHEDULING_DEFAULT_NICHES.has(params.niche);
+
+  const effectiveHasWhatsappOrders =
+    typeof params.enabledFeatures?.whatsappOrders === 'boolean'
+      ? params.enabledFeatures.whatsappOrders
+      : typeof params.hasWhatsappOrders === 'boolean'
+      ? params.hasWhatsappOrders
+      : blueprint
+      ? blueprint.defaultFeatures.whatsappOrders
+      : WHATSAPP_ORDERS_DEFAULT_NICHES.has(params.niche);
 
   const resolvedFeatures = resolveCompanyFeatures({
     id: params.id,
+    niche: params.niche,
     hasScheduling: effectiveHasScheduling,
     enabledFeatures: {
+      ...(blueprint?.defaultFeatures || {}),
       ...params.enabledFeatures,
       scheduling: effectiveHasScheduling,
+      whatsappOrders: effectiveHasWhatsappOrders,
     },
   });
 
+  const companyNameTrimmed = params.name.trim();
   const initials =
     params.masterName
       .trim()
@@ -1475,35 +1517,38 @@ export function buildNewTenantWorkspace(params: {
       .map((p) => p[0]?.toUpperCase() || '')
       .join('') || 'MA';
 
-  const defaultSectors = [
-    {
-      id: 'sec-comercial',
-      name: 'Comercial',
-      color: '#6D28D9',
-      description: 'Vendas, orçamentos e novos clientes.',
-      hours: 'Seg a Sex, 08:00 – 18:00',
-    },
-    {
-      id: 'sec-financeiro',
-      name: 'Financeiro',
-      color: '#059669',
-      description: 'Boletos, 2ª via, notas fiscais e cobranças.',
-      hours: 'Seg a Sex, 08:00 – 18:00',
-    },
-    {
-      id: 'sec-suporte',
-      name: 'Suporte / Atendimento',
-      color: '#0284C7',
-      description: 'Dúvidas gerais e acompanhamento de clientes.',
-      hours: 'Seg a Sex, 08:00 – 18:00',
-    },
-  ];
+  const defaultSectors = blueprint
+    ? blueprint.sectors.map((s) => ({ ...s }))
+    : [
+        {
+          id: 'sec-comercial',
+          name: 'Comercial',
+          color: '#6D28D9',
+          description: 'Vendas, orçamentos e novos clientes.',
+          hours: 'Seg a Sex, 08:00 – 18:00',
+        },
+        {
+          id: 'sec-financeiro',
+          name: 'Financeiro',
+          color: '#059669',
+          description: 'Boletos, 2ª via, notas fiscais e cobranças.',
+          hours: 'Seg a Sex, 08:00 – 18:00',
+        },
+        {
+          id: 'sec-suporte',
+          name: 'Suporte / Atendimento',
+          color: '#0284C7',
+          description: 'Dúvidas gerais e acompanhamento de clientes.',
+          hours: 'Seg a Sex, 08:00 – 18:00',
+        },
+      ];
 
   // Filter out 'redes_sociais' from normal client company master sections so only the SaaS Super Admin sees the global SaaS admin panel by default
   const clientMasterSections = DEFAULT_MASTER_SECTIONS.filter(
     (s) =>
       s !== 'redes_sociais' &&
       (resolvedFeatures.scheduling || s !== 'agendamentos') &&
+      (resolvedFeatures.whatsappOrders || s !== 'pedidos') &&
       (resolvedFeatures.socialChannels || s !== 'canais_sociais') &&
       (resolvedFeatures.marketingHub || s !== 'marketing')
   );
@@ -1530,6 +1575,9 @@ export function buildNewTenantWorkspace(params: {
   if (!resolvedFeatures.scheduling) {
     disabledSections.push('agendamentos');
   }
+  if (!resolvedFeatures.whatsappOrders) {
+    disabledSections.push('pedidos');
+  }
   if (!resolvedFeatures.socialChannels) {
     disabledSections.push('canais_sociais');
   }
@@ -1537,20 +1585,86 @@ export function buildNewTenantWorkspace(params: {
     disabledSections.push('marketing');
   }
 
+  const initialSchedulingConfig = blueprint?.schedulingConfig
+    ? {
+        ...blueprint.schedulingConfig,
+        enabled: resolvedFeatures.scheduling,
+        services: [...(blueprint.schedulingConfig.services || [])],
+        professionals: [...(blueprint.schedulingConfig.professionals || [])],
+      }
+    : {
+        ...DEFAULT_SCHEDULING_CONFIG,
+        enabled: resolvedFeatures.scheduling,
+      };
+
+  const initialOrderConfig = blueprint?.orderConfig
+    ? {
+        ...blueprint.orderConfig,
+        enabled: resolvedFeatures.whatsappOrders,
+        catalog: blueprint.orderConfig.catalog.map((item) => ({ ...item })),
+        paymentMethods: [...blueprint.orderConfig.paymentMethods],
+      }
+    : resolvedFeatures.whatsappOrders
+    ? buildDefaultOrderConfigForNiche(params.niche, true)
+    : undefined;
+
+  const chatbotWelcome = blueprint
+    ? blueprint.chatbotWelcomeTemplate.replace(/\{empresa\}/g, companyNameTrimmed)
+    : `Olá! 👋 Bem-vindo à *${companyNameTrimmed}*. Para agilizar seu atendimento, responda com o número da opção desejada:`;
+
+  const chatbotOptions = blueprint
+    ? blueprint.chatbotOptions.map((opt) => ({ ...opt }))
+    : [
+        {
+          id: 'opt-1',
+          number: 1,
+          label: 'Comercial e Orçamentos',
+          replyText:
+            'Perfeito! Encaminhei seu atendimento para o setor Comercial. Em instantes um consultor falará com você.',
+          action: 'enviar_setor' as const,
+          targetSectorId: 'sec-comercial',
+        },
+        {
+          id: 'opt-2',
+          number: 2,
+          label: 'Financeiro / 2ª via de boleto',
+          replyText:
+            'Certo! Encaminhei sua solicitação para o nosso setor Financeiro.',
+          action: 'enviar_setor' as const,
+          targetSectorId: 'sec-financeiro',
+        },
+        {
+          id: 'opt-3',
+          number: 3,
+          label: 'Suporte e Atendimento',
+          replyText:
+            'Nosso setor de Suporte já recebeu sua mensagem e vai responder em breve.',
+          action: 'enviar_setor' as const,
+          targetSectorId: 'sec-suporte',
+        },
+      ];
+
   return {
     ...INITIAL_COMPANY,
     id: params.id,
-    name: params.name.trim(),
+    name: companyNameTrimmed,
     cnpj: params.cnpj.trim(),
     logoUrl: undefined,
     niche: params.niche,
     hasScheduling: resolvedFeatures.scheduling,
     enabledFeatures: resolvedFeatures,
-    schedulingConfig: {
-      ...DEFAULT_SCHEDULING_CONFIG,
-      enabled: resolvedFeatures.scheduling,
-    },
+    schedulingConfig: initialSchedulingConfig,
     appointments: [],
+    orderConfig: initialOrderConfig,
+    orders: [],
+    businessHours: blueprint ? blueprint.businessHours : INITIAL_COMPANY.businessHours,
+    tags: blueprint ? blueprint.tags.map((t) => ({ ...t })) : INITIAL_COMPANY.tags,
+    funnelColumns: blueprint
+      ? blueprint.funnelColumns.map((c) => ({ ...c }))
+      : INITIAL_COMPANY.funnelColumns,
+    quickReplies: blueprint
+      ? blueprint.quickReplies.map((q) => ({ ...q }))
+      : INITIAL_COMPANY.quickReplies,
     whatsapp: {
       status: 'desconectado',
       number: '',
@@ -1570,51 +1684,25 @@ export function buildNewTenantWorkspace(params: {
       {
         id: `aud-init-${Date.now()}`,
         actorName: 'Painel Super Admin SaaS',
-        action: 'Criou ambiente isolado da empresa',
-        target: params.name.trim(),
+        action: blueprint
+          ? `Criou ambiente isolado com modelo do nicho ${blueprint.label}`
+          : 'Criou ambiente isolado da empresa',
+        target: companyNameTrimmed,
         timestamp: new Date().toLocaleDateString('pt-BR'),
       },
     ],
     dailyAttendances: [],
     chatbot: {
       ...INITIAL_COMPANY.chatbot,
-      welcomeMessage: `Olá! 👋 Bem-vindo à *${params.name.trim()}*. Para agilizar seu atendimento, responda com o número da opção desejada:`,
-      options: [
-        {
-          id: 'opt-1',
-          number: 1,
-          label: 'Comercial e Orçamentos',
-          replyText:
-            'Perfeito! Encaminhei seu atendimento para o setor Comercial. Em instantes um consultor falará com você.',
-          action: 'enviar_setor',
-          targetSectorId: 'sec-comercial',
-        },
-        {
-          id: 'opt-2',
-          number: 2,
-          label: 'Financeiro / 2ª via de boleto',
-          replyText:
-            'Certo! Encaminhei sua solicitação para o nosso setor Financeiro.',
-          action: 'enviar_setor',
-          targetSectorId: 'sec-financeiro',
-        },
-        {
-          id: 'opt-3',
-          number: 3,
-          label: 'Suporte e Atendimento',
-          replyText:
-            'Nosso setor de Suporte já recebeu sua mensagem e vai responder em breve.',
-          action: 'enviar_setor',
-          targetSectorId: 'sec-suporte',
-        },
-      ],
+      welcomeMessage: chatbotWelcome,
+      options: chatbotOptions,
     },
     templates: [
       {
         id: 'tpl-1',
         key: 'boas_vindas',
         name: 'Boas-vindas',
-        content: `Olá {nome}! Sou {atendente} da ${params.name.trim()}. Como posso ajudar você hoje?`,
+        content: `Olá {nome}! Sou {atendente} da ${companyNameTrimmed}. Como posso ajudar você hoje?`,
       },
       {
         id: 'tpl-2',
@@ -1641,7 +1729,7 @@ export function buildNewTenantWorkspace(params: {
         id: 'tpl-5',
         key: 'retomar_contato',
         name: 'Retomar contato',
-        content: `Olá {nome}! Aqui é {atendente} da ${params.name.trim()}. Passando para saber se ainda precisa de ajuda com o atendimento que conversamos.`,
+        content: `Olá {nome}! Aqui é {atendente} da ${companyNameTrimmed}. Passando para saber se ainda precisa de ajuda com o atendimento que conversamos.`,
       },
     ],
     closingReasons: DEFAULT_CLOSING_REASONS,
@@ -1670,21 +1758,7 @@ export function registerSaasRoutes(
 ): void {
   // --- Custom SaaS Segments / Niches Registry ---
   const SAAS_SEGMENTS_PG_KEY = 'saas_segments_registry';
-  const DEFAULT_SEGMENTS: SaasSegmentItem[] = [
-    { id: 'clinica_estetica', label: 'Clínica de Estética', hasScheduling: true },
-    { id: 'academia', label: 'Academia / Studio', hasScheduling: true },
-    { id: 'salao_beleza', label: 'Salão de Beleza', hasScheduling: true },
-    { id: 'barbearia', label: 'Barbearia', hasScheduling: true },
-    {
-      id: 'profissionais_agendamento',
-      label: 'Profissionais / Consultório (Com Agendamento)',
-      hasScheduling: true,
-    },
-    { id: 'controle_de_pragas', label: 'Controle de Pragas / Serviços', hasScheduling: false },
-    { id: 'madeireira', label: 'Madeireira / Materiais', hasScheduling: false },
-    { id: 'supermercado', label: 'Supermercado / Varejo', hasScheduling: false },
-    { id: 'outro', label: 'Outro Segmento / Geral', hasScheduling: false },
-  ];
+  const DEFAULT_SEGMENTS: SaasSegmentItem[] = DEFAULT_SAAS_SEGMENTS;
 
   const mergeWithDefaultSegments = (loaded: SaasSegmentItem[]): SaasSegmentItem[] => {
     const map = new Map<string, SaasSegmentItem>();
@@ -1701,6 +1775,10 @@ export function registerSaasRoutes(
           typeof item.hasScheduling === 'boolean'
             ? item.hasScheduling
             : existing?.hasScheduling ?? SCHEDULING_DEFAULT_NICHES.has(item.id),
+        hasWhatsappOrders:
+          typeof item.hasWhatsappOrders === 'boolean'
+            ? item.hasWhatsappOrders
+            : existing?.hasWhatsappOrders ?? WHATSAPP_ORDERS_DEFAULT_NICHES.has(item.id),
       });
     }
     return Array.from(map.values());
@@ -1800,6 +1878,7 @@ export function registerSaasRoutes(
 
         const effectiveEnabledFeatures = resolveCompanyFeatures({
           id: item.id,
+          niche: effectiveNiche,
           hasScheduling: effectiveHasScheduling,
           enabledFeatures:
             ws?.enabledFeatures || item.enabledFeatures
@@ -1882,7 +1961,7 @@ export function registerSaasRoutes(
         const masterPassword = (body?.masterPassword || '').trim();
         const niche: CompanyNiche = body?.niche || 'outro';
 
-        // Load segments and check/update scheduling linkage for this category
+        // Load segments and check/update scheduling & whatsappOrders linkage for this category
         const currentSegments = await loadSaasSegments();
         const segIdx = currentSegments.findIndex((s) => s.id === niche);
         const hasScheduling: boolean =
@@ -1893,6 +1972,13 @@ export function registerSaasRoutes(
             : segIdx >= 0
             ? Boolean(currentSegments[segIdx].hasScheduling)
             : SCHEDULING_DEFAULT_NICHES.has(niche);
+
+        const hasWhatsappOrders: boolean =
+          typeof body?.enabledFeatures?.whatsappOrders === 'boolean'
+            ? body.enabledFeatures.whatsappOrders
+            : segIdx >= 0 && typeof currentSegments[segIdx].hasWhatsappOrders === 'boolean'
+            ? Boolean(currentSegments[segIdx].hasWhatsappOrders)
+            : WHATSAPP_ORDERS_DEFAULT_NICHES.has(niche);
 
         // If user answered "Sim" (or explicitly toggled hasScheduling) when registering the company, link this category automatically to scheduling!
         if (typeof body?.hasScheduling === 'boolean' && segIdx >= 0) {
@@ -2067,12 +2153,14 @@ export function registerSaasRoutes(
 
             const mergedFeatures = resolveCompanyFeatures({
               id: companyId,
+              niche,
               hasScheduling,
               enabledFeatures: {
                 ...(currentSummary.enabledFeatures || {}),
                 ...(baseWs.enabledFeatures || {}),
                 ...(body.enabledFeatures || {}),
                 scheduling: hasScheduling,
+                whatsappOrders: hasWhatsappOrders,
               },
               disabledSections: baseWs.disabledSections,
             });
@@ -2081,6 +2169,7 @@ export function registerSaasRoutes(
               ? baseWs.disabledSections.filter(
                   (s) =>
                     s !== 'agendamentos' &&
+                    s !== 'pedidos' &&
                     s !== 'canais_sociais' &&
                     s !== 'marketing'
                 )
@@ -2091,6 +2180,9 @@ export function registerSaasRoutes(
             if (!mergedFeatures.scheduling) {
               nextDisabledSet.add('agendamentos');
             }
+            if (!mergedFeatures.whatsappOrders) {
+              nextDisabledSet.add('pedidos');
+            }
             if (!mergedFeatures.socialChannels) {
               nextDisabledSet.add('canais_sociais');
             }
@@ -2098,6 +2190,17 @@ export function registerSaasRoutes(
               nextDisabledSet.add('marketing');
             }
             const nextDisabled = Array.from(nextDisabledSet);
+
+            // Keep master user allowedSections synced when enabling/disabling Pedidos or Agendamentos
+            if (masterIdx >= 0 && Array.isArray(nextUsers[masterIdx].allowedSections)) {
+              const allowedSet = new Set<SectionId>(nextUsers[masterIdx].allowedSections!);
+              if (mergedFeatures.scheduling) allowedSet.add('agendamentos');
+              if (mergedFeatures.whatsappOrders) allowedSet.add('pedidos');
+              nextUsers[masterIdx] = {
+                ...nextUsers[masterIdx],
+                allowedSections: Array.from(allowedSet),
+              };
+            }
 
             updatedWs = {
               ...baseWs,
@@ -2110,6 +2213,12 @@ export function registerSaasRoutes(
                 ? { ...baseWs.schedulingConfig, enabled: mergedFeatures.scheduling }
                 : { ...DEFAULT_SCHEDULING_CONFIG, enabled: mergedFeatures.scheduling },
               appointments: Array.isArray(baseWs.appointments) ? baseWs.appointments : [],
+              orderConfig: baseWs.orderConfig
+                ? { ...baseWs.orderConfig, enabled: mergedFeatures.whatsappOrders }
+                : mergedFeatures.whatsappOrders
+                ? buildDefaultOrderConfigForNiche(niche, true)
+                : baseWs.orderConfig,
+              orders: Array.isArray(baseWs.orders) ? baseWs.orders : [],
               disabledSections: nextDisabled,
               users: nextUsers,
               saasStatus: status,
@@ -2129,12 +2238,14 @@ export function registerSaasRoutes(
 
           const finalUpdatedFeatures = resolveCompanyFeatures({
             id: companyId,
+            niche,
             hasScheduling,
             enabledFeatures: {
               ...(currentSummary.enabledFeatures || {}),
               ...(updatedWs?.enabledFeatures || {}),
               ...(body.enabledFeatures || {}),
               scheduling: hasScheduling,
+              whatsappOrders: hasWhatsappOrders,
             },
           });
 
@@ -2177,10 +2288,12 @@ export function registerSaasRoutes(
         );
         const newFeatures = resolveCompanyFeatures({
           id: companyId,
+          niche,
           hasScheduling,
           enabledFeatures: {
             ...(body?.enabledFeatures || {}),
             scheduling: hasScheduling,
+            whatsappOrders: hasWhatsappOrders,
           },
         });
         const newWorkspace = buildNewTenantWorkspace({
@@ -2189,6 +2302,7 @@ export function registerSaasRoutes(
           cnpj,
           niche,
           hasScheduling: newFeatures.scheduling,
+          hasWhatsappOrders: newFeatures.whatsappOrders,
           enabledFeatures: newFeatures,
           status,
           plan,
@@ -2852,7 +2966,12 @@ export function registerSaasRoutes(
     async (req: Request, res: Response) => {
       try {
         const body = req.body as
-          | { label?: string; id?: string; hasScheduling?: boolean }
+          | {
+              label?: string;
+              id?: string;
+              hasScheduling?: boolean;
+              hasWhatsappOrders?: boolean;
+            }
           | undefined;
         const label = (body?.label || '').trim();
         if (!label) {
@@ -2877,6 +2996,12 @@ export function registerSaasRoutes(
             : existingIdx >= 0
             ? Boolean(current[existingIdx].hasScheduling)
             : false;
+        const hasWhatsappOrders =
+          typeof body?.hasWhatsappOrders === 'boolean'
+            ? body.hasWhatsappOrders
+            : existingIdx >= 0
+            ? Boolean(current[existingIdx].hasWhatsappOrders)
+            : false;
 
         let savedSeg: SaasSegmentItem;
         if (existingIdx >= 0) {
@@ -2884,10 +3009,11 @@ export function registerSaasRoutes(
             id: current[existingIdx].id,
             label,
             hasScheduling,
+            hasWhatsappOrders,
           };
           current[existingIdx] = savedSeg;
         } else {
-          savedSeg = { id: rawId, label, hasScheduling };
+          savedSeg = { id: rawId, label, hasScheduling, hasWhatsappOrders };
           current.push(savedSeg);
         }
         await saveSaasSegments(current);
