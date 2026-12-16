@@ -4102,6 +4102,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const chatMsg = {
         id: expectedMsgId,
+        waMessageId: msg.id,
+        waParticipant: msg.participant || undefined,
         sender: isFromMeMsg ? ('agent' as const) : ('client' as const),
         type: (msg.type || 'text') as any,
         text: msg.text,
@@ -4111,6 +4113,18 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         duration: msg.duration,
         fileName: msg.fileName,
         read: silentHistory || isFromMeMsg || !isLiveRealtimeMsg,
+        replyTo: msg.quoted?.stanzaId
+          ? {
+              messageId: `wa-in-${msg.quoted.stanzaId}`,
+              waMessageId: msg.quoted.stanzaId,
+              sender: msg.quoted.fromMe ? ('agent' as const) : ('client' as const),
+              senderName: msg.quoted.fromMe
+                ? comp.name
+                : msg.quoted.senderName || resolvedContact.name || msg.pushName || msg.phone,
+              text: msg.quoted.text || 'Mensagem citada',
+              participant: msg.quoted.participant,
+            }
+          : undefined,
       };
 
       if (convIdx !== undefined) {

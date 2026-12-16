@@ -367,6 +367,16 @@ export interface ConversationAiSummary {
   messageCount: number;
 }
 
+export interface QuotedReplyRef {
+  messageId: string;
+  waMessageId?: string;
+  sender: 'client' | 'agent' | 'system';
+  senderName: string;
+  text: string;
+  type?: MessageType;
+  participant?: string;
+}
+
 export interface ChatMessage {
   id: string;
   sender: 'client' | 'agent' | 'system';
@@ -386,6 +396,9 @@ export interface ChatMessage {
   pixKey?: string;
   pixKeyType?: Exclude<PixKeyType, 'AUTO'>;
   pixDeliveryMode?: PixDeliveryMode;
+  waMessageId?: string;
+  waParticipant?: string;
+  replyTo?: QuotedReplyRef;
 }
 
 export interface Conversation {

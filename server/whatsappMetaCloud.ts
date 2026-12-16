@@ -514,6 +514,7 @@ export async function sendMetaCloudMessage(
     fileName?: string;
     templateName?: string;
     templateLang?: string;
+    replyToMessageId?: string;
   }
 ): Promise<{
   ok: boolean;
@@ -670,6 +671,10 @@ export async function sendMetaCloudMessage(
         body: cleanText,
       },
     };
+  }
+
+  if (params.replyToMessageId && params.replyToMessageId.trim()) {
+    payload.context = { message_id: params.replyToMessageId.trim() };
   }
 
   try {

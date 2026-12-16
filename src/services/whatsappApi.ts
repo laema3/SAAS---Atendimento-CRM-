@@ -75,6 +75,14 @@ export interface IncomingBaileysMessage {
   duration?: string;
   fileName?: string;
   fromMe?: boolean;
+  participant?: string;
+  quoted?: {
+    stanzaId: string;
+    text: string;
+    senderName?: string;
+    fromMe?: boolean;
+    participant?: string;
+  };
   timestamp: number;
   queuedAt?: number;
 }
@@ -313,6 +321,13 @@ export interface WhatsAppPixSendPayload {
   deliveryMode?: 'pix_button' | 'pix_button_and_text' | 'clean_text';
 }
 
+export interface WhatsAppReplyToPayload {
+  waMessageId: string;
+  text?: string;
+  fromMe?: boolean;
+  participant?: string;
+}
+
 export async function sendWhatsAppMessage(
   phone: string,
   text: string,
@@ -329,7 +344,8 @@ export async function sendWhatsAppMessage(
     templateLang?: string;
   },
   connectionId?: string,
-  pix?: WhatsAppPixSendPayload
+  pix?: WhatsAppPixSendPayload,
+  replyTo?: WhatsAppReplyToPayload
 ): Promise<{
   ok: boolean;
   jid?: string;
@@ -355,6 +371,7 @@ export async function sendWhatsAppMessage(
       templateName: template?.templateName,
       templateLang: template?.templateLang,
       pix,
+      replyTo,
       companyId: activeWhatsAppCompanyId,
       connectionId: connId,
     }),

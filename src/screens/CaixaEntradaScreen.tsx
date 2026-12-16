@@ -6,6 +6,7 @@ import {
   Check,
   CheckCheck,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -29,6 +30,7 @@ import {
   Phone,
   Plus,
   RefreshCw,
+  Reply,
   Search,
   Send,
   Smartphone,
@@ -50,6 +52,7 @@ import {
   DEFAULT_CLOSING_CLIENT_MESSAGE,
   DEFAULT_CLOSING_REASONS,
   QuickReply,
+  QuotedReplyRef,
   cleanPixKeyValue,
   getCompanyWhatsAppLines,
   getMenuSectionLabel,
@@ -290,6 +293,10 @@ export const CaixaEntradaScreen: React.FC = () => {
   const [selectedQuickReply, setSelectedQuickReply] = useState<QuickReply | null>(null);
   const [sendWithoutTitleToggle, setSendWithoutTitleToggle] = useState(false);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
+  const [replyingToMessage, setReplyingToMessage] = useState<QuotedReplyRef | null>(null);
+  const [openMessageMenuId, setOpenMessageMenuId] = useState<string | null>(null);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const messageInputRef = useRef<HTMLInputElement>(null);
   const [transferOpen, setTransferOpen] = useState(false);
   const [transferSectorId, setTransferSectorId] = useState('');
   const [transferAssigneeId, setTransferAssigneeId] = useState('');
@@ -1663,17 +1670,112 @@ export const CaixaEntradaScreen: React.FC = () => {
       activeConversation.claimedByAssignee === true
   );
 
+  useEffect(() => {
+    setReplyingToMessage(null);
+    setOpenMessageMenuId(null);
+  }, [selectedConversationId]);
+
+  useEffect(() => {
+    if (!openMessageMenuId) return;
+    const handleOutsideClick = () => setOpenMessageMenuId(null);
+    const handleKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setOpenMessageMenuId(null);
+    };
+    window.addEventListener('click', handleOutsideClick);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      window.removeEventListener('click', handleOutsideClick);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [openMessageMenuId]);
+
+  const resolveWaMessageId = (msg: ChatMessage): string | undefined => {
+    if (msg.waMessageId && msg.waMessageId.trim()) return msg.waMessageId.trim();
+    if (msg.id.startsWith('wa-in-')) return msg.id.slice('wa-in-'.length);
+    return undefined;
+  };
+
+  const handleStartReplyToMessage = (msg: ChatMessage) => {
+    setOpenMessageMenuId(null);
+    if (!isConversationClaimedByMe) {
+      showToast('Clique em "Assumir conversa" para responder esta mensagem.', 'warning');
+      return;
+    }
+    const authorName =
+      msg.sender === 'agent'
+        ? msg.senderName || activeUser.name || 'Você'
+        : activeContact?.name || 'Cliente';
+    const previewText =
+      msg.pixKey ||
+      msg.text ||
+      (msg.type === 'image'
+        ? '[Imagem]'
+        : msg.type === 'video'
+        ? '[Vídeo]'
+        : msg.type === 'audio'
+        ? '[Áudio]'
+        : msg.fileName
+        ? `[Arquivo] ${msg.fileName}`
+        : 'Mensagem');
+
+    setReplyingToMessage({
+      messageId: msg.id,
+      waMessageId: resolveWaMessageId(msg),
+      sender: msg.sender,
+      senderName: authorName,
+      text: previewText.trim().slice(0, 220),
+      type: msg.type,
+      participant: msg.waParticipant,
+    });
+    window.setTimeout(() => {
+      messageInputRef.current?.focus();
+    }, 30);
+  };
+
+  const scrollToQuotedMessage = (ref: QuotedReplyRef) => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    const selectors = [
+      `[data-msg-id="${CSS.escape(ref.messageId)}"]`,
+      ...(ref.waMessageId
+        ? [
+            `[data-wa-id="${CSS.escape(ref.waMessageId)}"]`,
+            `[data-msg-id="${CSS.escape(`wa-in-${ref.waMessageId}`)}"]`,
+          ]
+        : []),
+    ];
+    let targetEl: HTMLElement | null = null;
+    for (const sel of selectors) {
+      targetEl = container.querySelector(sel) as HTMLElement | null;
+      if (targetEl) break;
+    }
+    if (!targetEl) {
+      showToast('Mensagem original fora da visualização atual.', 'info');
+      return;
+    }
+    targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const foundId = targetEl.getAttribute('data-msg-id') || ref.messageId;
+    setHighlightedMessageId(foundId);
+    window.setTimeout(() => {
+      setHighlightedMessageId((prev) => (prev === foundId ? null : prev));
+    }, 1800);
+  };
+
   const handleSelectQuickReply = (qr: QuickReply) => {
     setMessageInput(qr.isPix ? cleanPixKeyValue(qr.content) : qr.content);
     setSelectedQuickReply(qr);
     setSendWithoutTitleToggle(true);
   };
 
-  const handleCopyMessageValue = async (msgId: string, valueToCopy: string) => {
+  const handleCopyMessageValue = async (
+    msgId: string,
+    valueToCopy: string,
+    toastLabel = 'Mensagem copiada para a área de transferência!'
+  ) => {
     try {
       await navigator.clipboard.writeText(valueToCopy);
       setCopiedMessageId(msgId);
-      showToast('Chave copiada para a área de transferência!', 'success');
+      showToast(toastLabel, 'success');
       window.setTimeout(() => {
         setCopiedMessageId((prev) => (prev === msgId ? null : prev));
       }, 2200);
@@ -1724,14 +1826,17 @@ export const CaixaEntradaScreen: React.FC = () => {
       ? matchedQuickReply?.pixDeliveryMode || 'pix_button'
       : undefined;
 
+    const activeReplyRef = replyingToMessage;
+    const localMsgId = `msg-${Date.now()}`;
     const newMsg: ChatMessage = {
-      id: `msg-${Date.now()}`,
+      id: localMsgId,
       sender: 'agent',
       senderName: omitSenderTitle ? undefined : activeUser.name,
       omitSenderName: omitSenderTitle || undefined,
       pixKey: isPixSend ? finalBody : undefined,
       pixKeyType: resolvedPixType,
       pixDeliveryMode,
+      replyTo: activeReplyRef || undefined,
       type: 'text',
       text: finalBody,
       timestamp: formatCurrentTime(),
@@ -1742,6 +1847,7 @@ export const CaixaEntradaScreen: React.FC = () => {
     setMessageInput('');
     setSelectedQuickReply(null);
     setSendWithoutTitleToggle(false);
+    setReplyingToMessage(null);
 
     const activeChannel: ChannelType =
       activeConversation.channel || activeContact?.channel || 'whatsapp';
@@ -1774,6 +1880,14 @@ export const CaixaEntradaScreen: React.FC = () => {
       isWhatsAppLineConnected(activeCompany, activeConversation.connectionId) &&
       activeContact?.phone
     ) {
+      const replyPayload = activeReplyRef?.waMessageId
+        ? {
+            waMessageId: activeReplyRef.waMessageId,
+            text: activeReplyRef.text,
+            fromMe: activeReplyRef.sender === 'agent',
+            participant: activeReplyRef.participant,
+          }
+        : undefined;
       const result = await sendWhatsAppMessage(
         activeContact.phone,
         outboundTextForClient,
@@ -1790,22 +1904,44 @@ export const CaixaEntradaScreen: React.FC = () => {
                 matchedQuickReply?.pixMerchantName?.trim() || activeCompany.name,
               deliveryMode: pixDeliveryMode || 'pix_button',
             }
-          : undefined
+          : undefined,
+        replyPayload
       );
-      if (result.ok && result.jid && result.jid !== activeContact.whatsappJid) {
-        updateActiveCompany((comp) => ({
-          ...comp,
-          contacts: comp.contacts.map((c) =>
-            c.id === activeContact.id
-              ? {
-                  ...c,
-                  whatsappJid: result.jid,
-                  phone: result.phone || c.phone,
-                }
-              : c
-          ),
-        }));
-      } else if (!result.ok) {
+      if (result.ok) {
+        const shouldUpdateContact = Boolean(
+          result.jid && result.jid !== activeContact.whatsappJid
+        );
+        const sentWaId = result.messageId;
+        if (shouldUpdateContact || sentWaId) {
+          const targetConvId = activeConversation.id;
+          updateActiveCompany((comp) => ({
+            ...comp,
+            contacts: shouldUpdateContact
+              ? comp.contacts.map((c) =>
+                  c.id === activeContact.id
+                    ? {
+                        ...c,
+                        whatsappJid: result.jid,
+                        phone: result.phone || c.phone,
+                      }
+                    : c
+                )
+              : comp.contacts,
+            conversations: sentWaId
+              ? comp.conversations.map((conv) =>
+                  conv.id === targetConvId
+                    ? {
+                        ...conv,
+                        messages: conv.messages.map((m) =>
+                          m.id === localMsgId ? { ...m, waMessageId: sentWaId } : m
+                        ),
+                      }
+                    : conv
+                )
+              : comp.conversations,
+          }));
+        }
+      } else {
         showToast(
           `Mensagem registrada no CRM, mas o WhatsApp retornou: ${
             result.error || 'erro ao enviar'
@@ -1922,6 +2058,12 @@ export const CaixaEntradaScreen: React.FC = () => {
         };
       }
 
+      const activeReplyRef = replyingToMessage;
+      if (activeReplyRef) {
+        msg = { ...msg, replyTo: activeReplyRef };
+        setReplyingToMessage(null);
+      }
+
       syncedLocalMediaIdsRef.current.add(msgId);
       appendMessage(msg, false);
 
@@ -1950,7 +2092,16 @@ export const CaixaEntradaScreen: React.FC = () => {
             clientMsgId: msgId,
           },
           undefined,
-          activeConversation.connectionId
+          activeConversation.connectionId,
+          undefined,
+          activeReplyRef?.waMessageId
+            ? {
+                waMessageId: activeReplyRef.waMessageId,
+                text: activeReplyRef.text,
+                fromMe: activeReplyRef.sender === 'agent',
+                participant: activeReplyRef.participant,
+              }
+            : undefined
         );
         if (!sendRes.ok) {
           showToast(
@@ -1960,6 +2111,23 @@ export const CaixaEntradaScreen: React.FC = () => {
             'warning'
           );
           return;
+        }
+        if (sendRes.messageId) {
+          const targetConvId = activeConversation.id;
+          const sentWaId = sendRes.messageId;
+          updateActiveCompany((comp) => ({
+            ...comp,
+            conversations: comp.conversations.map((conv) =>
+              conv.id === targetConvId
+                ? {
+                    ...conv,
+                    messages: conv.messages.map((m) =>
+                      m.id === msgId ? { ...m, waMessageId: sentWaId } : m
+                    ),
+                  }
+                : conv
+            ),
+          }));
         }
       }
       showToast(`Arquivo "${file.name || 'anexo'}" enviado com sucesso.`, 'success');
@@ -3838,19 +4006,133 @@ export const CaixaEntradaScreen: React.FC = () => {
                     : rawMediaEndpointUrl;
                 const isMediaFailed = Boolean(failedMediaIds[msg.id]);
 
+                const waMsgIdAttr = resolveWaMessageId(msg) || '';
+                const isMenuOpen = openMessageMenuId === msg.id;
+                const isHighlighted = highlightedMessageId === msg.id;
+
                 return (
                   <React.Fragment key={msg.id}>
                     {dateDividerNode}
-                    <div className={`flex ${isAgent ? 'justify-end' : 'justify-start'}`}>
+                    <div
+                      data-msg-id={msg.id}
+                      data-wa-id={waMsgIdAttr}
+                      className={`flex ${isAgent ? 'justify-end' : 'justify-start'}`}
+                    >
                       <div
-                        className={`max-w-[85%] sm:max-w-[72%] rounded-2xl p-4 shadow-xs transition-all ${
+                        className={`group/msg relative max-w-[85%] sm:max-w-[72%] rounded-2xl p-4 shadow-xs transition-all ${
                           isAgent
                             ? 'bg-[#DCFCE7] text-slate-900'
                             : 'bg-white border border-slate-100/90 text-slate-900'
+                        } ${
+                          isHighlighted
+                            ? 'ring-2 ring-[#6D28D9] ring-offset-2'
+                            : ''
                         }`}
                       >
+                        {/* WhatsApp-style Hover Actions (Responder + Dropdown menu) */}
+                        <div
+                          className={`absolute top-2 right-2 z-10 flex items-center gap-1 transition-opacity ${
+                            isMenuOpen
+                              ? 'opacity-100'
+                              : 'opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100'
+                          }`}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleStartReplyToMessage(msg)}
+                            className={`p-1 rounded-full border shadow-2xs transition-colors cursor-pointer ${
+                              isAgent
+                                ? 'bg-[#DCFCE7]/95 border-emerald-300/80 text-emerald-800 hover:bg-white'
+                                : 'bg-white/95 border-slate-200 text-slate-600 hover:text-[#6D28D9] hover:border-purple-200'
+                            }`}
+                            title="Responder esta mensagem"
+                            aria-label="Responder esta mensagem"
+                          >
+                            <Reply className="w-3.5 h-3.5" />
+                          </button>
+                          <div className="relative">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setOpenMessageMenuId((prev) =>
+                                  prev === msg.id ? null : msg.id
+                                )
+                              }
+                              className={`p-1 rounded-full border shadow-2xs transition-colors cursor-pointer ${
+                                isAgent
+                                  ? 'bg-[#DCFCE7]/95 border-emerald-300/80 text-emerald-800 hover:bg-white'
+                                  : 'bg-white/95 border-slate-200 text-slate-600 hover:text-slate-900'
+                              }`}
+                              title="Opções da mensagem"
+                              aria-label="Opções da mensagem"
+                            >
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            </button>
+
+                            {isMenuOpen && (
+                              <div
+                                className={`absolute top-full mt-1 w-40 rounded-xl bg-white border border-slate-200 shadow-xl py-1 z-30 ${
+                                  isAgent ? 'right-0' : 'left-0'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartReplyToMessage(msg)}
+                                  className="w-full px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-purple-50 hover:text-[#6D28D9] flex items-center gap-2.5 transition-colors cursor-pointer"
+                                >
+                                  <Reply className="w-3.5 h-3.5 shrink-0" />
+                                  Responder
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMessageMenuId(null);
+                                    void handleCopyMessageValue(
+                                      msg.id,
+                                      msg.pixKey || msg.text || msg.fileName || '',
+                                      'Mensagem copiada!'
+                                    );
+                                  }}
+                                  className="w-full px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-slate-50 flex items-center gap-2.5 transition-colors cursor-pointer"
+                                >
+                                  <Copy className="w-3.5 h-3.5 shrink-0" />
+                                  Copiar
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Quoted / Replied Message Preview Card */}
+                        {msg.replyTo && (
+                          <button
+                            type="button"
+                            onClick={() => scrollToQuotedMessage(msg.replyTo!)}
+                            className={`w-full text-left mb-2 px-2.5 py-1.5 rounded-lg border-l-[3px] transition-colors cursor-pointer ${
+                              isAgent
+                                ? 'bg-emerald-950/[0.06] hover:bg-emerald-950/[0.1] border-emerald-600'
+                                : 'bg-slate-100/90 hover:bg-slate-200/70 border-[#6D28D9]'
+                            }`}
+                            title="Clique para ir até a mensagem original"
+                          >
+                            <div
+                              className={`text-[11px] font-bold truncate ${
+                                msg.replyTo.sender === 'agent'
+                                  ? 'text-[#6D28D9]'
+                                  : 'text-emerald-700'
+                              }`}
+                            >
+                              {msg.replyTo.senderName}
+                            </div>
+                            <p className="text-[11px] text-slate-600 line-clamp-2 break-words mt-0.5">
+                              {msg.replyTo.text}
+                            </p>
+                          </button>
+                        )}
+
                         {isAgent && msg.senderName && !msg.omitSenderName && (
-                          <div className="text-[11px] font-bold text-emerald-800 mb-1 flex items-center gap-1">
+                          <div className="text-[11px] font-bold text-emerald-800 mb-1 pr-12 flex items-center gap-1">
                             <span>{msg.senderName}</span>
                           </div>
                         )}
@@ -4458,6 +4740,49 @@ export const CaixaEntradaScreen: React.FC = () => {
                 </div>
               )}
 
+              {/* Quoted Reply Preview Bar above composer */}
+              {isConversationClaimedByMe && replyingToMessage && (
+                <div
+                  className={`flex items-start justify-between gap-2.5 px-3 py-2 rounded-xl border border-slate-200 border-l-4 bg-slate-50/95 ${
+                    replyingToMessage.sender === 'agent'
+                      ? 'border-l-[#6D28D9]'
+                      : 'border-l-emerald-600'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 text-[11px] font-bold">
+                      <Reply
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          replyingToMessage.sender === 'agent'
+                            ? 'text-[#6D28D9]'
+                            : 'text-emerald-700'
+                        }`}
+                      />
+                      <span
+                        className={`truncate ${
+                          replyingToMessage.sender === 'agent'
+                            ? 'text-[#6D28D9]'
+                            : 'text-emerald-700'
+                        }`}
+                      >
+                        Respondendo a {replyingToMessage.senderName}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 line-clamp-2 break-words mt-0.5">
+                      {replyingToMessage.text}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReplyingToMessage(null)}
+                    className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition-colors shrink-0 cursor-pointer"
+                    title="Cancelar resposta citada (Esc)"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
               {/* Message Form (Always visible, disabled until user clicks Assumir conversa) */}
               <form onSubmit={handleSendMessage} className="flex items-center gap-2">
                 <div className="relative">
@@ -4580,9 +4905,15 @@ export const CaixaEntradaScreen: React.FC = () => {
                 </div>
 
                 <input
+                  ref={messageInputRef}
                   type="text"
                   disabled={!isConversationClaimedByMe}
                   value={messageInput}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && replyingToMessage) {
+                      setReplyingToMessage(null);
+                    }
+                  }}
                   onChange={(e) => {
                     const nextVal = e.target.value;
                     setMessageInput(nextVal);

@@ -112,6 +112,14 @@ interface IncomingWaMessage {
   duration?: string;
   fileName?: string;
   fromMe?: boolean;
+  participant?: string;
+  quoted?: {
+    stanzaId: string;
+    text: string;
+    senderName?: string;
+    fromMe?: boolean;
+    participant?: string;
+  };
   timestamp: number;
   queuedAt?: number;
 }
@@ -2156,6 +2164,72 @@ function startBackgroundMediaDownload(
   return promise;
 }
 
+function extractQuotedInfoFromMessage(
+  msg: any,
+  ownPhoneDigits: string
+): IncomingWaMessage['quoted'] | undefined {
+  let inner = msg?.message;
+  if (!inner || typeof inner !== 'object') return undefined;
+  for (let i = 0; i < 4; i++) {
+    if (inner?.ephemeralMessage?.message) {
+      inner = inner.ephemeralMessage.message;
+    } else if (inner?.viewOnceMessage?.message) {
+      inner = inner.viewOnceMessage.message;
+    } else if (inner?.viewOnceMessageV2?.message) {
+      inner = inner.viewOnceMessageV2.message;
+    } else if (inner?.documentWithCaptionMessage?.message) {
+      inner = inner.documentWithCaptionMessage.message;
+    } else {
+      break;
+    }
+  }
+  const ctx =
+    inner?.extendedTextMessage?.contextInfo ||
+    inner?.imageMessage?.contextInfo ||
+    inner?.videoMessage?.contextInfo ||
+    inner?.audioMessage?.contextInfo ||
+    inner?.documentMessage?.contextInfo ||
+    inner?.stickerMessage?.contextInfo ||
+    inner?.buttonsResponseMessage?.contextInfo ||
+    inner?.listResponseMessage?.contextInfo;
+
+  const stanzaId = typeof ctx?.stanzaId === 'string' ? ctx.stanzaId.trim() : '';
+  if (!stanzaId) return undefined;
+
+  const qm = ctx?.quotedMessage || {};
+  let previewText =
+    (typeof qm.conversation === 'string' && qm.conversation) ||
+    (typeof qm.extendedTextMessage?.text === 'string' && qm.extendedTextMessage.text) ||
+    (qm.imageMessage
+      ? qm.imageMessage.caption
+        ? `[Imagem] ${qm.imageMessage.caption}`
+        : '[Imagem]'
+      : '') ||
+    (qm.videoMessage
+      ? qm.videoMessage.caption
+        ? `[Vídeo] ${qm.videoMessage.caption}`
+        : '[Vídeo]'
+      : '') ||
+    (qm.audioMessage ? '[Áudio]' : '') ||
+    (qm.documentMessage
+      ? `[Arquivo] ${qm.documentMessage.fileName || 'documento'}`
+      : '') ||
+    (qm.stickerMessage ? '[Figurinha]' : '') ||
+    'Mensagem citada';
+
+  previewText = previewText.trim().slice(0, 240);
+  const participant = typeof ctx?.participant === 'string' ? ctx.participant : undefined;
+  const participantDigits = participant ? participant.split('@')[0]?.split(':')[0]?.replace(/\D/g, '') : '';
+  const quotedFromMe = Boolean(ownPhoneDigits && participantDigits && participantDigits === ownPhoneDigits);
+
+  return {
+    stanzaId,
+    text: previewText,
+    fromMe: quotedFromMe || undefined,
+    participant,
+  };
+}
+
 async function processAndQueueMessage(
   msg: any,
   socket: WASocket,
@@ -2279,6 +2353,13 @@ async function processAndQueueMessage(
     }
   }
 
+  const ownDigits = (
+    socket.user?.id?.split('@')[0]?.split(':')[0] ||
+    state.phoneNumber ||
+    ''
+  ).replace(/\D/g, '');
+  const quotedInfo = extractQuotedInfoFromMessage(msg, ownDigits);
+
   const item: IncomingWaMessage = {
     id: msgId,
     remoteJid: resolved.pnJid || rawRemoteJid,
@@ -2293,6 +2374,8 @@ async function processAndQueueMessage(
     duration: details.duration,
     fileName: details.fileName,
     fromMe: isFromMe || undefined,
+    participant: typeof msg.key?.participant === 'string' ? msg.key.participant : undefined,
+    quoted: quotedInfo,
     timestamp: msgTimestamp,
     // Always assign a monotonic arrival timestamp so newly arrived PDO history sync
     // messages are never skipped by the browser's `since` polling cursor.
@@ -3539,6 +3622,17 @@ async function syncOldChatHistory(
     getProvider,
     buildUnifiedStatusSnapshot,
     enqueueIncomingMetaMessage,
+    getRawMessageById(id: string) {
+      return rawMessagesStore.get(id);
+    },
+    rememberRawMessage(id: string, rawMsg: any) {
+      if (!id || !rawMsg) return;
+      rawMessagesStore.set(id, rawMsg);
+      if (rawMessagesStore.size > 800) {
+        const oldestKey = rawMessagesStore.keys().next().value;
+        if (oldestKey) rawMessagesStore.delete(oldestKey);
+      }
+    },
   };
 }
 
@@ -5020,6 +5114,12 @@ async function bootstrap(): Promise<void> {
               merchantName?: unknown;
               deliveryMode?: unknown;
             };
+            replyTo?: {
+              waMessageId?: unknown;
+              text?: unknown;
+              fromMe?: unknown;
+              participant?: unknown;
+            };
           }
         | undefined;
       const rawPhone = typeof body?.phone === 'string' ? body.phone.trim() : '';
@@ -5040,6 +5140,20 @@ async function bootstrap(): Promise<void> {
         typeof body?.templateName === 'string' ? body.templateName.trim() : '';
       const templateLang =
         typeof body?.templateLang === 'string' ? body.templateLang.trim() : 'pt_BR';
+
+      const rawReplyToWaId =
+        typeof body?.replyTo?.waMessageId === 'string'
+          ? body.replyTo.waMessageId.trim().replace(/^wa-in-/, '')
+          : '';
+      const rawReplyToText =
+        typeof body?.replyTo?.text === 'string'
+          ? body.replyTo.text.trim().slice(0, 500)
+          : '';
+      const rawReplyToFromMe = Boolean(body?.replyTo?.fromMe);
+      const rawReplyToParticipant =
+        typeof body?.replyTo?.participant === 'string' && body.replyTo.participant.trim()
+          ? body.replyTo.participant.trim()
+          : undefined;
 
       const rawPixKey =
         typeof body?.pix?.key === 'string'
@@ -5099,6 +5213,7 @@ async function bootstrap(): Promise<void> {
           fileName: rawFileName || undefined,
           templateName: templateName || undefined,
           templateLang: templateLang || undefined,
+          replyToMessageId: rawReplyToWaId || undefined,
         });
 
         if (!metaResult.ok) {
@@ -5223,6 +5338,21 @@ async function bootstrap(): Promise<void> {
           Boolean(rawMediaUrl)
         );
 
+        const quotedWaMessage = rawReplyToWaId
+          ? tenant.getRawMessageById(rawReplyToWaId) || {
+              key: {
+                remoteJid: resolvedTarget.jid,
+                id: rawReplyToWaId,
+                fromMe: rawReplyToFromMe,
+                ...(rawReplyToParticipant ? { participant: rawReplyToParticipant } : {}),
+              },
+              message: {
+                conversation: rawReplyToText || '',
+              },
+            }
+          : undefined;
+        const sendOptions = quotedWaMessage ? { quoted: quotedWaMessage } : undefined;
+
         let sentResult: any;
         let pixModeUsed: string | undefined;
         if (rawMediaUrl) {
@@ -5234,29 +5364,46 @@ async function bootstrap(): Promise<void> {
           const buffer = Buffer.from(base64Part, 'base64');
 
           if (rawMediaType === 'image' || mime.startsWith('image/')) {
-            sentResult = await tenant.sock.sendMessage(resolvedTarget.jid, {
-              image: buffer,
-              caption: rawText || undefined,
-            });
+            sentResult = await tenant.sock.sendMessage(
+              resolvedTarget.jid,
+              {
+                image: buffer,
+                caption: rawText || undefined,
+              },
+              sendOptions
+            );
           } else if (rawMediaType === 'video' || mime.startsWith('video/')) {
-            sentResult = await tenant.sock.sendMessage(resolvedTarget.jid, {
-              video: buffer,
-              caption: rawText || undefined,
-            });
+            sentResult = await tenant.sock.sendMessage(
+              resolvedTarget.jid,
+              {
+                video: buffer,
+                caption: rawText || undefined,
+              },
+              sendOptions
+            );
           } else if (rawMediaType === 'audio' || mime.startsWith('audio/')) {
-            sentResult = await tenant.sock.sendMessage(resolvedTarget.jid, {
-              audio: buffer,
-              mimetype: mime || 'audio/mp4',
-            });
+            sentResult = await tenant.sock.sendMessage(
+              resolvedTarget.jid,
+              {
+                audio: buffer,
+                mimetype: mime || 'audio/mp4',
+              },
+              sendOptions
+            );
           } else {
-            sentResult = await tenant.sock.sendMessage(resolvedTarget.jid, {
-              document: buffer,
-              mimetype: mime || 'application/pdf',
-              fileName: rawFileName || 'arquivo.pdf',
-              caption: rawText || undefined,
-            });
+            sentResult = await tenant.sock.sendMessage(
+              resolvedTarget.jid,
+              {
+                document: buffer,
+                mimetype: mime || 'application/pdf',
+                fileName: rawFileName || 'arquivo.pdf',
+                caption: rawText || undefined,
+              },
+              sendOptions
+            );
           }
           if (sentResult?.key?.id) {
+            tenant.rememberRawMessage(sentResult.key.id, sentResult);
             await tenant.saveMessageMedia(
               sentResult.key.id,
               rawMediaUrl,
@@ -5280,7 +5427,11 @@ async function bootstrap(): Promise<void> {
               : rawPixKey;
 
           if (rawPixDeliveryMode === 'clean_text') {
-            await tenant.sock.sendMessage(resolvedTarget.jid, { text: rawPixKey });
+            sentResult = await tenant.sock.sendMessage(
+              resolvedTarget.jid,
+              { text: rawPixKey },
+              sendOptions
+            );
             pixModeUsed = 'clean_text';
           } else {
             let nativePixSent = false;
@@ -5311,7 +5462,10 @@ async function bootstrap(): Promise<void> {
                     },
                   }),
                 },
-                { userJid: tenant.sock.user?.id || resolvedTarget.jid }
+                {
+                  userJid: tenant.sock.user?.id || resolvedTarget.jid,
+                  ...(quotedWaMessage ? { quoted: quotedWaMessage } : {}),
+                }
               );
               if (pixInteractiveContent.message && pixInteractiveContent.key.id) {
                 await tenant.sock.relayMessage(
@@ -5339,6 +5493,7 @@ async function bootstrap(): Promise<void> {
                     ],
                   }
                 );
+                sentResult = pixInteractiveContent;
                 nativePixSent = true;
                 pixModeUsed = rawPixDeliveryMode;
               }
@@ -5350,14 +5505,32 @@ async function bootstrap(): Promise<void> {
             }
 
             if (!nativePixSent) {
-              await tenant.sock.sendMessage(resolvedTarget.jid, { text: rawPixKey });
+              sentResult = await tenant.sock.sendMessage(
+                resolvedTarget.jid,
+                { text: rawPixKey },
+                sendOptions
+              );
               pixModeUsed = 'clean_text_fallback';
             } else if (rawPixDeliveryMode === 'pix_button_and_text') {
-              await tenant.sock.sendMessage(resolvedTarget.jid, { text: rawPixKey });
+              sentResult = await tenant.sock.sendMessage(
+                resolvedTarget.jid,
+                { text: rawPixKey },
+                sendOptions
+              );
             }
           }
+          if (sentResult?.key?.id) {
+            tenant.rememberRawMessage(sentResult.key.id, sentResult);
+          }
         } else {
-          await tenant.sock.sendMessage(resolvedTarget.jid, { text: rawText });
+          sentResult = await tenant.sock.sendMessage(
+            resolvedTarget.jid,
+            { text: rawText },
+            sendOptions
+          );
+          if (sentResult?.key?.id) {
+            tenant.rememberRawMessage(sentResult.key.id, sentResult);
+          }
         }
         tenant.recordAntiBanSend(resolvedTarget.jid, gate.isProactive);
 
@@ -5372,6 +5545,7 @@ async function bootstrap(): Promise<void> {
           ok: true,
           jid: resolvedTarget.jid,
           phone: resolvedTarget.phone,
+          messageId: sentResult?.key?.id,
           sentAt: Date.now(),
           pixModeUsed,
           antiBan: tenant.state.antiBan,
