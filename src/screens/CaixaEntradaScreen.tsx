@@ -1666,7 +1666,7 @@ export const CaixaEntradaScreen: React.FC = () => {
   const handleSelectQuickReply = (qr: QuickReply) => {
     setMessageInput(qr.isPix ? cleanPixKeyValue(qr.content) : qr.content);
     setSelectedQuickReply(qr);
-    setSendWithoutTitleToggle(Boolean(qr.isPix || qr.omitSenderName));
+    setSendWithoutTitleToggle(true);
   };
 
   const handleCopyMessageValue = async (msgId: string, valueToCopy: string) => {
@@ -1704,15 +1704,13 @@ export const CaixaEntradaScreen: React.FC = () => {
         ? selectedQuickReply
         : activeCompany.quickReplies.find(
             (q) =>
-              (q.isPix || q.omitSenderName) &&
-              (q.content.trim() === text || cleanPixKeyValue(q.content) === cleanedInput)
+              q.content.trim() === text || cleanPixKeyValue(q.content) === cleanedInput
           )) ||
       null;
 
     const isPixSend = Boolean(matchedQuickReply?.isPix);
-    const omitSenderTitle = Boolean(
-      isPixSend || matchedQuickReply?.omitSenderName || sendWithoutTitleToggle
-    );
+    // Todas as mensagens rápidas são enviadas sem o título/nome da empresa ou atendente
+    const omitSenderTitle = Boolean(matchedQuickReply || sendWithoutTitleToggle);
     const finalBody = isPixSend
       ? cleanPixKeyValue(matchedQuickReply ? matchedQuickReply.content : text)
       : exactShortcut
@@ -4347,10 +4345,8 @@ export const CaixaEntradaScreen: React.FC = () => {
                     }`}
                     title={
                       qr.isPix
-                        ? `Enviar chave Pix (${qr.content}) sem título do atendente`
-                        : qr.omitSenderName
-                        ? `${qr.title} (envio sem título do atendente)`
-                        : qr.title
+                        ? `Enviar chave Pix (${qr.content}) sem título da empresa/atendente`
+                        : `${qr.title} (enviado sem título da empresa/atendente)`
                     }
                   >
                     {qr.isPix && (

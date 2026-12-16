@@ -400,7 +400,6 @@ export const ConfiguracoesScreen: React.FC = () => {
   const [qrTitle, setQrTitle] = useState('');
   const [qrContent, setQrContent] = useState('');
   const [qrIsPix, setQrIsPix] = useState(false);
-  const [qrOmitSenderName, setQrOmitSenderName] = useState(false);
   const [qrPixKeyType, setQrPixKeyType] = useState<PixKeyType>('AUTO');
   const [qrPixMerchantName, setQrPixMerchantName] = useState('');
   const [qrPixDeliveryMode, setQrPixDeliveryMode] =
@@ -895,7 +894,7 @@ export const ConfiguracoesScreen: React.FC = () => {
           shortcut: normalized,
           title: qrTitle.trim() || (qrIsPix ? 'Chave Pix' : normalized),
           content: finalContent,
-          omitSenderName: qrIsPix ? true : qrOmitSenderName || undefined,
+          omitSenderName: true,
           isPix: qrIsPix || undefined,
           pixKeyType: qrIsPix ? qrPixKeyType : undefined,
           pixMerchantName:
@@ -910,7 +909,6 @@ export const ConfiguracoesScreen: React.FC = () => {
     setQrTitle('');
     setQrContent('');
     setQrIsPix(false);
-    setQrOmitSenderName(false);
     setQrPixKeyType('AUTO');
     setQrPixMerchantName('');
     setQrPixDeliveryMode('pix_button');
@@ -2197,7 +2195,6 @@ export const ConfiguracoesScreen: React.FC = () => {
                     type="button"
                     onClick={() => {
                       setQrIsPix(true);
-                      setQrOmitSenderName(true);
                       if (qrShortcut === '/' || !qrShortcut.trim()) setQrShortcut('/pix');
                       if (!qrTitle.trim()) setQrTitle('Chave Pix');
                     }}
@@ -2319,17 +2316,9 @@ export const ConfiguracoesScreen: React.FC = () => {
                       placeholder="Conteúdo completo da resposta rápida..."
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
                     />
-                    <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={qrOmitSenderName}
-                        onChange={(e) => setQrOmitSenderName(e.target.checked)}
-                        className="mt-0.5 rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
-                      />
-                      <span>
-                        <strong>Enviar sem o título/nome do atendente</strong> (envia a mensagem pura, sem <code>*Nome:*</code> em cima — ideal para chaves, códigos e links).
-                      </span>
-                    </label>
+                    <p className="text-[11px] text-slate-600">
+                      <strong>Envio limpo automático:</strong> todas as mensagens rápidas são enviadas <strong>sem o título/nome da empresa ou atendente</strong> acima do texto, facilitando copiar chaves Pix, links e códigos.
+                    </p>
                   </>
                 )}
 
@@ -2388,11 +2377,9 @@ export const ConfiguracoesScreen: React.FC = () => {
                               </span>
                             </>
                           )}
-                          {(qr.omitSenderName || qr.isPix) && (
-                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200 text-[10px] font-semibold">
-                              Sem título do atendente
-                            </span>
-                          )}
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200 text-[10px] font-semibold">
+                            Sem título
+                          </span>
                         </div>
                         <p
                           className={`text-xs text-slate-600 mt-1 whitespace-pre-wrap ${
@@ -3702,21 +3689,9 @@ export const ConfiguracoesScreen: React.FC = () => {
                       className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-800"
                     />
                   </div>
-                  <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={editingQuickReply.omitSenderName}
-                      onChange={(e) =>
-                        setEditingQuickReply((prev) =>
-                          prev ? { ...prev, omitSenderName: e.target.checked } : null
-                        )
-                      }
-                      className="mt-0.5 rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
-                    />
-                    <span>
-                      <strong>Enviar sem o título/nome do atendente</strong> (mensagem limpa, sem <code>*Nome:*</code>).
-                    </span>
-                  </label>
+                  <p className="text-[11px] text-slate-600">
+                    <strong>Envio limpo automático:</strong> mensagens rápidas são enviadas sem o nome da empresa/atendente acima do texto.
+                  </p>
                 </>
               )}
 
