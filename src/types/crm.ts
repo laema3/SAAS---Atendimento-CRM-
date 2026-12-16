@@ -410,6 +410,8 @@ export interface Conversation {
   sectorId: string;
   assigneeId: string; // empty string = fila / qualquer do setor
   claimedByAssignee?: boolean;
+  claimedAt?: number;
+  claimReleasedAt?: number;
   status: 'aberta' | 'aguardando' | 'finalizada';
   unreadCount: number;
   unanswered: boolean;

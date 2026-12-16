@@ -401,8 +401,6 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     if (n.targetSection === 'caixa') {
       if (n.targetId && activeCompany.conversations.some((c) => c.id === n.targetId)) {
         setSelectedConversationId(n.targetId);
-      } else if (activeCompany.conversations[0]?.id) {
-        setSelectedConversationId(activeCompany.conversations[0].id);
       }
     }
     setActiveSection(n.targetSection);

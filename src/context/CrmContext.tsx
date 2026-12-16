@@ -90,6 +90,7 @@ import {
   isAppMinimizedOrBackground,
   isConversationLatestLifecycleClosed,
   isConversationVisibleToUser,
+  isReopenLifecycleMessage,
   parseDueDateTimeMs,
   parseMessageTimestampMs,
   playNotificationChime,
@@ -1076,9 +1077,16 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
     } else {
       const combinedMessages = mergeMessages(existing.messages, conv.messages);
       const lastMsgObj = combinedMessages[combinedMessages.length - 1];
+      const existingClaimed = Boolean(existing.claimedByAssignee && existing.assigneeId);
+      const convClaimed = Boolean(conv.claimedByAssignee && conv.assigneeId);
       const preferNew =
         (conv.transfersCount || 0) > (existing.transfersCount || 0) ||
-        (Boolean(conv.assigneeId) && !existing.assigneeId);
+        ((conv.transfersCount || 0) === (existing.transfersCount || 0) &&
+          ((convClaimed && !existingClaimed) ||
+            (convClaimed &&
+              existingClaimed &&
+              (conv.claimedAt || 0) > (existing.claimedAt || 0)) ||
+            (Boolean(conv.assigneeId) && !existing.assigneeId)));
       const primary = preferNew ? conv : existing;
       const secondary = preferNew ? existing : conv;
 
@@ -1086,6 +1094,10 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
         ...secondary,
         ...primary,
         assigneeId: primary.assigneeId || secondary.assigneeId || '',
+        claimedByAssignee: primary.claimedByAssignee ?? secondary.claimedByAssignee,
+        claimedAt: Math.max(existing.claimedAt || 0, conv.claimedAt || 0) || undefined,
+        claimReleasedAt:
+          Math.max(existing.claimReleasedAt || 0, conv.claimReleasedAt || 0) || undefined,
         sectorId: primary.assigneeId ? primary.sectorId : (secondary.sectorId || primary.sectorId),
         transfersCount: Math.max(existing.transfersCount || 0, conv.transfersCount || 0),
         unreadCount: Math.max(existing.unreadCount || 0, conv.unreadCount || 0),
@@ -1349,9 +1361,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     useState<boolean>(false);
   const [latestBackgroundTitle, setLatestBackgroundTitle] =
     useState<string>('Nova mensagem!');
-  const [selectedConversationId, setSelectedConversationId] = useState<string | null>(
-    initial.company.conversations[0]?.id ?? null
-  );
+  const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const [draftInboxMessage, setDraftInboxMessage] = useState<string>('');
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(initial.isAuthenticated);
@@ -1543,7 +1553,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setActiveUserIdState(masterUser.id);
       }
       setUnlockedProtectedSections([]);
-      setSelectedConversationId(nextComp.conversations[0]?.id ?? null);
+      setSelectedConversationId(null);
       setNotifications([]);
       savePersistedAuthSession({
         authenticated: true,
@@ -1692,7 +1702,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
       setUnlockedProtectedSections([]);
-      setSelectedConversationId(targetWorkspace.conversations[0]?.id ?? null);
+      setSelectedConversationId(null);
       setNotifications([]);
       const nextSection =
         activeSection === 'redes_sociais' && resolvedId !== 'laema'
@@ -1885,7 +1895,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saasAdminTokenRef.current = nextToken;
         setIsSuperAdmin(nextIsSuperAdmin);
         setIsAuthenticated(true);
-        setSelectedConversationId(targetWorkspace.conversations[0]?.id ?? null);
+        setSelectedConversationId(null);
         savePersistedAuthSession({
           authenticated: true,
           companyId: targetWorkspace.id,
@@ -2639,9 +2649,88 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return ta - tb;
         });
         const lastMsgObj = mergedMsgs[mergedMsgs.length - 1];
-        const preferRemoteMeta =
-          (rc.transfersCount || 0) >= (lc.transfersCount || 0);
-        const baseConv = preferRemoteMeta ? rc : lc;
+        const getConvClaimTs = (conv: Conversation): number => {
+          let latest = typeof conv.claimedAt === 'number' && conv.claimedAt > 0 ? conv.claimedAt : 0;
+          for (let i = (conv.messages || []).length - 1; i >= 0; i -= 1) {
+            const m = conv.messages[i];
+            if (!m) continue;
+            if (
+              (m.id && m.id.startsWith('sys-claim-')) ||
+              (m.sender === 'system' &&
+                (m.text || '').startsWith('Atendimento assumido por '))
+            ) {
+              const ts =
+                typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
+                  ? m.timestampMs
+                  : parseMessageTimestampMs(m.timestamp, m.id);
+              if (ts > latest) latest = ts;
+              break;
+            }
+          }
+          return latest;
+        };
+        const getConvReleaseTs = (conv: Conversation): number => {
+          let latest =
+            typeof conv.claimReleasedAt === 'number' && conv.claimReleasedAt > 0
+              ? conv.claimReleasedAt
+              : 0;
+          for (let i = (conv.messages || []).length - 1; i >= 0; i -= 1) {
+            const m = conv.messages[i];
+            if (!m) continue;
+            const txt = m.text || '';
+            if (
+              isReopenLifecycleMessage(m) ||
+              (m.sender === 'system' &&
+                (txt.includes('reativou a triagem') ||
+                  txt.startsWith('Transferido') ||
+                  txt.includes('transferida')))
+            ) {
+              const ts =
+                typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
+                  ? m.timestampMs
+                  : parseMessageTimestampMs(m.timestamp, m.id);
+              if (ts > latest) latest = ts;
+              break;
+            }
+          }
+          return latest;
+        };
+        const lcTransfers = lc.transfersCount || 0;
+        const rcTransfers = rc.transfersCount || 0;
+        let baseConv: Conversation;
+        let preservedLocalClaim = false;
+        if (rcTransfers > lcTransfers) {
+          baseConv = rc;
+        } else if (lcTransfers > rcTransfers) {
+          baseConv = lc;
+          preservedLocalClaim = true;
+        } else {
+          const localClaimed = Boolean(lc.claimedByAssignee && lc.assigneeId);
+          const remoteClaimed = Boolean(rc.claimedByAssignee && rc.assigneeId);
+          const localClaimTs = getConvClaimTs(lc);
+          const remoteClaimTs = getConvClaimTs(rc);
+          const localReleaseTs = getConvReleaseTs(lc);
+          const remoteReleaseTs = getConvReleaseTs(rc);
+          if (localClaimed && !remoteClaimed) {
+            if (remoteReleaseTs > localClaimTs && remoteReleaseTs > 0) {
+              baseConv = rc;
+            } else {
+              baseConv = lc;
+              preservedLocalClaim = true;
+            }
+          } else if (remoteClaimed && !localClaimed) {
+            if (localReleaseTs > remoteClaimTs && localReleaseTs > 0) {
+              baseConv = lc;
+              preservedLocalClaim = true;
+            } else {
+              baseConv = rc;
+            }
+          } else if (localClaimed && remoteClaimed) {
+            baseConv = localClaimTs >= remoteClaimTs ? lc : rc;
+          } else {
+            baseConv = rc;
+          }
+        }
         const closedByLifecycle = isConversationLatestLifecycleClosed(mergedMsgs);
         const closedSource =
           lc.status === 'finalizada'
@@ -2678,7 +2767,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               lastMessageTime:
                 lastMsgObj?.timestamp || baseConv.lastMessageTime || lc.lastMessageTime,
             };
-        if (resolvedConv.status !== rc.status) {
+        if (resolvedConv.status !== rc.status || preservedLocalClaim) {
           restoredFromLocal = true;
         }
         convMap.set(lc.id, resolvedConv);
@@ -2887,9 +2976,94 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               return ta - tb;
             });
             const lastMsgObj = mergedMsgs[mergedMsgs.length - 1];
-            const preferRemoteMeta =
-              (rc.transfersCount || 0) >= (lc.transfersCount || 0);
-            const baseConv = preferRemoteMeta ? rc : lc;
+            const getConvClaimTs = (conv: Conversation): number => {
+              let latest = typeof conv.claimedAt === 'number' && conv.claimedAt > 0 ? conv.claimedAt : 0;
+              for (let i = (conv.messages || []).length - 1; i >= 0; i -= 1) {
+                const m = conv.messages[i];
+                if (!m) continue;
+                if (
+                  (m.id && m.id.startsWith('sys-claim-')) ||
+                  (m.sender === 'system' &&
+                    (m.text || '').startsWith('Atendimento assumido por '))
+                ) {
+                  const ts =
+                    typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
+                      ? m.timestampMs
+                      : parseMessageTimestampMs(m.timestamp, m.id);
+                  if (ts > latest) latest = ts;
+                  break;
+                }
+              }
+              return latest;
+            };
+            const getConvReleaseTs = (conv: Conversation): number => {
+              let latest =
+                typeof conv.claimReleasedAt === 'number' && conv.claimReleasedAt > 0
+                  ? conv.claimReleasedAt
+                  : 0;
+              for (let i = (conv.messages || []).length - 1; i >= 0; i -= 1) {
+                const m = conv.messages[i];
+                if (!m) continue;
+                const txt = m.text || '';
+                if (
+                  isReopenLifecycleMessage(m) ||
+                  (m.sender === 'system' &&
+                    (txt.includes('reativou a triagem') ||
+                      txt.startsWith('Transferido') ||
+                      txt.includes('transferida')))
+                ) {
+                  const ts =
+                    typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
+                      ? m.timestampMs
+                      : parseMessageTimestampMs(m.timestamp, m.id);
+                  if (ts > latest) latest = ts;
+                  break;
+                }
+              }
+              return latest;
+            };
+            const lcTransfers = lc.transfersCount || 0;
+            const rcTransfers = rc.transfersCount || 0;
+            let baseConv: Conversation;
+            let preservedLocalClaim = false;
+            if (rcTransfers > lcTransfers) {
+              baseConv = rc;
+            } else if (lcTransfers > rcTransfers) {
+              baseConv = lc;
+              preservedLocalClaim = true;
+            } else {
+              const localClaimed = Boolean(lc.claimedByAssignee && lc.assigneeId);
+              const remoteClaimed = Boolean(rc.claimedByAssignee && rc.assigneeId);
+              const localClaimTs = getConvClaimTs(lc);
+              const remoteClaimTs = getConvClaimTs(rc);
+              const localReleaseTs = getConvReleaseTs(lc);
+              const remoteReleaseTs = getConvReleaseTs(rc);
+              if (localClaimed && !remoteClaimed) {
+                if (remoteReleaseTs > localClaimTs && remoteReleaseTs > 0) {
+                  baseConv = rc;
+                } else {
+                  baseConv = lc;
+                  preservedLocalClaim = true;
+                }
+              } else if (remoteClaimed && !localClaimed) {
+                if (localReleaseTs > remoteClaimTs && localReleaseTs > 0) {
+                  baseConv = lc;
+                  preservedLocalClaim = true;
+                } else {
+                  baseConv = rc;
+                }
+              } else if (localClaimed && remoteClaimed) {
+                baseConv = localClaimTs >= remoteClaimTs ? lc : rc;
+                if (baseConv === lc && lc.assigneeId !== rc.assigneeId) {
+                  preservedLocalClaim = true;
+                }
+              } else {
+                baseConv = rc;
+              }
+            }
+            if (preservedLocalClaim) {
+              hasPendingLocalWorkspaceEditRef.current = true;
+            }
             const closedByLifecycle = isConversationLatestLifecycleClosed(mergedMsgs);
             const closedSource =
               lc.status === 'finalizada'
@@ -3749,14 +3923,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? 'Todos os módulos'
           : targetSectorObj?.name || 'Módulo selecionado';
 
-      // Select the latest conversation in the new module so Inbox opens directly into it
-      const nextConv =
-        cleanTarget === 'todos'
-          ? activeCompanyRef.current.conversations[0]
-          : activeCompanyRef.current.conversations.find(
-              (c) => c.sectorId === cleanTarget
-            );
-      setSelectedConversationId(nextConv?.id ?? null);
+      setSelectedConversationId(null);
       showToast(`Módulo ativo alterado para: ${targetName}`, 'success');
       return { ok: true };
     } catch {
@@ -4179,6 +4346,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             conv.sectorId = targetSectorId || conv.sectorId;
             conv.assigneeId = targetAssignedUserId || '';
             conv.claimedByAssignee = false;
+            conv.claimedAt = undefined;
+            conv.claimReleasedAt = Date.now();
             conv.aiTriageStatus = undefined;
             conv.aiTriageTurns = 0;
             conv.aiTransferredSectorName = undefined;
@@ -5656,6 +5825,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 unanswered: false,
                 unreadCount: 0,
                 claimedByAssignee: false,
+                claimReleasedAt: nowMs,
                 aiTriageStatus: undefined,
                 aiTriageTurns: 0,
                 closingReason:
@@ -5698,6 +5868,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               unanswered: false,
               unreadCount: 0,
               claimedByAssignee: false,
+              claimReleasedAt: nowMs,
               aiTriageStatus: undefined,
               aiTriageTurns: 0,
               closingReason: isEndOfDay

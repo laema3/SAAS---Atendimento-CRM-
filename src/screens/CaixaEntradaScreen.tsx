@@ -74,6 +74,7 @@ import {
   isConversationVisibleToUser,
   maskPhoneForRole,
   parseMessageTimestampMs,
+  sliceMessagesSinceLastClosure,
 } from '../utils/crmHelpers';
 import {
   resolveFunnelAutomationConfig,
@@ -1105,6 +1106,7 @@ export const CaixaEntradaScreen: React.FC = () => {
   ]);
 
   const activeConversation = useMemo(() => {
+    if (!selectedConversationId) return null;
     const fromFiltered = filteredConversations.find(
       (c) => c.id === selectedConversationId
     );
@@ -1114,38 +1116,39 @@ export const CaixaEntradaScreen: React.FC = () => {
     );
     if (
       fromPermitted &&
-      (filterTab === 'fechadas' || fromPermitted.status !== 'finalizada')
+      fromPermitted.status !== 'finalizada' &&
+      fromPermitted.assigneeId === activeUser.id &&
+      fromPermitted.claimedByAssignee === true
     ) {
+      // Assumed conversations stay fixed on screen even while browsing other tabs
       return fromPermitted;
     }
-    return filteredConversations[0] || null;
-  }, [permittedConversations, filteredConversations, selectedConversationId, filterTab]);
+    return null;
+  }, [
+    permittedConversations,
+    filteredConversations,
+    selectedConversationId,
+    activeUser.id,
+  ]);
 
   const activeContact = useMemo(() => {
     if (!activeConversation) return null;
     return resolveContact(activeConversation.contactId);
   }, [activeConversation, activeCompany.contacts]);
 
-  // Immediately move selection off any conversation that was finalized (manually or automatically by the system)
-  // whenever the user is viewing an open tab (anything other than 'fechadas').
+  // Immediately clear selection if the currently viewed conversation was finalized
+  // whenever the user is viewing an open tab (never auto-opening another conversation).
   useEffect(() => {
     if (filterTab === 'fechadas' || !selectedConversationId) return;
     const selectedConv = activeCompany.conversations.find(
       (c) => c.id === selectedConversationId
     );
     if (selectedConv && selectedConv.status === 'finalizada') {
-      const nextOpen =
-        filteredConversations.find(
-          (c) => c.id !== selectedConversationId && c.status !== 'finalizada'
-        ) || null;
-      setSelectedConversationId(nextOpen ? nextOpen.id : null);
-      if (!nextOpen) {
-        setMobileView('list');
-      }
+      setSelectedConversationId(null);
+      setMobileView('list');
     }
   }, [
     activeCompany.conversations,
-    filteredConversations,
     filterTab,
     selectedConversationId,
     setSelectedConversationId,
@@ -1460,6 +1463,7 @@ export const CaixaEntradaScreen: React.FC = () => {
             'sec-comercial',
           assigneeId: activeUser.id,
           claimedByAssignee: true,
+          claimedAt: Date.now(),
           connectionId: targetConnId,
           connectionLabel: targetConnLabel,
           status: 'aberta',
@@ -1653,6 +1657,11 @@ export const CaixaEntradaScreen: React.FC = () => {
           ? {
               ...c,
               status: c.status === 'finalizada' ? 'aberta' : c.status,
+              assigneeId: !isClient && !c.assigneeId ? activeUser.id : c.assigneeId,
+              claimedByAssignee:
+                !isClient && (c.claimedByAssignee || c.assigneeId === activeUser.id)
+                  ? true
+                  : c.claimedByAssignee,
               unanswered: isClient,
               unreadCount: 0,
               lastMessage: stampedMsg.text || stampedMsg.fileName || 'Mídia enviada',
@@ -1666,9 +1675,100 @@ export const CaixaEntradaScreen: React.FC = () => {
 
   const isConversationClaimedByMe = Boolean(
     activeConversation &&
+      activeConversation.status !== 'finalizada' &&
       activeConversation.assigneeId === activeUser.id &&
       activeConversation.claimedByAssignee === true
   );
+
+  // ESC closes open overlays first; otherwise hides the conversation messages UNLESS
+  // the user has assumed/claimed the conversation (assumed chats remain fixed on screen).
+  useEffect(() => {
+    const handleGlobalEscape = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      if (lightboxImage) {
+        setLightboxImage(null);
+        return;
+      }
+      if (lightboxVideo) {
+        setLightboxVideo(null);
+        return;
+      }
+      if (openMessageMenuId) {
+        setOpenMessageMenuId(null);
+        return;
+      }
+      if (closeModalOpen) {
+        setCloseModalOpen(false);
+        return;
+      }
+      if (followupModalOpen) {
+        setFollowupModalOpen(false);
+        return;
+      }
+      if (createCallModalOpen) {
+        setCreateCallModalOpen(false);
+        return;
+      }
+      if (activeCallModalOpen) {
+        setActiveCallModalOpen(false);
+        return;
+      }
+      if (sectorSwitchModalOpen) {
+        setSectorSwitchModalOpen(false);
+        return;
+      }
+      if (transferOpen) {
+        setTransferOpen(false);
+        return;
+      }
+      if (headerTagsOpen) {
+        setHeaderTagsOpen(false);
+        return;
+      }
+      if (tagPickerOpen) {
+        setTagPickerOpen(false);
+        return;
+      }
+      if (attachMenuOpen) {
+        setAttachMenuOpen(false);
+        return;
+      }
+      if (aiSummaryPanelOpen) {
+        setAiSummaryPanelOpen(false);
+        return;
+      }
+      if (replyingToMessage) {
+        setReplyingToMessage(null);
+        return;
+      }
+      if (activeConversation && !isConversationClaimedByMe) {
+        setSelectedConversationId(null);
+        setMobileView('list');
+      }
+    };
+    window.addEventListener('keydown', handleGlobalEscape);
+    return () => {
+      window.removeEventListener('keydown', handleGlobalEscape);
+    };
+  }, [
+    activeConversation,
+    isConversationClaimedByMe,
+    lightboxImage,
+    lightboxVideo,
+    openMessageMenuId,
+    closeModalOpen,
+    followupModalOpen,
+    createCallModalOpen,
+    activeCallModalOpen,
+    sectorSwitchModalOpen,
+    transferOpen,
+    headerTagsOpen,
+    tagPickerOpen,
+    attachMenuOpen,
+    aiSummaryPanelOpen,
+    replyingToMessage,
+    setSelectedConversationId,
+  ]);
 
   useEffect(() => {
     setReplyingToMessage(null);
@@ -2227,6 +2327,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                 sectorId: resolvedSectorId,
                 assigneeId: transferAssigneeId,
                 claimedByAssignee: false,
+                claimReleasedAt: Date.now(),
                 aiTriageStatus: 'assumido_humano',
                 transfersCount: c.transfersCount + 1,
                 lastMessage: clientNoticeText,
@@ -2328,6 +2429,8 @@ export const CaixaEntradaScreen: React.FC = () => {
               status: 'aberta',
               unanswered: false,
               claimedByAssignee: false,
+              claimedAt: undefined,
+              claimReleasedAt: reopenNowMs,
               messages: [...c.messages, sysMsg],
             }
           : c
@@ -2444,6 +2547,8 @@ export const CaixaEntradaScreen: React.FC = () => {
               unanswered: false,
               unreadCount: 0,
               claimedByAssignee: false,
+              claimedAt: undefined,
+              claimReleasedAt: Date.now(),
               aiTriageStatus: undefined,
               aiTriageTurns: 0,
               closingReason: chosen.label,
@@ -2460,7 +2565,7 @@ export const CaixaEntradaScreen: React.FC = () => {
       ),
     }));
 
-    setSelectedConversationId(nextOpenConv ? nextOpenConv.id : null);
+    setSelectedConversationId(null);
     setMobileView('list');
 
     if (shouldNotifyClient && activeContact) {
@@ -2520,6 +2625,8 @@ export const CaixaEntradaScreen: React.FC = () => {
     showToast('Anotações internas salvas.', 'success');
   };
 
+  const claimNoticeSentRef = useRef<Map<string, number>>(new Map());
+
   const handleClaimConversation = () => {
     if (!activeConversation || !activeContact) return;
     if (isConversationClaimedByMe) {
@@ -2527,7 +2634,8 @@ export const CaixaEntradaScreen: React.FC = () => {
       return;
     }
 
-    const nowTime = formatCurrentTime();
+    const nowMs = Date.now();
+    const nowTime = formatCurrentTime(nowMs);
     const currentSector = activeCompany.sectors.find(
       (s) => s.id === activeConversation.sectorId
     );
@@ -2541,24 +2649,71 @@ export const CaixaEntradaScreen: React.FC = () => {
     const sectorPart = currentSector ? ` do setor *${currentSector.name}*` : '';
     const clientClaimNoticeText = `${greetingPrefix} Meu nome é *${activeUser.name}*${sectorPart} e assumi o seu atendimento. Como posso ajudar?`;
 
+    // Prevent sending duplicate "assumi o seu atendimento" notices in the same open attendance cycle
+    // (after the last closure, reopen, or transfer) for the same operator.
+    const cycleMessages = sliceMessagesSinceLastClosure(activeConversation.messages);
+    let lastTransferIdx = -1;
+    for (let i = cycleMessages.length - 1; i >= 0; i -= 1) {
+      const m = cycleMessages[i];
+      const txt = m?.text || '';
+      if (
+        m?.sender === 'system' &&
+        (txt.startsWith('Transferido') ||
+          txt.includes('transferida') ||
+          txt.includes('reativou a triagem'))
+      ) {
+        lastTransferIdx = i;
+        break;
+      }
+    }
+    const msgsSinceTransfer =
+      lastTransferIdx >= 0 ? cycleMessages.slice(lastTransferIdx + 1) : cycleMessages;
+
+    const normalizedMyName = (activeUser.name || '').trim().toLowerCase();
+    const alreadySentClaimByMeInCycle = msgsSinceTransfer.some((m) => {
+      if (!m) return false;
+      const txt = (m.text || '').toLowerCase();
+      if (
+        m.sender === 'agent' &&
+        txt.includes('assumi o seu atendimento') &&
+        ((m.senderName || '').trim().toLowerCase() === normalizedMyName ||
+          (normalizedMyName && txt.includes(normalizedMyName)))
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+    const lockKey = `${activeConversation.id}:${activeUser.id}:${activeConversation.transfersCount || 0}`;
+    const lastLockTs = claimNoticeSentRef.current.get(lockKey) || 0;
+    const recentlySentLock = nowMs - lastLockTs < 60_000;
+    const shouldDispatchClaimGreeting = !alreadySentClaimByMeInCycle && !recentlySentLock;
+
+    if (shouldDispatchClaimGreeting) {
+      claimNoticeSentRef.current.set(lockKey, nowMs);
+    }
+
     const sysMsg: ChatMessage = {
-      id: `sys-${Date.now()}`,
+      id: `sys-claim-${nowMs}`,
       sender: 'system',
       type: 'system',
       text: `Atendimento assumido por ${activeUser.name}.`,
       timestamp: nowTime,
+      timestampMs: nowMs,
     };
 
-    const clientClaimMsg: ChatMessage = {
-      id: `msg-${Date.now() + 1}`,
-      sender: 'agent',
-      senderName: activeUser.name,
-      type: 'text',
-      text: clientClaimNoticeText,
-      timestamp: nowTime,
-      timestampMs: Date.now(),
-      read: true,
-    };
+    const clientClaimMsg: ChatMessage | null = shouldDispatchClaimGreeting
+      ? {
+          id: `msg-claim-${nowMs + 1}`,
+          sender: 'agent',
+          senderName: activeUser.name,
+          type: 'text',
+          text: clientClaimNoticeText,
+          timestamp: nowTime,
+          timestampMs: nowMs + 1,
+          read: true,
+        }
+      : null;
 
     updateActiveCompany((comp) => ({
       ...comp,
@@ -2584,12 +2739,16 @@ export const CaixaEntradaScreen: React.FC = () => {
               status: 'aberta',
               assigneeId: activeUser.id,
               claimedByAssignee: true,
+              claimedAt: nowMs,
+              claimReleasedAt: undefined,
               aiTriageStatus: 'assumido_humano',
               unanswered: false,
               unreadCount: 0,
-              lastMessage: clientClaimNoticeText,
-              lastMessageTime: nowTime,
-              messages: [...c.messages, sysMsg, clientClaimMsg],
+              lastMessage: clientClaimMsg ? clientClaimNoticeText : c.lastMessage,
+              lastMessageTime: clientClaimMsg ? nowTime : c.lastMessageTime,
+              messages: clientClaimMsg
+                ? [...c.messages, sysMsg, clientClaimMsg]
+                : [...c.messages, sysMsg],
             }
           : c
       ),
@@ -2598,33 +2757,41 @@ export const CaixaEntradaScreen: React.FC = () => {
     const activeChannel: ChannelType =
       activeConversation.channel || activeContact.channel || 'whatsapp';
 
-    if (
-      (activeChannel === 'instagram' || activeChannel === 'facebook') &&
-      activeContact.externalRecipientId
-    ) {
-      void sendMetaMessage(
-        activeChannel,
-        activeContact.externalRecipientId,
-        clientClaimNoticeText
-      );
-    } else if (
-      isWhatsAppLineConnected(activeCompany, activeConversation.connectionId) &&
-      activeContact.phone
-    ) {
-      void sendWhatsAppMessage(
-        activeContact.phone,
-        clientClaimNoticeText,
-        activeContact.whatsappJid,
-        undefined,
-        undefined,
-        undefined,
-        activeConversation.connectionId
-      );
+    if (shouldDispatchClaimGreeting) {
+      const cycleAnchorId =
+        msgsSinceTransfer[0]?.id || String(activeConversation.transfersCount || 0);
+      const claimClientMsgId = `claim-${activeConversation.id}-${activeUser.id}-${cycleAnchorId}`;
+
+      if (
+        (activeChannel === 'instagram' || activeChannel === 'facebook') &&
+        activeContact.externalRecipientId
+      ) {
+        void sendMetaMessage(
+          activeChannel,
+          activeContact.externalRecipientId,
+          clientClaimNoticeText
+        );
+      } else if (
+        isWhatsAppLineConnected(activeCompany, activeConversation.connectionId) &&
+        activeContact.phone
+      ) {
+        void sendWhatsAppMessage(
+          activeContact.phone,
+          clientClaimNoticeText,
+          activeContact.whatsappJid,
+          claimClientMsgId,
+          undefined,
+          undefined,
+          activeConversation.connectionId
+        );
+      }
     }
 
     logAudit(`Assumiu atendimento de ${activeContact.name}`, activeContact.name);
     showToast(
-      `Você assumiu a conversa e sua identificação (${activeUser.name}) foi enviada ao cliente.`,
+      shouldDispatchClaimGreeting
+        ? `Você assumiu a conversa e sua identificação (${activeUser.name}) foi enviada ao cliente.`
+        : `Você retomou o atendimento (${activeUser.name}) sem reenviar aviso duplicado ao cliente.`,
       'success'
     );
   };
@@ -3012,7 +3179,13 @@ export const CaixaEntradaScreen: React.FC = () => {
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setFilterTab(tab.id as any)}
+                  onClick={() => {
+                    setFilterTab(tab.id as any);
+                    if (!isConversationClaimedByMe) {
+                      setSelectedConversationId(null);
+                      setMobileView('list');
+                    }
+                  }}
                   className={`px-2 py-1 rounded-lg font-bold whitespace-nowrap transition-colors ${
                     active
                       ? 'bg-[#15803D] text-white shadow-2xs'
@@ -3210,10 +3383,14 @@ export const CaixaEntradaScreen: React.FC = () => {
                 <MessageSquareText className="w-6 h-6" />
               </div>
               <p className="text-sm font-bold text-slate-800">
-                Caixa de entrada pronta para testes
+                {filteredConversations.length > 0
+                  ? 'Selecione uma conversa'
+                  : 'Nenhuma conversa nesta aba'}
               </p>
-              <p className="text-xs text-slate-500 max-w-sm mt-1">
-                Tudo zerado! Assim que receber mensagens reais no WhatsApp ou iniciar uma chamada, as mensagens aparecerão aqui em tempo real.
+              <p className="text-xs text-slate-500 max-w-sm mt-1 leading-relaxed">
+                {filteredConversations.length > 0
+                  ? 'Clique em uma conversa na lista ao lado para visualizar as mensagens. Pressione ESC para ocultá-la ou clique em Assumir conversa para mantê-la fixa na tela.'
+                  : 'Assim que receber mensagens no WhatsApp ou iniciar uma chamada, elas aparecerão na lista ao lado.'}
               </p>
             </div>
           ) : (
@@ -3369,6 +3546,8 @@ export const CaixaEntradaScreen: React.FC = () => {
                                     aiTriageStatus: nextStatus,
                                     aiTriageTurns: isPausedOrHuman ? 0 : c.aiTriageTurns,
                                     claimedByAssignee: isPausedOrHuman ? false : c.claimedByAssignee,
+                                    claimedAt: isPausedOrHuman ? undefined : c.claimedAt,
+                                    claimReleasedAt: isPausedOrHuman ? Date.now() : c.claimReleasedAt,
                                     assigneeId: isPausedOrHuman ? '' : c.assigneeId,
                                     messages: [...c.messages, sysNotice],
                                   }
@@ -3407,11 +3586,25 @@ export const CaixaEntradaScreen: React.FC = () => {
                           ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
                           : 'border-emerald-300 bg-[#DCFCE7] hover:bg-emerald-200 text-emerald-900'
                       }`}
-                      title="Assumir esta conversa (pausa automaticamente a IA)"
+                      title="Assumir esta conversa (pausa automaticamente a IA e fixa na tela)"
                     >
                       <UserCheck className="w-3.5 h-3.5 text-emerald-700" />
                       {isConversationClaimedByMe ? 'Atendido por mim' : 'Assumir conversa'}
                     </button>
+                    {!isConversationClaimedByMe && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedConversationId(null);
+                          setMobileView('list');
+                        }}
+                        className="shrink-0 border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 px-2 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap flex items-center gap-1 cursor-pointer"
+                        title="Ocultar mensagens da tela (ou pressione ESC). Assuma a conversa para deixá-la fixa."
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">ESC</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleOpenCallModal}
