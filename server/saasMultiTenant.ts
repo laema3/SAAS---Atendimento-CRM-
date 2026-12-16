@@ -297,10 +297,64 @@ export function getCompanyStoragePaths(
   };
 }
 
+interface CachedWorkspaceRecord {
+  workspace: Record<string, unknown> | null;
+  config: Record<string, unknown> | null;
+  updatedAt: number;
+  configUpdatedAt: number;
+  cachedAt: number;
+}
+
+const WORKSPACE_CACHE_MAX_ENTRIES = 60;
 const workspaceTimestampCache = new Map<
   string,
   { updatedAt: number; configUpdatedAt: number }
 >();
+const workspaceRecordCache = new Map<string, CachedWorkspaceRecord>();
+const diskWriteQueueByCompany = new Map<string, Promise<void>>();
+let saasRegistryCache: { companies: SaasCompanySummary[]; loadedAt: number } | null = null;
+const SAAS_REGISTRY_CACHE_TTL_MS = 60_000;
+
+function setWorkspaceRecordCache(
+  companyId: string,
+  rec: {
+    workspace: Record<string, unknown> | null;
+    config: Record<string, unknown> | null;
+    updatedAt: number;
+    configUpdatedAt: number;
+  }
+): void {
+  if (
+    !workspaceRecordCache.has(companyId) &&
+    workspaceRecordCache.size >= WORKSPACE_CACHE_MAX_ENTRIES
+  ) {
+    const oldestKey = workspaceRecordCache.keys().next().value;
+    if (oldestKey) workspaceRecordCache.delete(oldestKey);
+  }
+  workspaceRecordCache.set(companyId, {
+    ...rec,
+    cachedAt: Date.now(),
+  });
+  workspaceTimestampCache.set(companyId, {
+    updatedAt: rec.updatedAt,
+    configUpdatedAt: rec.configUpdatedAt,
+  });
+}
+
+function enqueueAsyncDiskWrite(companyId: string, filePath: string, dataBaseDir: string, serialized: string): void {
+  const prev = diskWriteQueueByCompany.get(companyId) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      try {
+        await fs.promises.mkdir(dataBaseDir, { recursive: true });
+        await fs.promises.writeFile(filePath, serialized, 'utf8');
+      } catch (diskErr) {
+        console.error(`[Workspace:${companyId}] Disk cache write warning:`, diskErr);
+      }
+    });
+  diskWriteQueueByCompany.set(companyId, next);
+}
 
 export function getCachedWorkspaceTimestamps(
   rawCompanyId: string
@@ -320,6 +374,15 @@ export async function loadCompanyWorkspaceRecord(
   configUpdatedAt: number;
 }> {
   const paths = getCompanyStoragePaths(rawCompanyId, authBaseDir, dataBaseDir);
+  const cached = workspaceRecordCache.get(paths.companyId);
+  if (cached && (cached.workspace || cached.config)) {
+    return {
+      workspace: cached.workspace,
+      config: cached.config,
+      updatedAt: cached.updatedAt,
+      configUpdatedAt: cached.configUpdatedAt,
+    };
+  }
   if (hasPostgresConfig() && !isPostgresReady()) {
     await initPostgresStore();
   }
@@ -396,31 +459,28 @@ export async function loadCompanyWorkspaceRecord(
 
       if (wsMig.changed || cfgMig.changed) {
         const nextTs = Math.max(updatedAt + 1, Date.now());
-        if (wsMig.data) {
-          await pgSetRecord(paths.pgWorkspaceKey, wsMig.data, nextTs);
-        }
-        if (cfgMig.data) {
-          await pgSetRecord(paths.pgConfigKey, cfgMig.data, nextTs);
-        }
-        workspaceTimestampCache.set(paths.companyId, {
-          updatedAt: nextTs,
-          configUpdatedAt: nextTs,
-        });
-        return {
+        await Promise.all([
+          wsMig.data ? pgSetRecord(paths.pgWorkspaceKey, wsMig.data, nextTs) : Promise.resolve(true),
+          cfgMig.data ? pgSetRecord(paths.pgConfigKey, cfgMig.data, nextTs) : Promise.resolve(true),
+        ]);
+        const result = {
           workspace: wsMig.data,
           config: cfgMig.data,
           updatedAt: nextTs,
           configUpdatedAt: nextTs,
         };
+        setWorkspaceRecordCache(paths.companyId, result);
+        return result;
       }
 
-      workspaceTimestampCache.set(paths.companyId, { updatedAt, configUpdatedAt });
-      return {
+      const result = {
         workspace: wsMig.data,
         config: cfgMig.data,
         updatedAt,
         configUpdatedAt,
       };
+      setWorkspaceRecordCache(paths.companyId, result);
+      return result;
     }
   }
 
@@ -473,13 +533,14 @@ export async function loadCompanyWorkspaceRecord(
         } catch {}
       }
 
-      workspaceTimestampCache.set(paths.companyId, { updatedAt, configUpdatedAt });
-      return {
+      const result = {
         workspace: wsMig.data,
         config: cfgMig.data,
         updatedAt,
         configUpdatedAt,
       };
+      setWorkspaceRecordCache(paths.companyId, result);
+      return result;
     } catch {
       // Ignore parse error
     }
@@ -607,30 +668,26 @@ export async function saveCompanyWorkspaceRecord(
   if (hasPostgresConfig() && !isPostgresReady()) {
     await initPostgresStore();
   }
-  let existingDisk: {
-    workspace?: Record<string, unknown> | null;
-    config?: Record<string, unknown> | null;
-    updatedAt?: number;
-    configUpdatedAt?: number;
-  } = {};
-  if (fs.existsSync(paths.workspaceFile)) {
-    try {
-      existingDisk = JSON.parse(fs.readFileSync(paths.workspaceFile, 'utf8'));
-    } catch {}
+
+  // Reuse in-memory cached record instead of blocking with sync disk reads + redundant PG SELECTs on every save
+  let existingRec = workspaceRecordCache.get(paths.companyId) || null;
+  if (!existingRec) {
+    const loaded = await loadCompanyWorkspaceRecord(paths.companyId, authBaseDir, dataBaseDir);
+    existingRec = { ...loaded, cachedAt: Date.now() };
   }
 
   const prevCached = workspaceTimestampCache.get(paths.companyId);
   const updatedAt = Math.max(
     Date.now(),
     (prevCached?.updatedAt || 0) + 1,
-    (existingDisk.updatedAt || 0) + 1
+    (existingRec.updatedAt || 0) + 1
   );
 
   // Collect existing server-side users with passwordSyncRev AND existing internalMessages
   // so stale browser tabs/caches can never overwrite passwords or drop concurrent internal chat messages.
   const existingUsersByKey = new Map<string, { password?: string; passwordSyncRev: number }>();
   const existingInternalMsgs: Record<string, unknown>[] = [];
-  let maxExistingResetEpoch = Number(existingDisk.workspace?.contactsResetEpoch) || 0;
+  let maxExistingResetEpoch = Number(existingRec.workspace?.contactsResetEpoch) || 0;
   const registerExistingUsers = (src: unknown) => {
     if (!Array.isArray(src)) return;
     for (const entry of src) {
@@ -659,20 +716,9 @@ export async function saveCompanyWorkspaceRecord(
       }
     }
   };
-  registerExistingUsers(existingDisk.config?.users);
-  registerExistingUsers(existingDisk.workspace?.users);
-  collectInternalMsgs(existingDisk.workspace?.internalMessages);
-  if (isPostgresReady()) {
-    const [pgWs, pgCfg] = await Promise.all([
-      pgGetRecord<Record<string, unknown>>(paths.pgWorkspaceKey),
-      pgGetRecord<Record<string, unknown>>(paths.pgConfigKey),
-    ]);
-    registerExistingUsers(pgCfg?.payload?.users);
-    registerExistingUsers(pgWs?.payload?.users);
-    collectInternalMsgs(pgWs?.payload?.internalMessages);
-    const pgEpoch = Number(pgWs?.payload?.contactsResetEpoch) || 0;
-    if (pgEpoch > maxExistingResetEpoch) maxExistingResetEpoch = pgEpoch;
-  }
+  registerExistingUsers(existingRec.config?.users);
+  registerExistingUsers(existingRec.workspace?.users);
+  collectInternalMsgs(existingRec.workspace?.internalMessages);
 
   const mergeServerInternalMessages = (
     incomingWorkspace: Record<string, unknown>
@@ -788,46 +834,52 @@ export async function saveCompanyWorkspaceRecord(
     ? mergeServerInternalMessages(normalizedWorkspaceRaw)
     : undefined;
 
-  workspaceTimestampCache.set(paths.companyId, {
+  const nextConfigUpdatedAt = normalizedConfig
+    ? updatedAt
+    : prevCached?.configUpdatedAt || existingRec.configUpdatedAt || updatedAt;
+
+  const nextConfig = normalizedConfig || existingRec.config || null;
+  const nextWorkspace = normalizedWorkspace
+    ? { ...normalizedWorkspace, ...(nextConfig || {}), id: paths.companyId }
+    : existingRec.workspace && nextConfig
+    ? { ...existingRec.workspace, ...nextConfig, id: paths.companyId }
+    : existingRec.workspace || null;
+
+  // Update in-memory cache immediately so concurrent reads see the newest state in <1ms
+  setWorkspaceRecordCache(paths.companyId, {
+    workspace: nextWorkspace,
+    config: nextConfig,
     updatedAt,
-    configUpdatedAt: normalizedConfig ? updatedAt : prevCached?.configUpdatedAt || updatedAt,
+    configUpdatedAt: nextConfigUpdatedAt,
   });
 
+  // Execute PostgreSQL writes in parallel (only for keys that were actually sent)
   let pgSaved = false;
   if (isPostgresReady()) {
-    const results: boolean[] = [];
+    const writeTasks: Array<Promise<boolean>> = [];
     if (normalizedConfig) {
-      results.push(await pgSetRecord(paths.pgConfigKey, normalizedConfig, updatedAt));
+      writeTasks.push(pgSetRecord(paths.pgConfigKey, normalizedConfig, updatedAt));
     }
     if (normalizedWorkspace) {
-      results.push(await pgSetRecord(paths.pgWorkspaceKey, normalizedWorkspace, updatedAt));
+      writeTasks.push(pgSetRecord(paths.pgWorkspaceKey, normalizedWorkspace, updatedAt));
     }
-    pgSaved = results.length > 0 && results.every(Boolean);
+    if (writeTasks.length > 0) {
+      const results = await Promise.all(writeTasks);
+      pgSaved = results.every(Boolean);
+    }
   }
 
+  // Persist disk cache asynchronously without blocking the Node.js event loop
   try {
-    fs.mkdirSync(dataBaseDir, { recursive: true });
-    const nextConfig = normalizedConfig || existingDisk.config || null;
-    const nextWorkspace = normalizedWorkspace
-      ? { ...normalizedWorkspace, ...(nextConfig || {}), id: paths.companyId }
-      : existingDisk.workspace && nextConfig
-      ? { ...existingDisk.workspace, ...nextConfig, id: paths.companyId }
-      : existingDisk.workspace || null;
-
-    fs.writeFileSync(
-      paths.workspaceFile,
-      JSON.stringify({
-        workspace: nextWorkspace,
-        config: nextConfig,
-        updatedAt,
-        configUpdatedAt: normalizedConfig
-          ? updatedAt
-          : existingDisk.configUpdatedAt || updatedAt,
-      }),
-      'utf8'
-    );
+    const serialized = JSON.stringify({
+      workspace: nextWorkspace,
+      config: nextConfig,
+      updatedAt,
+      configUpdatedAt: nextConfigUpdatedAt,
+    });
+    enqueueAsyncDiskWrite(paths.companyId, paths.workspaceFile, dataBaseDir, serialized);
   } catch (diskErr) {
-    console.error(`[Workspace:${paths.companyId}] Disk cache write warning:`, diskErr);
+    console.error(`[Workspace:${paths.companyId}] Disk cache serialize warning:`, diskErr);
   }
 
   return { ok: true, pgSaved, updatedAt };
@@ -939,6 +991,12 @@ export function getSeedWorkspaceForCompanySummary(
 export async function loadSaasRegistry(
   dataBaseDir: string
 ): Promise<SaasCompanySummary[]> {
+  if (
+    saasRegistryCache &&
+    Date.now() - saasRegistryCache.loadedAt < SAAS_REGISTRY_CACHE_TTL_MS
+  ) {
+    return saasRegistryCache.companies;
+  }
   if (hasPostgresConfig() && !isPostgresReady()) {
     await initPostgresStore();
   }
@@ -1028,6 +1086,8 @@ export async function loadSaasRegistry(
 
   if (needsSave) {
     await saveSaasRegistry(dataBaseDir, items);
+  } else {
+    saasRegistryCache = { companies: items, loadedAt: Date.now() };
   }
 
   return items;
@@ -1039,19 +1099,26 @@ export async function saveSaasRegistry(
 ): Promise<void> {
   const registryFile = path.join(dataBaseDir, 'saas_registry.json');
   const now = Date.now();
-  try {
-    fs.mkdirSync(dataBaseDir, { recursive: true });
-    fs.writeFileSync(
-      registryFile,
-      JSON.stringify({ companies, updatedAt: now }),
-      'utf8'
-    );
-  } catch (err) {
-    console.error('[SaaS Registry] Disk write warning:', err);
-  }
-  if (isPostgresReady()) {
-    await pgSetRecord(SAAS_REGISTRY_PG_KEY, { companies }, now);
-  }
+  saasRegistryCache = { companies, loadedAt: now };
+
+  const diskTask = fs.promises
+    .mkdir(dataBaseDir, { recursive: true })
+    .then(() =>
+      fs.promises.writeFile(
+        registryFile,
+        JSON.stringify({ companies, updatedAt: now }),
+        'utf8'
+      )
+    )
+    .catch((err) => {
+      console.error('[SaaS Registry] Disk write warning:', err);
+    });
+
+  const pgTask = isPostgresReady()
+    ? pgSetRecord(SAAS_REGISTRY_PG_KEY, { companies }, now)
+    : Promise.resolve(false);
+
+  await Promise.all([diskTask, pgTask]);
 }
 
 const SCHEDULING_DEFAULT_NICHES = new Set([

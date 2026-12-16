@@ -70,9 +70,10 @@ async function tryConnectWithSsl(
 ): Promise<ReturnType<typeof postgres>> {
   const client = postgres(url, {
     ssl: sslOption as any,
-    max: 5,
-    idle_timeout: 20,
-    connect_timeout: 5,
+    max: 15,
+    idle_timeout: 30,
+    max_lifetime: 1800,
+    connect_timeout: 8,
     onnotice: () => {},
   });
 

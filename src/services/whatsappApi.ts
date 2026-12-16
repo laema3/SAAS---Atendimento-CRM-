@@ -171,6 +171,50 @@ export async function getWhatsAppLinesStatus(
   return data.lines || {};
 }
 
+export interface WhatsAppUnifiedPollResponse {
+  ok: boolean;
+  companyId: string;
+  lines: Record<string, BaileysStatusResponse>;
+  incomingByLine: Record<
+    string,
+    { messages: IncomingBaileysMessage[]; hasMore: boolean }
+  >;
+  workspace: {
+    updatedAt: number;
+    configUpdatedAt: number;
+  };
+}
+
+export async function pollWhatsAppUnified(
+  connectionIds: string[],
+  cursorsByLine: Record<string, number>
+): Promise<WhatsAppUnifiedPollResponse> {
+  const safeIds = Array.from(
+    new Set(connectionIds.map((id) => normalizeConnId(id)))
+  );
+  if (safeIds.length === 0) safeIds.push('default');
+  const cursorsParam = encodeURIComponent(JSON.stringify(cursorsByLine));
+  const url = `${withCompanyQuery('/api/whatsapp/poll')}&connectionIds=${encodeURIComponent(
+    safeIds.join(',')
+  )}&cursors=${cursorsParam}`;
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: getHeaders(false),
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    throw new Error('Servidor Baileys indisponível.');
+  }
+  const data = (await res.json()) as Partial<WhatsAppUnifiedPollResponse>;
+  return {
+    ok: Boolean(data.ok),
+    companyId: data.companyId || activeWhatsAppCompanyId,
+    lines: data.lines || {},
+    incomingByLine: data.incomingByLine || {},
+    workspace: data.workspace || { updatedAt: 0, configUpdatedAt: 0 },
+  };
+}
+
 export async function deleteWhatsAppLine(
   connectionId: string
 ): Promise<{ ok: boolean; error?: string }> {

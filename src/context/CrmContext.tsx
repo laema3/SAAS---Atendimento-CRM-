@@ -113,6 +113,7 @@ import {
   getWhatsAppLinesStatus,
   getWhatsAppStatus,
   IncomingBaileysMessage,
+  pollWhatsAppUnified,
   scheduleAutoFollowUp,
   sendWhatsAppMessage,
   setActiveWhatsAppCompanyId,
@@ -2190,6 +2191,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const lastSavedOperationalJsonRef = useRef<string>('');
   const firestoreQuotaExceededRef = useRef<boolean>(false);
   const postgresBackendActiveRef = useRef<boolean>(false);
+  const triggerWorkspaceSyncRef = useRef<(() => void) | null>(null);
+  const workspacePushChainRef = useRef<Promise<void>>(Promise.resolve());
 
   const isFirestoreQuotaError = (err: unknown): boolean => {
     const code = (err as { code?: string })?.code || '';
@@ -3370,18 +3373,27 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
     };
 
+    triggerWorkspaceSyncRef.current = () => syncFromBackendServer(false);
     syncFromBackendServer(true);
-    const stopPollTimer = createBackgroundSafeInterval(
-      () => syncFromBackendServer(false),
-      5000
-    );
+    let lastWorkspacePollAt = Date.now();
+    const stopPollTimer = createBackgroundSafeInterval(() => {
+      const now = Date.now();
+      const minInterval = document.hidden ? 45_000 : 20_000;
+      if (now - lastWorkspacePollAt < minInterval) return;
+      lastWorkspacePollAt = now;
+      syncFromBackendServer(false);
+    }, 10_000);
     const handleVisibility = () => {
-      if (!document.hidden) syncFromBackendServer(false);
+      if (!document.hidden) {
+        lastWorkspacePollAt = Date.now();
+        syncFromBackendServer(false);
+      }
     };
     document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
       cancelled = true;
+      triggerWorkspaceSyncRef.current = null;
       stopPollTimer();
       document.removeEventListener('visibilitychange', handleVisibility);
       if (unsubConfig) unsubConfig();
@@ -3441,35 +3453,54 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       // 1. Always save to backend server (/api/workspace -> PostgreSQL on Railway or local disk cache) isolated by companyId
+      // Send ONLY the changed slice (config vs workspace) and serialize pushes so concurrent saves never pile up
       const cid = activeCompany.id || 'laema';
-      const { sanitized, json: workspaceJson } = buildSafeCloudWorkspaceJson(activeCompany);
-      fetch(`/api/workspace?companyId=${encodeURIComponent(cid)}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Company-Id': cid,
-        },
-        body: JSON.stringify({
-          companyId: cid,
-          config: configObj,
-          workspace: { ...sanitized, logoUrl: activeCompany.logoUrl, id: cid },
-          updatedAt: nowTs,
-        }),
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((res) => {
-          if (typeof res?.updatedAt === 'number' && res.updatedAt > 0) {
-            lastAppliedServerTsRef.current = Math.max(
-              lastAppliedServerTsRef.current,
-              res.updatedAt
-            );
-          }
-          if (res?.storageEngine === 'postgres') {
-            postgresBackendActiveRef.current = true;
-            setCloudSyncStatus('synced');
-          }
-        })
-        .catch(() => {});
+      const workspacePack = operationalChanged
+        ? buildSafeCloudWorkspaceJson(activeCompany)
+        : null;
+      const workspaceJson = workspacePack?.json || '';
+      const payloadToServer: Record<string, unknown> = {
+        companyId: cid,
+        updatedAt: nowTs,
+      };
+      if (configChanged) {
+        payloadToServer.config = configObj;
+      }
+      if (operationalChanged && workspacePack) {
+        payloadToServer.workspace = {
+          ...workspacePack.sanitized,
+          logoUrl: activeCompany.logoUrl,
+          id: cid,
+        };
+      }
+
+      const serializedBody = JSON.stringify(payloadToServer);
+      workspacePushChainRef.current = workspacePushChainRef.current
+        .catch(() => {})
+        .then(() =>
+          fetch(`/api/workspace?companyId=${encodeURIComponent(cid)}`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Company-Id': cid,
+            },
+            body: serializedBody,
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((res) => {
+              if (typeof res?.updatedAt === 'number' && res.updatedAt > 0) {
+                lastAppliedServerTsRef.current = Math.max(
+                  lastAppliedServerTsRef.current,
+                  res.updatedAt
+                );
+              }
+              if (res?.storageEngine === 'postgres') {
+                postgresBackendActiveRef.current = true;
+                setCloudSyncStatus('synced');
+              }
+            })
+            .catch(() => {})
+        );
 
       // 2. When PostgreSQL is active on Railway, completely skip Firebase Firestore (zero quota limits!)
       if (postgresBackendActiveRef.current || firestoreQuotaExceededRef.current) {
@@ -3520,7 +3551,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           .then(() => setCloudSyncStatus('synced'))
           .catch((err) => handleQuotaOrWriteError(err, 'workspace'));
       }
-    }, 600);
+    }, 1200);
 
     return () => clearTimeout(timer);
   }, [activeCompany]);
@@ -4272,9 +4303,34 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const configuredLines = getCompanyWhatsAppLines(activeCompanyRef.current);
         const lineIds = configuredLines.map((l) => l.id);
-        const linesStatusMap = await getWhatsAppLinesStatus(lineIds);
+        const cursorsByLine: Record<string, number> = {};
+        for (const lid of lineIds) {
+          cursorsByLine[lid] =
+            lid === 'default'
+              ? Math.max(
+                  lastIncomingTsRef.current,
+                  lastIncomingTsByLineRef.current.get(lid) || 0
+                )
+              : lastIncomingTsByLineRef.current.get(lid) || 0;
+        }
+
+        const unifiedPoll = await pollWhatsAppUnified(lineIds, cursorsByLine);
         if (!active || activeCompanyRef.current.id !== targetCid) return;
 
+        // Piggybacked workspace timestamp check: trigger immediate sync ONLY if server has newer data
+        const remoteWsTs = Math.max(
+          Number(unifiedPoll.workspace?.updatedAt) || 0,
+          Number(unifiedPoll.workspace?.configUpdatedAt) || 0
+        );
+        const localAppliedTs = Math.max(
+          lastAppliedServerTsRef.current,
+          lastAppliedConfigTsRef.current
+        );
+        if (remoteWsTs > localAppliedTs && triggerWorkspaceSyncRef.current) {
+          triggerWorkspaceSyncRef.current();
+        }
+
+        const linesStatusMap = unifiedPoll.lines || {};
         const defaultSnap = linesStatusMap['default'] || (await getWhatsAppStatus('default'));
         const isDefaultConnected = defaultSnap?.status === 'connected';
         const defaultProvider =
@@ -4421,13 +4477,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               : lastIncomingTsByLineRef.current.get(lineId) || 0;
 
           const incoming: IncomingBaileysMessage[] = [];
-          for (let page = 0; page < 8; page += 1) {
-            const batch = await getIncomingWhatsAppMessagesBatch(lineCursor, lineId);
-            if (!active || activeCompanyRef.current.id !== targetCid) return;
-            if (batch.messages.length === 0) break;
-            incoming.push(...batch.messages);
+          const initialUnifiedBatch = unifiedPoll.incomingByLine?.[lineId];
+          let needsExtraPaging = false;
+          if (initialUnifiedBatch && initialUnifiedBatch.messages.length > 0) {
+            incoming.push(...initialUnifiedBatch.messages);
             let batchMaxTs = lineCursor;
-            for (const m of batch.messages) {
+            for (const m of initialUnifiedBatch.messages) {
               const qts = m.queuedAt || m.timestamp;
               if (qts > batchMaxTs) batchMaxTs = qts;
             }
@@ -4435,10 +4490,30 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               lineCursor = batchMaxTs;
               lastIncomingTsByLineRef.current.set(lineId, lineCursor);
               if (lineId === 'default') lastIncomingTsRef.current = lineCursor;
-            } else {
-              break;
             }
-            if (!batch.hasMore) break;
+            needsExtraPaging = Boolean(initialUnifiedBatch.hasMore);
+          }
+
+          if (needsExtraPaging) {
+            for (let page = 0; page < 7; page += 1) {
+              const batch = await getIncomingWhatsAppMessagesBatch(lineCursor, lineId);
+              if (!active || activeCompanyRef.current.id !== targetCid) return;
+              if (batch.messages.length === 0) break;
+              incoming.push(...batch.messages);
+              let batchMaxTs = lineCursor;
+              for (const m of batch.messages) {
+                const qts = m.queuedAt || m.timestamp;
+                if (qts > batchMaxTs) batchMaxTs = qts;
+              }
+              if (batchMaxTs > lineCursor) {
+                lineCursor = batchMaxTs;
+                lastIncomingTsByLineRef.current.set(lineId, lineCursor);
+                if (lineId === 'default') lastIncomingTsRef.current = lineCursor;
+              } else {
+                break;
+              }
+              if (!batch.hasMore) break;
+            }
           }
           if (!active || activeCompanyRef.current.id !== targetCid) return;
 
@@ -5407,10 +5482,15 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     };
 
+    let hiddenSkipToggle = false;
     void syncBaileys();
     const stopBaileysTimer = createBackgroundSafeInterval(() => {
+      if (document.hidden) {
+        hiddenSkipToggle = !hiddenSkipToggle;
+        if (hiddenSkipToggle) return;
+      }
       void syncBaileys();
-    }, 5000);
+    }, 4500);
     return () => {
       active = false;
       stopBaileysTimer();
@@ -5657,7 +5737,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const targetCid = activeCompany.id || 'laema';
     setActiveMetaCompanyId(targetCid);
 
-    const syncMeta = async () => {
+    let metaSyncInFlight = false;
+    let lastMetaConnected = false;
+    let lastMetaPollAt = 0;
+
+    const syncMeta = async (force = false) => {
+      if (metaSyncInFlight) return;
       if (!active || activeCompanyRef.current.id !== targetCid) return;
 
       const features = resolveCompanyFeatures(activeCompanyRef.current);
@@ -5666,12 +5751,27 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
+      const now = Date.now();
+      const targetInterval = document.hidden
+        ? 45_000
+        : lastMetaConnected
+        ? 20_000
+        : 60_000;
+      if (!force && now - lastMetaPollAt < targetInterval) {
+        return;
+      }
+      lastMetaPollAt = now;
+      metaSyncInFlight = true;
+
       try {
         const snapshot = await getMetaStatus(targetCid);
         if (!active || activeCompanyRef.current.id !== targetCid) return;
         setMetaStatus(snapshot);
+        lastMetaConnected = Boolean(
+          snapshot.instagram.connected || snapshot.facebook.connected
+        );
 
-        if (!snapshot.instagram.connected && !snapshot.facebook.connected) {
+        if (!lastMetaConnected) {
           return;
         }
 
@@ -6260,13 +6360,15 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } catch {
         // Ignore transient Meta polling errors
+      } finally {
+        metaSyncInFlight = false;
       }
     };
 
-    void syncMeta();
+    void syncMeta(true);
     const stopMetaTimer = createBackgroundSafeInterval(() => {
-      void syncMeta();
-    }, 15000);
+      void syncMeta(false);
+    }, 15_000);
     return () => {
       active = false;
       stopMetaTimer();
