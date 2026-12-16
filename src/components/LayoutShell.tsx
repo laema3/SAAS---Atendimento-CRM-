@@ -23,10 +23,12 @@ import {
   MessageSquare,
   MessageSquareText,
   Moon,
+  RefreshCw,
   Settings,
   Share2,
   ShoppingBag,
   Smartphone,
+  Sparkles,
   Sun,
   Users,
   UsersRound,
@@ -48,6 +50,12 @@ import {
   sortUsersAlphabetically,
 } from '../utils/crmHelpers';
 import { APP_RELEASE_DATE, APP_VERSION } from '../version';
+import {
+  applyAppUpdate,
+  checkForAppUpdate,
+  dismissUpdateBanner,
+  useAppUpdateStatus,
+} from '../utils/appUpdate';
 import { PWAInstallButton } from './PWAInstallButton';
 
 export interface NavItemDef {
@@ -209,6 +217,19 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     switchActiveSectorWithPassword,
   } = useCrm();
   const { resolvedTheme, toggleTheme } = useTheme();
+  const appUpdate = useAppUpdateStatus();
+
+  const handleManualUpdateCheck = async () => {
+    const res = await checkForAppUpdate(true);
+    if (res.hasUpdate) {
+      showToast(
+        `Nova versão v${res.remoteVersion || 'atualizada'} disponível! Clique em "Atualizar agora" para aplicar.`,
+        'info'
+      );
+    } else {
+      showToast(`Sistema já está na versão mais recente (v${APP_VERSION}).`, 'success');
+    }
+  };
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -788,6 +809,54 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 min-h-screen">
+        {/* System Update Banner (appears automatically whenever a new deploy/version is available) */}
+        {appUpdate.updateAvailable && !appUpdate.dismissedBanner && (
+          <div
+            role="status"
+            className="mx-6 mt-4 rounded-2xl border border-purple-300 bg-gradient-to-r from-[#6D28D9] to-[#4F46E5] px-4 py-3 text-white shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
+                <Sparkles className="w-4 h-4 text-amber-300" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs sm:text-sm font-bold leading-snug">
+                  Nova atualização disponível
+                  {appUpdate.remoteVersion ? ` (v${appUpdate.remoteVersion}` : ''}
+                  {appUpdate.remoteVersion && appUpdate.remoteReleaseDate
+                    ? ` · ${appUpdate.remoteReleaseDate})`
+                    : appUpdate.remoteVersion
+                    ? ')'
+                    : ''}
+                </div>
+                <p className="text-[11px] sm:text-xs text-purple-100 leading-snug">
+                  Clique no botão ao lado para atualizar o sistema sem perder seus dados nem suas conversas.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+              <button
+                type="button"
+                disabled={appUpdate.isUpdating}
+                onClick={() => void applyAppUpdate()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white text-[#5B21B6] hover:bg-purple-50 disabled:opacity-70 text-xs font-bold shadow-xs transition-colors cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${appUpdate.isUpdating ? 'animate-spin' : ''}`}
+                />
+                {appUpdate.isUpdating ? 'Atualizando...' : 'Atualizar agora'}
+              </button>
+              <button
+                type="button"
+                onClick={dismissUpdateBanner}
+                className="px-2.5 py-2 rounded-xl text-xs font-medium text-purple-100 hover:bg-white/15 transition-colors cursor-pointer"
+              >
+                Depois
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Top Header Bar matching screenshot: Green Accent Bar + Bell Button */}
         <header className="px-6 pt-5 pb-3 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 flex-1 min-w-0">
@@ -810,10 +879,40 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
-            {/* Active User + Release Version & Date */}
-            <div
-              className="hidden sm:flex items-center gap-1.5 px-3 h-9 rounded-full border border-slate-200 bg-white text-xs text-slate-700 shadow-2xs"
-              title={`Usuário: ${activeUser.name} • Versão ${APP_VERSION} (${APP_RELEASE_DATE})`}
+            {/* Compact Header Update Button (stays visible even if wide banner was dismissed) */}
+            {appUpdate.updateAvailable && (
+              <button
+                type="button"
+                disabled={appUpdate.isUpdating}
+                onClick={() => void applyAppUpdate()}
+                className="inline-flex items-center gap-1.5 px-3 h-9 rounded-full bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold shadow-sm transition-colors cursor-pointer"
+                title={
+                  appUpdate.remoteVersion
+                    ? `Clique para atualizar para a versão v${appUpdate.remoteVersion}`
+                    : 'Clique para aplicar a nova atualização do sistema'
+                }
+              >
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${appUpdate.isUpdating ? 'animate-spin' : ''}`}
+                />
+                <span>
+                  {appUpdate.isUpdating
+                    ? 'Atualizando...'
+                    : appUpdate.remoteVersion
+                    ? `Atualizar v${appUpdate.remoteVersion}`
+                    : 'Atualizar sistema'}
+                </span>
+              </button>
+            )}
+
+            {/* Active User + Clickable Release Version & Date */}
+            <button
+              type="button"
+              onClick={() => void handleManualUpdateCheck()}
+              disabled={appUpdate.isChecking}
+              className="hidden sm:flex items-center gap-1.5 px-3 h-9 rounded-full border border-slate-200 bg-white hover:bg-slate-50 text-xs text-slate-700 shadow-2xs transition-colors cursor-pointer"
+              title={`Usuário: ${activeUser.name} • Versão ${APP_VERSION} (${APP_RELEASE_DATE}) • Clique para verificar atualizações`}
             >
               <span className="font-semibold text-slate-800 max-w-[130px] truncate">
                 {activeUser.name}
@@ -825,7 +924,10 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               <span className="text-[11px] text-slate-400 tabular-nums">
                 {APP_RELEASE_DATE}
               </span>
-            </div>
+              {appUpdate.isChecking && (
+                <Loader2 className="w-3 h-3 text-[#6D28D9] animate-spin" />
+              )}
+            </button>
 
             {/* Cloud Sync Status (Always active across all computers) */}
             <button

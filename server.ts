@@ -75,6 +75,9 @@ import {
   LAEMA_PRIMARY_COMPANY,
   LS_GUARATO_COMPANY,
 } from './src/data/seedData.ts';
+import { APP_RELEASE_DATE, APP_VERSION } from './src/version.ts';
+
+const SERVER_BOOT_AT = Date.now();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -5937,6 +5940,18 @@ async function bootstrap(): Promise<void> {
     }
     res.status(404).end();
   };
+
+  app.get('/api/system/version', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.json({
+      ok: true,
+      version: APP_VERSION,
+      releaseDate: APP_RELEASE_DATE,
+      bootAt: SERVER_BOOT_AT,
+    });
+  });
 
   app.get('/api/brand/favicon', (req, res) => {
     void serveLaemaFavicon(req, res);

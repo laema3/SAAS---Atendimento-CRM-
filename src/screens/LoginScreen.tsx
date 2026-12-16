@@ -9,11 +9,14 @@ import {
   Lock,
   Mail,
   Moon,
+  RefreshCw,
   ShieldCheck,
+  Sparkles,
   Sun,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
 import { useTheme } from '../context/ThemeContext';
+import { applyAppUpdate, useAppUpdateStatus } from '../utils/appUpdate';
 
 interface LoginScreenProps {
   onBackToHome?: () => void;
@@ -22,6 +25,7 @@ interface LoginScreenProps {
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToHome }) => {
   const { smartLogin } = useCrm();
   const { resolvedTheme, toggleTheme } = useTheme();
+  const appUpdate = useAppUpdateStatus();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -153,6 +157,28 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToHome }) => {
               <div className="font-bold text-red-900">Acesso da Empresa Suspenso</div>
               <div>{blockedError}</div>
             </div>
+          </div>
+        )}
+
+        {appUpdate.updateAvailable && (
+          <div className="p-3 rounded-xl bg-purple-50 border border-purple-200 flex items-center justify-between gap-2.5 text-xs">
+            <div className="flex items-center gap-2 min-w-0 text-purple-900">
+              <Sparkles className="w-4 h-4 text-[#6D28D9] shrink-0" />
+              <span className="font-semibold truncate">
+                Nova versão disponível{appUpdate.remoteVersion ? ` (v${appUpdate.remoteVersion})` : ''}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={appUpdate.isUpdating}
+              onClick={() => void applyAppUpdate()}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white font-bold shrink-0 cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${appUpdate.isUpdating ? 'animate-spin' : ''}`}
+              />
+              {appUpdate.isUpdating ? 'Atualizando...' : 'Atualizar'}
+            </button>
           </div>
         )}
 
