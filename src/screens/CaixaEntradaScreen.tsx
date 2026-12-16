@@ -49,10 +49,13 @@ import {
   Conversation,
   DEFAULT_CLOSING_CLIENT_MESSAGE,
   DEFAULT_CLOSING_REASONS,
+  QuickReply,
+  cleanPixKeyValue,
   getCompanyWhatsAppLines,
   getMenuSectionLabel,
   isWhatsAppLineConnected,
   resolveCompanyFeatures,
+  resolvePixKeyType,
 } from '../types/crm';
 import {
   buildClosingClientMessage,
@@ -284,6 +287,9 @@ export const CaixaEntradaScreen: React.FC = () => {
     'todos'
   );
   const [messageInput, setMessageInput] = useState('');
+  const [selectedQuickReply, setSelectedQuickReply] = useState<QuickReply | null>(null);
+  const [sendWithoutTitleToggle, setSendWithoutTitleToggle] = useState(false);
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [transferOpen, setTransferOpen] = useState(false);
   const [transferSectorId, setTransferSectorId] = useState('');
   const [transferAssigneeId, setTransferAssigneeId] = useState('');
@@ -1657,6 +1663,25 @@ export const CaixaEntradaScreen: React.FC = () => {
       activeConversation.claimedByAssignee === true
   );
 
+  const handleSelectQuickReply = (qr: QuickReply) => {
+    setMessageInput(qr.isPix ? cleanPixKeyValue(qr.content) : qr.content);
+    setSelectedQuickReply(qr);
+    setSendWithoutTitleToggle(Boolean(qr.isPix || qr.omitSenderName));
+  };
+
+  const handleCopyMessageValue = async (msgId: string, valueToCopy: string) => {
+    try {
+      await navigator.clipboard.writeText(valueToCopy);
+      setCopiedMessageId(msgId);
+      showToast('Chave copiada para a área de transferência!', 'success');
+      window.setTimeout(() => {
+        setCopiedMessageId((prev) => (prev === msgId ? null : prev));
+      }, 2200);
+    } catch {
+      showToast('Não foi possível copiar automaticamente.', 'warning');
+    }
+  };
+
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     const text = messageInput.trim();
@@ -1666,16 +1691,49 @@ export const CaixaEntradaScreen: React.FC = () => {
       return;
     }
 
-    // Resolve exact shortcut match automatically
+    // Resolve exact shortcut match or selected / content-matched quick reply
     const exactShortcut = activeCompany.quickReplies.find(
       (q) => q.shortcut.toLowerCase() === text.toLowerCase()
     );
-    const finalBody = exactShortcut ? exactShortcut.content : text;
+    const cleanedInput = cleanPixKeyValue(text);
+    const matchedQuickReply =
+      exactShortcut ||
+      (selectedQuickReply &&
+      (text === selectedQuickReply.content.trim() ||
+        cleanedInput === cleanPixKeyValue(selectedQuickReply.content))
+        ? selectedQuickReply
+        : activeCompany.quickReplies.find(
+            (q) =>
+              (q.isPix || q.omitSenderName) &&
+              (q.content.trim() === text || cleanPixKeyValue(q.content) === cleanedInput)
+          )) ||
+      null;
+
+    const isPixSend = Boolean(matchedQuickReply?.isPix);
+    const omitSenderTitle = Boolean(
+      isPixSend || matchedQuickReply?.omitSenderName || sendWithoutTitleToggle
+    );
+    const finalBody = isPixSend
+      ? cleanPixKeyValue(matchedQuickReply ? matchedQuickReply.content : text)
+      : exactShortcut
+      ? exactShortcut.content
+      : text;
+
+    const resolvedPixType = isPixSend
+      ? resolvePixKeyType(finalBody, matchedQuickReply?.pixKeyType)
+      : undefined;
+    const pixDeliveryMode = isPixSend
+      ? matchedQuickReply?.pixDeliveryMode || 'pix_button'
+      : undefined;
 
     const newMsg: ChatMessage = {
       id: `msg-${Date.now()}`,
       sender: 'agent',
-      senderName: activeUser.name,
+      senderName: omitSenderTitle ? undefined : activeUser.name,
+      omitSenderName: omitSenderTitle || undefined,
+      pixKey: isPixSend ? finalBody : undefined,
+      pixKeyType: resolvedPixType,
+      pixDeliveryMode,
       type: 'text',
       text: finalBody,
       timestamp: formatCurrentTime(),
@@ -1684,12 +1742,16 @@ export const CaixaEntradaScreen: React.FC = () => {
 
     appendMessage(newMsg, false);
     setMessageInput('');
+    setSelectedQuickReply(null);
+    setSendWithoutTitleToggle(false);
 
     const activeChannel: ChannelType =
       activeConversation.channel || activeContact?.channel || 'whatsapp';
 
     const agentPrefix = `*${activeUser.name}:*\n`;
-    const outboundTextForClient = finalBody.startsWith(`*${activeUser.name}`)
+    const outboundTextForClient = omitSenderTitle
+      ? finalBody
+      : finalBody.startsWith(`*${activeUser.name}`)
       ? finalBody
       : `${agentPrefix}${finalBody}`;
 
@@ -1721,7 +1783,16 @@ export const CaixaEntradaScreen: React.FC = () => {
         undefined,
         undefined,
         undefined,
-        activeConversation.connectionId
+        activeConversation.connectionId,
+        isPixSend && resolvedPixType
+          ? {
+              key: finalBody,
+              keyType: resolvedPixType,
+              merchantName:
+                matchedQuickReply?.pixMerchantName?.trim() || activeCompany.name,
+              deliveryMode: pixDeliveryMode || 'pix_button',
+            }
+          : undefined
       );
       if (result.ok && result.jid && result.jid !== activeContact.whatsappJid) {
         updateActiveCompany((comp) => ({
@@ -3780,7 +3851,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                             : 'bg-white border border-slate-100/90 text-slate-900'
                         }`}
                       >
-                        {isAgent && msg.senderName && (
+                        {isAgent && msg.senderName && !msg.omitSenderName && (
                           <div className="text-[11px] font-bold text-emerald-800 mb-1 flex items-center gap-1">
                             <span>{msg.senderName}</span>
                           </div>
@@ -4134,12 +4205,70 @@ export const CaixaEntradaScreen: React.FC = () => {
                           </div>
                         )}
 
-                        {/* Message text / Caption */}
-                        {captionText && (
-                          <p className="text-[13px] leading-relaxed whitespace-pre-wrap mt-1">
-                            {captionText}
-                          </p>
-                        )}
+                        {/* Message text / Caption / Click-to-copy Pix Key */}
+                        {(() => {
+                          const fencedMatch = captionText
+                            ? captionText.trim().match(/^`{3}\s*([^\n`]+)\s*`{3}$/)
+                            : null;
+                          const copyablePixKey =
+                            msg.pixKey || (fencedMatch ? fencedMatch[1].trim() : null);
+
+                          if (copyablePixKey) {
+                            const isCopied = copiedMessageId === msg.id;
+                            return (
+                              <div className="mt-1 space-y-2">
+                                <div className="flex items-center justify-between gap-2 text-[10px] font-bold uppercase tracking-wide text-emerald-800">
+                                  <span>
+                                    {msg.pixKey
+                                      ? `Chave Pix${msg.pixKeyType ? ` · ${msg.pixKeyType}` : ''}`
+                                      : 'Código copiável'}
+                                  </span>
+                                  {msg.pixDeliveryMode === 'pix_button' ||
+                                  msg.pixDeliveryMode === 'pix_button_and_text' ? (
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-600/15 text-emerald-900">
+                                      Botão WhatsApp
+                                    </span>
+                                  ) : (
+                                    <span className="px-1.5 py-0.5 rounded bg-slate-900/5 text-slate-700">
+                                      Sem título
+                                    </span>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleCopyMessageValue(msg.id, copyablePixKey)
+                                  }
+                                  className="w-full text-left px-3 py-2 rounded-xl bg-white/90 hover:bg-white border border-emerald-300/80 flex items-center justify-between gap-2.5 transition-colors shadow-2xs cursor-pointer"
+                                  title="Clique para copiar apenas a chave"
+                                >
+                                  <span className="font-mono text-[13px] font-bold text-slate-900 break-all">
+                                    {copyablePixKey}
+                                  </span>
+                                  <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-semibold shrink-0">
+                                    {isCopied ? (
+                                      <>
+                                        <Check className="w-3 h-3" />
+                                        Copiado
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="w-3 h-3" />
+                                        Copiar
+                                      </>
+                                    )}
+                                  </span>
+                                </button>
+                              </div>
+                            );
+                          }
+
+                          return captionText ? (
+                            <p className="text-[13px] leading-relaxed whitespace-pre-wrap mt-1">
+                              {captionText}
+                            </p>
+                          ) : null;
+                        })()}
 
                         <div className="text-[10px] text-red-600 text-right mt-1.5 tabular-nums font-semibold">
                           {fullMsgTimestamp}
@@ -4164,16 +4293,30 @@ export const CaixaEntradaScreen: React.FC = () => {
                     <button
                       key={qr.id}
                       type="button"
-                      onClick={() => setMessageInput(qr.content)}
+                      onClick={() => handleSelectQuickReply(qr)}
                       className="w-full text-left px-3 py-2 hover:bg-purple-50 transition-colors border-b border-slate-100 last:border-b-0"
                     >
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold text-[#6D28D9]">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`text-xs font-bold ${
+                            qr.isPix ? 'text-emerald-700' : 'text-[#6D28D9]'
+                          }`}
+                        >
                           {qr.shortcut}
                         </span>
                         <span className="text-xs font-medium text-slate-700">
                           {qr.title}
                         </span>
+                        {qr.isPix && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                            PIX · 1 toque
+                          </span>
+                        )}
+                        {!qr.isPix && qr.omitSenderName && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold">
+                            Sem título
+                          </span>
+                        )}
                       </div>
                       <p className="text-[11px] text-slate-500 truncate mt-0.5">
                         {qr.content}
@@ -4193,18 +4336,88 @@ export const CaixaEntradaScreen: React.FC = () => {
                     disabled={!isConversationClaimedByMe}
                     onClick={() => {
                       if (!isConversationClaimedByMe) return;
-                      setMessageInput(qr.content);
+                      handleSelectQuickReply(qr);
                     }}
-                    className={`px-2 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                      isConversationClaimedByMe
-                        ? 'bg-slate-100 hover:bg-purple-50 hover:text-[#6D28D9] text-slate-700'
-                        : 'bg-slate-100/70 text-slate-400 cursor-not-allowed opacity-60'
+                    className={`px-2 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1 ${
+                      !isConversationClaimedByMe
+                        ? 'bg-slate-100/70 text-slate-400 cursor-not-allowed opacity-60'
+                        : qr.isPix
+                        ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-semibold'
+                        : 'bg-slate-100 hover:bg-purple-50 hover:text-[#6D28D9] text-slate-700'
                     }`}
+                    title={
+                      qr.isPix
+                        ? `Enviar chave Pix (${qr.content}) sem título do atendente`
+                        : qr.omitSenderName
+                        ? `${qr.title} (envio sem título do atendente)`
+                        : qr.title
+                    }
                   >
+                    {qr.isPix && (
+                      <span className="text-[9px] font-extrabold px-1 py-0.2 rounded bg-emerald-600 text-white">
+                        PIX
+                      </span>
+                    )}
                     {qr.shortcut}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  disabled={!isConversationClaimedByMe}
+                  onClick={() => {
+                    if (!isConversationClaimedByMe) return;
+                    setSendWithoutTitleToggle((v) => !v);
+                  }}
+                  className={`ml-auto px-2 py-1 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                    !isConversationClaimedByMe
+                      ? 'border-slate-200 text-slate-300 cursor-not-allowed'
+                      : sendWithoutTitleToggle
+                      ? 'bg-emerald-600 border-emerald-600 text-white'
+                      : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300 hover:text-slate-900'
+                  }`}
+                  title="Enviar próxima mensagem sem o nome/título do atendente acima do texto"
+                >
+                  {sendWithoutTitleToggle ? '✓ Sem título' : 'Sem título'}
+                </button>
               </div>
+
+              {/* Active Pix / Clean Send Indicator */}
+              {isConversationClaimedByMe &&
+                (selectedQuickReply?.isPix || sendWithoutTitleToggle) && (
+                  <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-white font-bold text-[10px] shrink-0">
+                        {selectedQuickReply?.isPix ? 'PIX' : 'LIMPO'}
+                      </span>
+                      <span className="truncate font-medium">
+                        {selectedQuickReply?.isPix
+                          ? `Chave Pix pronta (${resolvePixKeyType(
+                              messageInput || selectedQuickReply.content,
+                              selectedQuickReply.pixKeyType
+                            )}) · Sem título do atendente · ${
+                              selectedQuickReply.pixDeliveryMode === 'clean_text'
+                                ? 'Somente chave limpa'
+                                : selectedQuickReply.pixDeliveryMode ===
+                                  'pix_button_and_text'
+                                ? 'Botão Copiar Pix + chave limpa'
+                                : 'Botão nativo Copiar chave Pix'
+                            }`
+                          : 'Esta mensagem será enviada pura, sem o nome/título do atendente acima.'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedQuickReply(null);
+                        setSendWithoutTitleToggle(false);
+                      }}
+                      className="text-emerald-700 hover:text-emerald-950 p-0.5 shrink-0"
+                      title="Voltar ao envio normal com título"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
 
               {/* Assumir conversa banner whenever the chat is not yet claimed by the logged-in user */}
               {activeConversation && !isConversationClaimedByMe && (
@@ -4374,7 +4587,18 @@ export const CaixaEntradaScreen: React.FC = () => {
                   type="text"
                   disabled={!isConversationClaimedByMe}
                   value={messageInput}
-                  onChange={(e) => setMessageInput(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setMessageInput(nextVal);
+                    if (
+                      selectedQuickReply &&
+                      nextVal.trim() !== selectedQuickReply.content.trim() &&
+                      cleanPixKeyValue(nextVal) !==
+                        cleanPixKeyValue(selectedQuickReply.content)
+                    ) {
+                      setSelectedQuickReply(null);
+                    }
+                  }}
                   onPaste={(e) => {
                     if (!isConversationClaimedByMe) return;
                     const items = e.clipboardData?.items;

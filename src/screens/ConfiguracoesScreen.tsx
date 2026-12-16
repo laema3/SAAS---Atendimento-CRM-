@@ -38,12 +38,16 @@ import {
   DEFAULT_CLOSING_REASONS,
   DEFAULT_MASTER_SECTIONS,
   PROTECTED_MENU_SECTIONS,
+  PixDeliveryMode,
+  PixKeyType,
   SectionId,
   TeamUser,
   UserRole,
+  cleanPixKeyValue,
   getMenuSectionLabel,
   isSectionAllowedForUser,
   isSectionEnabledForCompany,
+  resolvePixKeyType,
 } from '../types/crm';
 import {
   downloadFile,
@@ -395,6 +399,12 @@ export const ConfiguracoesScreen: React.FC = () => {
   const [qrShortcut, setQrShortcut] = useState('/');
   const [qrTitle, setQrTitle] = useState('');
   const [qrContent, setQrContent] = useState('');
+  const [qrIsPix, setQrIsPix] = useState(false);
+  const [qrOmitSenderName, setQrOmitSenderName] = useState(false);
+  const [qrPixKeyType, setQrPixKeyType] = useState<PixKeyType>('AUTO');
+  const [qrPixMerchantName, setQrPixMerchantName] = useState('');
+  const [qrPixDeliveryMode, setQrPixDeliveryMode] =
+    useState<PixDeliveryMode>('pix_button');
 
   // Edit + Confirmation state for automatic messages, quick replies, and templates
   const [editingOutOfHoursMsg, setEditingOutOfHoursMsg] = useState(false);
@@ -407,6 +417,11 @@ export const ConfiguracoesScreen: React.FC = () => {
     shortcut: string;
     title: string;
     content: string;
+    isPix: boolean;
+    omitSenderName: boolean;
+    pixKeyType: PixKeyType;
+    pixMerchantName: string;
+    pixDeliveryMode: PixDeliveryMode;
   } | null>(null);
   const [editingTemplate, setEditingTemplate] = useState<{
     id: string;
@@ -864,6 +879,13 @@ export const ConfiguracoesScreen: React.FC = () => {
     const normalized = qrShortcut.startsWith('/')
       ? qrShortcut.trim()
       : `/${qrShortcut.trim()}`;
+    const finalContent = qrIsPix
+      ? cleanPixKeyValue(qrContent)
+      : qrContent.trim();
+    if (!finalContent) {
+      showToast('Informe a chave Pix ou o conteúdo da resposta rápida.', 'warning');
+      return;
+    }
     updateActiveCompany((comp) => ({
       ...comp,
       quickReplies: [
@@ -871,14 +893,27 @@ export const ConfiguracoesScreen: React.FC = () => {
         {
           id: `qr-${Date.now()}`,
           shortcut: normalized,
-          title: qrTitle.trim() || normalized,
-          content: qrContent.trim(),
+          title: qrTitle.trim() || (qrIsPix ? 'Chave Pix' : normalized),
+          content: finalContent,
+          omitSenderName: qrIsPix ? true : qrOmitSenderName || undefined,
+          isPix: qrIsPix || undefined,
+          pixKeyType: qrIsPix ? qrPixKeyType : undefined,
+          pixMerchantName:
+            qrIsPix && qrPixMerchantName.trim()
+              ? qrPixMerchantName.trim()
+              : undefined,
+          pixDeliveryMode: qrIsPix ? qrPixDeliveryMode : undefined,
         },
       ],
     }));
     setQrShortcut('/');
     setQrTitle('');
     setQrContent('');
+    setQrIsPix(false);
+    setQrOmitSenderName(false);
+    setQrPixKeyType('AUTO');
+    setQrPixMerchantName('');
+    setQrPixDeliveryMode('pix_button');
     showToast(`Resposta rápida ${normalized} adicionada.`, 'success');
   };
 
@@ -2145,92 +2180,267 @@ export const ConfiguracoesScreen: React.FC = () => {
                 onSubmit={handleAddQuickReply}
                 className="p-4 rounded-[10px] bg-[#F4F6F8] border border-slate-200 space-y-3"
               >
+                {/* Tipo: Mensagem normal ou Chave Pix */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setQrIsPix(false)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                      !qrIsPix
+                        ? 'bg-[#6D28D9] text-white border-[#6D28D9]'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    Texto normal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQrIsPix(true);
+                      setQrOmitSenderName(true);
+                      if (qrShortcut === '/' || !qrShortcut.trim()) setQrShortcut('/pix');
+                      if (!qrTitle.trim()) setQrTitle('Chave Pix');
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                      qrIsPix
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-white text-emerald-700 border-emerald-200 hover:bg-emerald-50'
+                    }`}
+                  >
+                    Chave Pix (Copiar com 1 toque)
+                  </button>
+                </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <input
                     type="text"
                     required
                     value={qrShortcut}
                     onChange={(e) => setQrShortcut(e.target.value)}
-                    placeholder="/endereco"
+                    placeholder={qrIsPix ? '/pix' : '/endereco'}
                     className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold"
                   />
                   <input
                     type="text"
                     value={qrTitle}
                     onChange={(e) => setQrTitle(e.target.value)}
-                    placeholder="Título descritivo"
+                    placeholder={
+                      qrIsPix
+                        ? 'Nome interno no CRM (ex.: Pix CNPJ — não vai pro cliente)'
+                        : 'Título descritivo'
+                    }
                     className="sm:col-span-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
                   />
                 </div>
-                <textarea
-                  rows={2}
-                  required
-                  value={qrContent}
-                  onChange={(e) => setQrContent(e.target.value)}
-                  placeholder="Conteúdo completo da resposta rápida..."
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
-                />
+
+                {qrIsPix ? (
+                  <div className="space-y-3 p-3 rounded-lg bg-emerald-50/70 border border-emerald-200/90">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] font-semibold text-emerald-900 mb-1">
+                          Chave Pix (apenas a chave, sem título e sem crases ```)
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={qrContent}
+                          onChange={(e) => setQrContent(e.target.value)}
+                          placeholder="Ex.: 19867464000128, financeiro@empresa.com ou +5511999999999"
+                          className="w-full rounded-lg border border-emerald-300 bg-white px-3 py-2 text-xs font-mono text-slate-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-emerald-900 mb-1">
+                          Tipo da chave
+                        </label>
+                        <select
+                          value={qrPixKeyType}
+                          onChange={(e) => setQrPixKeyType(e.target.value as PixKeyType)}
+                          className="w-full rounded-lg border border-emerald-300 bg-white px-2.5 py-2 text-xs text-slate-800"
+                        >
+                          <option value="AUTO">Detectar automático</option>
+                          <option value="CNPJ">CNPJ</option>
+                          <option value="CPF">CPF</option>
+                          <option value="EMAIL">E-mail</option>
+                          <option value="PHONE">Telefone</option>
+                          <option value="EVP">Chave aleatória (EVP)</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-emerald-900 mb-1">
+                          Formato de envio no WhatsApp
+                        </label>
+                        <select
+                          value={qrPixDeliveryMode}
+                          onChange={(e) =>
+                            setQrPixDeliveryMode(e.target.value as PixDeliveryMode)
+                          }
+                          className="w-full rounded-lg border border-emerald-300 bg-white px-2.5 py-2 text-xs text-slate-800"
+                        >
+                          <option value="pix_button">
+                            Botão clicável &ldquo;Copiar chave Pix&rdquo; (nativo WhatsApp)
+                          </option>
+                          <option value="pix_button_and_text">
+                            Botão &ldquo;Copiar chave Pix&rdquo; + chave pura sozinha
+                          </option>
+                          <option value="clean_text">
+                            Somente a chave Pix limpa (sem título do atendente)
+                          </option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-emerald-900 mb-1">
+                          Nome do recebedor no cartão Pix (opcional)
+                        </label>
+                        <input
+                          type="text"
+                          value={qrPixMerchantName}
+                          onChange={(e) => setQrPixMerchantName(e.target.value)}
+                          placeholder={activeCompany.name}
+                          className="w-full rounded-lg border border-emerald-300 bg-white px-3 py-2 text-xs text-slate-800"
+                        />
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] text-emerald-800 leading-relaxed">
+                      <strong>Enviada sempre sem título do atendente:</strong> o nome da empresa/atendente não será colocado acima da chave, evitando ser copiado junto. No modo botão nativo, o cliente toca em <strong>Copiar chave Pix</strong> direto no WhatsApp.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <textarea
+                      rows={2}
+                      required
+                      value={qrContent}
+                      onChange={(e) => setQrContent(e.target.value)}
+                      placeholder="Conteúdo completo da resposta rápida..."
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                    />
+                    <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={qrOmitSenderName}
+                        onChange={(e) => setQrOmitSenderName(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                      />
+                      <span>
+                        <strong>Enviar sem o título/nome do atendente</strong> (envia a mensagem pura, sem <code>*Nome:*</code> em cima — ideal para chaves, códigos e links).
+                      </span>
+                    </label>
+                  </>
+                )}
+
                 <button
                   type="submit"
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#6D28D9] text-white text-xs font-semibold"
+                  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-white text-xs font-semibold ${
+                    qrIsPix
+                      ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : 'bg-[#6D28D9] hover:bg-[#5B21B6]'
+                  }`}
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Adicionar resposta rápida
+                  {qrIsPix ? 'Adicionar chave Pix rápida' : 'Adicionar resposta rápida'}
                 </button>
               </form>
 
               <div className="space-y-2.5">
-                {activeCompany.quickReplies.map((qr) => (
-                  <div
-                    key={qr.id}
-                    className="p-3.5 rounded-lg border border-slate-200 flex items-start justify-between gap-3"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold text-[#6D28D9]">
-                          {qr.shortcut}
-                        </span>
-                        <span className="text-xs font-medium text-slate-700">
-                          · {qr.title}
-                        </span>
+                {activeCompany.quickReplies.map((qr) => {
+                  const pixTypeLabel = qr.isPix
+                    ? resolvePixKeyType(qr.content, qr.pixKeyType)
+                    : null;
+                  const pixModeLabel =
+                    qr.pixDeliveryMode === 'clean_text'
+                      ? 'Somente chave limpa'
+                      : qr.pixDeliveryMode === 'pix_button_and_text'
+                      ? 'Botão Pix + chave limpa'
+                      : 'Botão Copiar Pix';
+                  return (
+                    <div
+                      key={qr.id}
+                      className={`p-3.5 rounded-lg border flex items-start justify-between gap-3 ${
+                        qr.isPix
+                          ? 'border-emerald-200 bg-emerald-50/30'
+                          : 'border-slate-200 bg-white'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span
+                            className={`text-xs font-bold ${
+                              qr.isPix ? 'text-emerald-700' : 'text-[#6D28D9]'
+                            }`}
+                          >
+                            {qr.shortcut}
+                          </span>
+                          <span className="text-xs font-medium text-slate-700">
+                            · {qr.title}
+                          </span>
+                          {qr.isPix && (
+                            <>
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold">
+                                PIX · {pixTypeLabel}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-white text-emerald-700 border border-emerald-200 text-[10px] font-semibold">
+                                {pixModeLabel}
+                              </span>
+                            </>
+                          )}
+                          {(qr.omitSenderName || qr.isPix) && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200 text-[10px] font-semibold">
+                              Sem título do atendente
+                            </span>
+                          )}
+                        </div>
+                        <p
+                          className={`text-xs text-slate-600 mt-1 whitespace-pre-wrap ${
+                            qr.isPix ? 'font-mono text-slate-900 font-semibold' : ''
+                          }`}
+                        >
+                          {qr.content}
+                        </p>
                       </div>
-                      <p className="text-xs text-slate-600 mt-1 whitespace-pre-wrap">
-                        {qr.content}
-                      </p>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditingQuickReply({
+                              id: qr.id,
+                              shortcut: qr.shortcut,
+                              title: qr.title,
+                              content: qr.content,
+                              isPix: Boolean(qr.isPix),
+                              omitSenderName: Boolean(qr.omitSenderName || qr.isPix),
+                              pixKeyType: qr.pixKeyType || 'AUTO',
+                              pixMerchantName: qr.pixMerchantName || '',
+                              pixDeliveryMode: qr.pixDeliveryMode || 'pix_button',
+                            })
+                          }
+                          title="Editar resposta rápida"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-violet-50 hover:border-violet-300 text-slate-600 hover:text-[#6D28D9] text-[11px] font-semibold transition-colors cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          Editar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateActiveCompany((comp) => ({
+                              ...comp,
+                              quickReplies: comp.quickReplies.filter((x) => x.id !== qr.id),
+                            }))
+                          }
+                          title="Excluir resposta rápida"
+                          className="p-1.5 text-slate-400 hover:text-red-600 rounded-md cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setEditingQuickReply({
-                            id: qr.id,
-                            shortcut: qr.shortcut,
-                            title: qr.title,
-                            content: qr.content,
-                          })
-                        }
-                        title="Editar resposta rápida"
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-violet-50 hover:border-violet-300 text-slate-600 hover:text-[#6D28D9] text-[11px] font-semibold transition-colors cursor-pointer"
-                      >
-                        <Pencil className="w-3 h-3" />
-                        Editar
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateActiveCompany((comp) => ({
-                            ...comp,
-                            quickReplies: comp.quickReplies.filter((x) => x.id !== qr.id),
-                          }))
-                        }
-                        title="Excluir resposta rápida"
-                        className="p-1.5 text-slate-400 hover:text-red-600 rounded-md cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -3266,12 +3476,25 @@ export const ConfiguracoesScreen: React.FC = () => {
                   ? editingQuickReply.shortcut.trim()
                   : `/${editingQuickReply.shortcut.trim()}`;
                 const title = editingQuickReply.title.trim() || shortcut;
-                const content = editingQuickReply.content.trim();
+                const content = editingQuickReply.isPix
+                  ? cleanPixKeyValue(editingQuickReply.content)
+                  : editingQuickReply.content.trim();
                 if (!content) {
                   showToast('Informe o conteúdo da resposta rápida.', 'warning');
                   return;
                 }
                 const targetId = editingQuickReply.id;
+                const isPix = editingQuickReply.isPix;
+                const omitSenderName = isPix ? true : editingQuickReply.omitSenderName;
+                const pixKeyType = isPix ? editingQuickReply.pixKeyType : undefined;
+                const pixMerchantName =
+                  isPix && editingQuickReply.pixMerchantName.trim()
+                    ? editingQuickReply.pixMerchantName.trim()
+                    : undefined;
+                const pixDeliveryMode = isPix
+                  ? editingQuickReply.pixDeliveryMode
+                  : undefined;
+
                 setPendingAutoMsgConfirm({
                   title: 'Confirmar alteração da resposta rápida?',
                   description: `Deseja salvar as alterações do atalho "${shortcut}" (${title})?`,
@@ -3281,7 +3504,17 @@ export const ConfiguracoesScreen: React.FC = () => {
                       ...comp,
                       quickReplies: comp.quickReplies.map((x) =>
                         x.id === targetId
-                          ? { ...x, shortcut, title, content }
+                          ? {
+                              ...x,
+                              shortcut,
+                              title,
+                              content,
+                              isPix: isPix || undefined,
+                              omitSenderName: omitSenderName || undefined,
+                              pixKeyType,
+                              pixMerchantName,
+                              pixDeliveryMode,
+                            }
                           : x
                       ),
                     }));
@@ -3293,6 +3526,41 @@ export const ConfiguracoesScreen: React.FC = () => {
               }}
               className="p-5 space-y-3.5"
             >
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEditingQuickReply((prev) =>
+                      prev ? { ...prev, isPix: false } : null
+                    )
+                  }
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                    !editingQuickReply.isPix
+                      ? 'bg-[#6D28D9] text-white border-[#6D28D9]'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  Texto normal
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEditingQuickReply((prev) =>
+                      prev
+                        ? { ...prev, isPix: true, omitSenderName: true }
+                        : null
+                    )
+                  }
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                    editingQuickReply.isPix
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-white text-emerald-700 border-emerald-200 hover:bg-emerald-50'
+                  }`}
+                >
+                  Chave Pix (Copiar com 1 toque)
+                </button>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-600 mb-1">
@@ -3312,7 +3580,7 @@ export const ConfiguracoesScreen: React.FC = () => {
                 </div>
                 <div className="sm:col-span-2">
                   <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                    Título descritivo
+                    Título descritivo (uso interno)
                   </label>
                   <input
                     type="text"
@@ -3326,22 +3594,132 @@ export const ConfiguracoesScreen: React.FC = () => {
                   />
                 </div>
               </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  Conteúdo da mensagem
-                </label>
-                <textarea
-                  rows={4}
-                  required
-                  value={editingQuickReply.content}
-                  onChange={(e) =>
-                    setEditingQuickReply((prev) =>
-                      prev ? { ...prev, content: e.target.value } : null
-                    )
-                  }
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-800"
-                />
-              </div>
+
+              {editingQuickReply.isPix ? (
+                <div className="space-y-3 p-3 rounded-lg bg-emerald-50/70 border border-emerald-200">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-emerald-900 mb-1">
+                      Chave Pix (sem crases ``` e sem título)
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={editingQuickReply.content}
+                      onChange={(e) =>
+                        setEditingQuickReply((prev) =>
+                          prev ? { ...prev, content: e.target.value } : null
+                        )
+                      }
+                      className="w-full rounded-lg border border-emerald-300 bg-white px-3 py-2 text-xs font-mono text-slate-900"
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-emerald-900 mb-1">
+                        Tipo da chave
+                      </label>
+                      <select
+                        value={editingQuickReply.pixKeyType}
+                        onChange={(e) =>
+                          setEditingQuickReply((prev) =>
+                            prev
+                              ? { ...prev, pixKeyType: e.target.value as PixKeyType }
+                              : null
+                          )
+                        }
+                        className="w-full rounded-lg border border-emerald-300 bg-white px-2.5 py-2 text-xs text-slate-800"
+                      >
+                        <option value="AUTO">Detectar automático</option>
+                        <option value="CNPJ">CNPJ</option>
+                        <option value="CPF">CPF</option>
+                        <option value="EMAIL">E-mail</option>
+                        <option value="PHONE">Telefone</option>
+                        <option value="EVP">Chave aleatória (EVP)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-emerald-900 mb-1">
+                        Recebedor (opcional)
+                      </label>
+                      <input
+                        type="text"
+                        value={editingQuickReply.pixMerchantName}
+                        onChange={(e) =>
+                          setEditingQuickReply((prev) =>
+                            prev ? { ...prev, pixMerchantName: e.target.value } : null
+                          )
+                        }
+                        placeholder={activeCompany.name}
+                        className="w-full rounded-lg border border-emerald-300 bg-white px-2.5 py-2 text-xs text-slate-800"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-emerald-900 mb-1">
+                      Formato de envio no WhatsApp
+                    </label>
+                    <select
+                      value={editingQuickReply.pixDeliveryMode}
+                      onChange={(e) =>
+                        setEditingQuickReply((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                pixDeliveryMode: e.target.value as PixDeliveryMode,
+                              }
+                            : null
+                        )
+                      }
+                      className="w-full rounded-lg border border-emerald-300 bg-white px-2.5 py-2 text-xs text-slate-800"
+                    >
+                      <option value="pix_button">
+                        Botão clicável &ldquo;Copiar chave Pix&rdquo; (nativo WhatsApp)
+                      </option>
+                      <option value="pix_button_and_text">
+                        Botão &ldquo;Copiar chave Pix&rdquo; + chave pura sozinha
+                      </option>
+                      <option value="clean_text">
+                        Somente a chave Pix limpa (sem título do atendente)
+                      </option>
+                    </select>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Conteúdo da mensagem
+                    </label>
+                    <textarea
+                      rows={4}
+                      required
+                      value={editingQuickReply.content}
+                      onChange={(e) =>
+                        setEditingQuickReply((prev) =>
+                          prev ? { ...prev, content: e.target.value } : null
+                        )
+                      }
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-800"
+                    />
+                  </div>
+                  <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={editingQuickReply.omitSenderName}
+                      onChange={(e) =>
+                        setEditingQuickReply((prev) =>
+                          prev ? { ...prev, omitSenderName: e.target.checked } : null
+                        )
+                      }
+                      className="mt-0.5 rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                    />
+                    <span>
+                      <strong>Enviar sem o título/nome do atendente</strong> (mensagem limpa, sem <code>*Nome:*</code>).
+                    </span>
+                  </label>
+                </>
+              )}
+
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
                 <button
                   type="button"

@@ -4,8 +4,10 @@ import {
   ArrowLeft,
   ArrowRight,
   Bot,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Clock,
   Edit3,
   GripVertical,
@@ -39,6 +41,8 @@ const STAGE_COLOR_PRESETS = [
   '#64748B',
 ];
 
+const KANBAN_COLUMN_PAGE_SIZE = 20;
+
 export const FunilVendasScreen: React.FC = () => {
   const { activeCompany, activeUser, updateActiveCompany, showToast, logAudit } = useCrm();
   const isMaster = activeUser.role === 'master';
@@ -57,6 +61,7 @@ export const FunilVendasScreen: React.FC = () => {
   const [dragOverColId, setDragOverColId] = useState<string | null>(null);
   const [modeFilter, setModeFilter] = useState<'todos' | 'automatica' | 'manual'>('todos');
   const [rulesPanelOpen, setRulesPanelOpen] = useState(false);
+  const [visibleCountByCol, setVisibleCountByCol] = useState<Record<string, number>>({});
 
   // Horizontal Kanban cursor / scrollbar state
   const kanbanScrollRef = useRef<HTMLDivElement>(null);
@@ -105,6 +110,25 @@ export const FunilVendasScreen: React.FC = () => {
   useEffect(() => {
     setModuleNameDraft(funnelDisplayName);
   }, [funnelDisplayName]);
+
+  useEffect(() => {
+    setVisibleCountByCol({});
+  }, [activeCompany.id, modeFilter]);
+
+  const handleShowMoreInColumn = (colId: string) => {
+    setVisibleCountByCol((prev) => ({
+      ...prev,
+      [colId]: (prev[colId] ?? KANBAN_COLUMN_PAGE_SIZE) + KANBAN_COLUMN_PAGE_SIZE,
+    }));
+  };
+
+  const handleResetColumnLimit = (colId: string) => {
+    setVisibleCountByCol((prev) => {
+      const next = { ...prev };
+      delete next[colId];
+      return next;
+    });
+  };
 
   const syncKanbanScrollMetrics = () => {
     const el = kanbanScrollRef.current;
@@ -659,11 +683,17 @@ export const FunilVendasScreen: React.FC = () => {
 
   const columnsWithDeals = useMemo(() => {
     return activeCompany.funnelColumns.map((col, colIndex) => {
-      const colDeals = visibleDeals.filter(
-        (d) =>
-          d.stageId === col.id ||
-          (colIndex === 0 && !validStageIds.has(d.stageId))
-      );
+      const colDeals = visibleDeals
+        .filter(
+          (d) =>
+            d.stageId === col.id ||
+            (colIndex === 0 && !validStageIds.has(d.stageId))
+        )
+        .sort((a, b) => {
+          const timeB = b.updatedAt ? Date.parse(b.updatedAt) || 0 : 0;
+          const timeA = a.updatedAt ? Date.parse(a.updatedAt) || 0 : 0;
+          return timeB - timeA;
+        });
       const colTotal = colDeals.reduce((s, d) => s + d.value, 0);
       return { col, colIndex, colDeals, colTotal };
     });
@@ -1252,6 +1282,10 @@ export const FunilVendasScreen: React.FC = () => {
         >
           {columnsWithDeals.map(({ col, colIndex, colDeals }) => {
             const isDropTarget = dragOverColId === col.id;
+            const visibleLimit = visibleCountByCol[col.id] ?? KANBAN_COLUMN_PAGE_SIZE;
+            const displayedDeals = colDeals.slice(0, visibleLimit);
+            const remainingCount = Math.max(0, colDeals.length - displayedDeals.length);
+            const isExpanded = visibleLimit > KANBAN_COLUMN_PAGE_SIZE;
 
             return (
               <div
@@ -1282,7 +1316,7 @@ export const FunilVendasScreen: React.FC = () => {
               >
                 {/* Cards */}
                 <div className="p-2.5 pb-3 space-y-2.5 min-h-[240px]">
-                {colDeals.map((deal) => {
+                {displayedDeals.map((deal) => {
                   const isStalled =
                     deal.daysInStage > activeCompany.settings.followupStaleDays &&
                     col.id !== 'fechado' &&
@@ -1439,6 +1473,36 @@ export const FunilVendasScreen: React.FC = () => {
                     {isMaster
                       ? 'Arraste um card para cá ou use o seletor de etapa'
                       : 'Nenhum card nesta etapa'}
+                  </div>
+                )}
+                {colDeals.length > KANBAN_COLUMN_PAGE_SIZE && (
+                  <div className="pt-1 space-y-1.5">
+                    <div className="text-center text-[11px] font-medium text-slate-500 tabular-nums">
+                      Mostrando {displayedDeals.length} de {colDeals.length} cards
+                    </div>
+                    {remainingCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleShowMoreInColumn(col.id)}
+                        className="w-full py-2 px-3 rounded-[10px] border border-purple-200 bg-white hover:bg-purple-50 hover:border-[#6D28D9] text-[#6D28D9] text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors shadow-2xs"
+                      >
+                        <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          Carregar mais (+{Math.min(KANBAN_COLUMN_PAGE_SIZE, remainingCount)}) · {remainingCount}{' '}
+                          {remainingCount === 1 ? 'restante' : 'restantes'}
+                        </span>
+                      </button>
+                    )}
+                    {isExpanded && (
+                      <button
+                        type="button"
+                        onClick={() => handleResetColumnLimit(col.id)}
+                        className="w-full py-1.5 px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-white text-slate-600 hover:text-slate-900 text-[11px] font-medium flex items-center justify-center gap-1 transition-colors"
+                      >
+                        <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                        <span>Mostrar apenas {KANBAN_COLUMN_PAGE_SIZE}</span>
+                      </button>
+                    )}
                   </div>
                 )}
                 </div>

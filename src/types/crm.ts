@@ -382,6 +382,10 @@ export interface ChatMessage {
   read?: boolean;
   audioTranscription?: string;
   audioTranscribedAt?: string;
+  omitSenderName?: boolean;
+  pixKey?: string;
+  pixKeyType?: Exclude<PixKeyType, 'AUTO'>;
+  pixDeliveryMode?: PixDeliveryMode;
 }
 
 export interface Conversation {
@@ -529,11 +533,85 @@ export interface InvoiceItem {
   lastReminderSentAt?: string;
 }
 
+export type PixKeyType = 'AUTO' | 'CNPJ' | 'CPF' | 'EMAIL' | 'PHONE' | 'EVP';
+export type PixDeliveryMode = 'pix_button' | 'pix_button_and_text' | 'clean_text';
+
 export interface QuickReply {
   id: string;
-  shortcut: string; // e.g. /orcamento
+  shortcut: string; // e.g. /orcamento or /pix
   title: string;
   content: string;
+  /** Quando true, envia a mensagem sem o prefixo "*Nome do Atendente:*" */
+  omitSenderName?: boolean;
+  /** Quando true, trata a resposta rápida como Chave Pix copiável */
+  isPix?: boolean;
+  /** Tipo da chave Pix (AUTO detecta automaticamente) */
+  pixKeyType?: PixKeyType;
+  /** Nome do recebedor exibido no botão nativo Pix do WhatsApp */
+  pixMerchantName?: string;
+  /** Modo de envio no WhatsApp */
+  pixDeliveryMode?: PixDeliveryMode;
+}
+
+export function cleanPixKeyValue(raw: string): string {
+  let cleaned = (raw || '').trim();
+  // Remove accidental markdown triple or single backticks (e.g. ```12345678000199```)
+  cleaned = cleaned.replace(/^`{1,3}\s*/, '').replace(/\s*`{1,3}$/, '').trim();
+  // Strip wrapping quotes if pasted
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+export function resolvePixKeyType(
+  rawKey: string,
+  configured?: PixKeyType
+): Exclude<PixKeyType, 'AUTO'> {
+  if (configured && configured !== 'AUTO') return configured;
+  const clean = cleanPixKeyValue(rawKey);
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) return 'EMAIL';
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean)) {
+    return 'EVP';
+  }
+  const digits = clean.replace(/\D/g, '');
+  if (clean.startsWith('+') && digits.length >= 10 && digits.length <= 15) {
+    return 'PHONE';
+  }
+  if (digits.length === 14 && /^[\d.\-/]+$/.test(clean)) return 'CNPJ';
+  if (digits.length === 11 && /^[\d.\-]+$/.test(clean)) {
+    // Formatted as phone like (11) 99999-9999 vs CPF
+    if (clean.includes('(') || clean.includes(')')) return 'PHONE';
+    return 'CPF';
+  }
+  if (digits.length >= 10 && digits.length <= 13 && /^[\d\s()+-]+$/.test(clean)) {
+    return 'PHONE';
+  }
+  return 'EVP';
+}
+
+export function normalizePixKeyForWhatsApp(
+  rawKey: string,
+  keyType: Exclude<PixKeyType, 'AUTO'>
+): string {
+  const clean = cleanPixKeyValue(rawKey);
+  if (keyType === 'CNPJ' || keyType === 'CPF') {
+    const digits = clean.replace(/\D/g, '');
+    return digits || clean;
+  }
+  if (keyType === 'PHONE') {
+    const digits = clean.replace(/\D/g, '');
+    if (!digits) return clean;
+    if (clean.startsWith('+')) return `+${digits}`;
+    if ((digits.length === 10 || digits.length === 11) && !digits.startsWith('55')) {
+      return `+55${digits}`;
+    }
+    return `+${digits}`;
+  }
+  return clean;
 }
 
 export interface MessageTemplate {

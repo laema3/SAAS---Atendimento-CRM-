@@ -306,6 +306,13 @@ export async function storeMessageMediaOnServer(
   }
 }
 
+export interface WhatsAppPixSendPayload {
+  key: string;
+  keyType: 'CNPJ' | 'CPF' | 'EMAIL' | 'PHONE' | 'EVP';
+  merchantName?: string;
+  deliveryMode?: 'pix_button' | 'pix_button_and_text' | 'clean_text';
+}
+
 export async function sendWhatsAppMessage(
   phone: string,
   text: string,
@@ -321,13 +328,15 @@ export async function sendWhatsAppMessage(
     templateName: string;
     templateLang?: string;
   },
-  connectionId?: string
+  connectionId?: string,
+  pix?: WhatsAppPixSendPayload
 ): Promise<{
   ok: boolean;
   jid?: string;
   phone?: string;
   messageId?: string;
   provider?: WaProviderType;
+  pixModeUsed?: string;
   error?: string;
 }> {
   const connId = normalizeConnId(connectionId);
@@ -345,6 +354,7 @@ export async function sendWhatsAppMessage(
       fileName: media?.fileName,
       templateName: template?.templateName,
       templateLang: template?.templateLang,
+      pix,
       companyId: activeWhatsAppCompanyId,
       connectionId: connId,
     }),
@@ -355,6 +365,7 @@ export async function sendWhatsAppMessage(
     phone?: string;
     messageId?: string;
     provider?: WaProviderType;
+    pixModeUsed?: string;
     error?: string;
   };
   if (!res.ok) {
@@ -366,6 +377,7 @@ export async function sendWhatsAppMessage(
     phone: data.phone,
     messageId: data.messageId,
     provider: data.provider,
+    pixModeUsed: data.pixModeUsed,
   };
 }
 

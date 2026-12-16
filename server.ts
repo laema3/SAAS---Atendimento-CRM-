@@ -9,7 +9,9 @@ import makeWASocket, {
   Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  generateWAMessageFromContent,
   makeCacheableSignalKeyStore,
+  proto,
   useMultiFileAuthState,
   downloadMediaMessage,
   downloadContentFromMessage,
@@ -5012,6 +5014,12 @@ async function bootstrap(): Promise<void> {
             fileName?: unknown;
             templateName?: unknown;
             templateLang?: unknown;
+            pix?: {
+              key?: unknown;
+              keyType?: unknown;
+              merchantName?: unknown;
+              deliveryMode?: unknown;
+            };
           }
         | undefined;
       const rawPhone = typeof body?.phone === 'string' ? body.phone.trim() : '';
@@ -5032,6 +5040,26 @@ async function bootstrap(): Promise<void> {
         typeof body?.templateName === 'string' ? body.templateName.trim() : '';
       const templateLang =
         typeof body?.templateLang === 'string' ? body.templateLang.trim() : 'pt_BR';
+
+      const rawPixKey =
+        typeof body?.pix?.key === 'string'
+          ? body.pix.key.trim().replace(/^`{1,3}\s*/, '').replace(/\s*`{1,3}$/, '').trim()
+          : '';
+      const validPixTypes = new Set(['CNPJ', 'CPF', 'EMAIL', 'PHONE', 'EVP']);
+      const rawPixKeyType =
+        typeof body?.pix?.keyType === 'string' && validPixTypes.has(body.pix.keyType.toUpperCase())
+          ? (body.pix.keyType.toUpperCase() as 'CNPJ' | 'CPF' | 'EMAIL' | 'PHONE' | 'EVP')
+          : 'EVP';
+      const rawPixMerchant =
+        typeof body?.pix?.merchantName === 'string' && body.pix.merchantName.trim()
+          ? body.pix.merchantName.trim().slice(0, 60)
+          : 'Pagamento Pix';
+      const rawPixDeliveryMode =
+        body?.pix?.deliveryMode === 'clean_text' ||
+        body?.pix?.deliveryMode === 'pix_button' ||
+        body?.pix?.deliveryMode === 'pix_button_and_text'
+          ? body.pix.deliveryMode
+          : 'pix_button';
 
       if (rawMediaUrl && clientMsgId) {
         await tenant.saveMessageMedia(
@@ -5065,7 +5093,7 @@ async function bootstrap(): Promise<void> {
         const metaResult = await sendMetaCloudMessage(tenant.metaCloudConfig, DATA_DIR, {
           phone: rawPhone,
           jid: rawJid,
-          text: rawText,
+          text: rawPixKey || rawText,
           mediaUrl: rawMediaUrl || undefined,
           mediaType: rawMediaType || undefined,
           fileName: rawFileName || undefined,
@@ -5153,7 +5181,7 @@ async function bootstrap(): Promise<void> {
         return;
       }
 
-      if (!rawMediaUrl && (!rawText || rawText.length > 4096)) {
+      if (!rawMediaUrl && !rawPixKey && (!rawText || rawText.length > 4096)) {
         res
           .status(400)
           .json({ error: 'A mensagem deve ter entre 1 e 4096 caracteres.' });
@@ -5196,6 +5224,7 @@ async function bootstrap(): Promise<void> {
         );
 
         let sentResult: any;
+        let pixModeUsed: string | undefined;
         if (rawMediaUrl) {
           const commaIdx = rawMediaUrl.indexOf(',');
           const headerPart = commaIdx >= 0 ? rawMediaUrl.slice(0, commaIdx) : '';
@@ -5235,6 +5264,98 @@ async function bootstrap(): Promise<void> {
               rawMediaType || undefined
             );
           }
+        } else if (rawPixKey) {
+          const normalizedPixKey =
+            rawPixKeyType === 'CNPJ' || rawPixKeyType === 'CPF'
+              ? rawPixKey.replace(/\D/g, '') || rawPixKey
+              : rawPixKeyType === 'PHONE'
+              ? (() => {
+                  const d = rawPixKey.replace(/\D/g, '');
+                  if (!d) return rawPixKey;
+                  if (rawPixKey.startsWith('+')) return `+${d}`;
+                  return (d.length === 10 || d.length === 11) && !d.startsWith('55')
+                    ? `+55${d}`
+                    : `+${d}`;
+                })()
+              : rawPixKey;
+
+          if (rawPixDeliveryMode === 'clean_text') {
+            await tenant.sock.sendMessage(resolvedTarget.jid, { text: rawPixKey });
+            pixModeUsed = 'clean_text';
+          } else {
+            let nativePixSent = false;
+            try {
+              const pixInteractiveContent = generateWAMessageFromContent(
+                resolvedTarget.jid,
+                {
+                  interactiveMessage: proto.Message.InteractiveMessage.create({
+                    body: { text: '' },
+                    nativeFlowMessage: {
+                      buttons: [
+                        {
+                          name: 'payment_info',
+                          buttonParamsJson: JSON.stringify({
+                            payment_settings: [
+                              {
+                                type: 'pix_static_code',
+                                pix_static_code: {
+                                  merchant_name: rawPixMerchant,
+                                  key: normalizedPixKey,
+                                  key_type: rawPixKeyType,
+                                },
+                              },
+                            ],
+                          }),
+                        },
+                      ],
+                    },
+                  }),
+                },
+                { userJid: tenant.sock.user?.id || resolvedTarget.jid }
+              );
+              if (pixInteractiveContent.message && pixInteractiveContent.key.id) {
+                await tenant.sock.relayMessage(
+                  resolvedTarget.jid,
+                  pixInteractiveContent.message,
+                  {
+                    messageId: pixInteractiveContent.key.id,
+                    additionalNodes: [
+                      {
+                        tag: 'biz',
+                        attrs: {},
+                        content: [
+                          {
+                            tag: 'interactive',
+                            attrs: { type: 'native_flow', v: '1' },
+                            content: [
+                              {
+                                tag: 'native_flow',
+                                attrs: { name: 'payment_info', v: '2' },
+                              },
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  }
+                );
+                nativePixSent = true;
+                pixModeUsed = rawPixDeliveryMode;
+              }
+            } catch (pixErr) {
+              console.warn(
+                '[Baileys] Native Pix interactive button failed, falling back to clean key text:',
+                pixErr instanceof Error ? pixErr.message : pixErr
+              );
+            }
+
+            if (!nativePixSent) {
+              await tenant.sock.sendMessage(resolvedTarget.jid, { text: rawPixKey });
+              pixModeUsed = 'clean_text_fallback';
+            } else if (rawPixDeliveryMode === 'pix_button_and_text') {
+              await tenant.sock.sendMessage(resolvedTarget.jid, { text: rawPixKey });
+            }
+          }
         } else {
           await tenant.sock.sendMessage(resolvedTarget.jid, { text: rawText });
         }
@@ -5252,6 +5373,7 @@ async function bootstrap(): Promise<void> {
           jid: resolvedTarget.jid,
           phone: resolvedTarget.phone,
           sentAt: Date.now(),
+          pixModeUsed,
           antiBan: tenant.state.antiBan,
         });
       } catch (err) {
