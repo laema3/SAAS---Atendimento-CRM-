@@ -1129,6 +1129,31 @@ export function isHumanAttendantMessage(
   return true;
 }
 
+export function getDateKeyInTimezone(
+  ms: number,
+  timezone = 'America/Sao_Paulo'
+): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone || 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date(ms));
+    const y = parts.find((p) => p.type === 'year')?.value;
+    const m = parts.find((p) => p.type === 'month')?.value;
+    const d = parts.find((p) => p.type === 'day')?.value;
+    if (y && m && d) return `${y}-${m}-${d}`;
+  } catch {
+    // Fallback to browser local timezone if provided timezone string is invalid
+  }
+  const dt = new Date(ms);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export function evaluateConversationAutoClose(
   conv: {
     id: string;
@@ -1159,15 +1184,53 @@ export function evaluateConversationAutoClose(
       agentName?: string;
     };
   },
-  nowMs: number
+  nowMs: number,
+  options?: {
+    policy?: 'padrao' | 'fim_do_dia';
+    timezone?: string;
+  }
 ): {
   shouldClose: boolean;
   waitMinsUsed: number;
   lastMsgId?: string;
-  closeMode?: 'inactivity_short' | 'stale_3d';
+  closeMode?: 'inactivity_short' | 'stale_3d' | 'end_of_day';
   staleDays?: number;
 } {
   if (conv.status === 'finalizada') {
+    return { shouldClose: false, waitMinsUsed: 0 };
+  }
+
+  // End-of-day policy (e.g. LS GUARATO FISCAL):
+  // Keep every incoming/open conversation in TODAS for the entire current calendar day
+  // (never short-close for inactivity). Once the current day finishes (next calendar day
+  // in the company's timezone), move automatically and silently to FECHADAS.
+  if (options?.policy === 'fim_do_dia') {
+    const latestFromMessages = getConversationLatestTimestampMs(
+      { lastMessageTime: conv.lastMessageTime, messages: conv.messages },
+      contact.createdAt
+    );
+    const fallbackStartedMs = conv.startedAt
+      ? parseMessageTimestampMs(conv.startedAt, undefined, contact.createdAt)
+      : 0;
+    const latestActivityMs = latestFromMessages || fallbackStartedMs;
+
+    if (latestActivityMs > 946_684_800_000) {
+      const tz = options.timezone || 'America/Sao_Paulo';
+      const activityDayKey = getDateKeyInTimezone(latestActivityMs, tz);
+      const todayKey = getDateKeyInTimezone(nowMs, tz);
+
+      if (activityDayKey < todayKey) {
+        const elapsedMs = Math.max(0, nowMs - latestActivityMs);
+        const newestMsg = conv.messages[conv.messages.length - 1];
+        return {
+          shouldClose: true,
+          waitMinsUsed: Math.floor(elapsedMs / 60_000),
+          lastMsgId: newestMsg?.id || conv.id,
+          closeMode: 'end_of_day',
+        };
+      }
+    }
+
     return { shouldClose: false, waitMinsUsed: 0 };
   }
 

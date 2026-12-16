@@ -62,6 +62,7 @@ import {
   getCompanyWhatsAppLines,
   isSectionAllowedForUser,
   isWhatsAppLineConnected,
+  resolveCompanyAutoClosePolicy,
   resolveCompanyFeatures,
 } from '../types/crm';
 import {
@@ -5511,9 +5512,13 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [activeCompany.id, isAuthenticated]);
 
-  // Automatic inactivity closing:
-  // 1. Short inactivity closing (10 min or configured timeout) when a human attendant sent the last message.
-  // 2. Stale (>3 days) automatic closing for conversations that were never opened or answered (silent closure in CRM).
+  // Automatic conversation closing:
+  // - Standard policy ('padrao'):
+  //   1. Short inactivity closing (10 min or configured timeout) when a human attendant sent the last message.
+  //   2. Stale (>3 days) automatic closing for conversations that were never opened or answered (silent closure).
+  // - End-of-day policy ('fim_do_dia', default for LS GUARATO FISCAL):
+  //   Keeps every conversation open in TODAS throughout the current calendar day (never short-closes for inactivity)
+  //   and silently moves all open conversations from previous day(s) to FECHADAS once the current day ends.
   useEffect(() => {
     if (!isAuthenticated) return;
     let active = true;
@@ -5525,6 +5530,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (comp.id !== targetCid) return;
 
       const nowMs = Date.now();
+      const autoClosePolicy = resolveCompanyAutoClosePolicy(comp);
+      const companyTimezone = comp.businessHours?.timezone || 'America/Sao_Paulo';
 
       const toClose: Array<{
         convId: string;
@@ -5539,7 +5546,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         closingText: string;
         shouldSendExternal: boolean;
         waitMinsUsed: number;
-        closeMode: 'inactivity_short' | 'stale_3d';
+        closeMode: 'inactivity_short' | 'stale_3d' | 'end_of_day';
         staleDays: number;
       }> = [];
 
@@ -5564,7 +5571,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           conv,
           contact,
           comp.chatbot,
-          nowMs
+          nowMs,
+          {
+            policy: autoClosePolicy,
+            timezone: companyTimezone,
+          }
         );
         if (!evaluation.shouldClose || !evaluation.lastMsgId) continue;
 
@@ -5575,7 +5586,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         autoCloseTriggeredRef.current.add(dedupeKey);
 
         const isStale3d = closeMode === 'stale_3d';
-        const sendExternal = !isStale3d && shouldNotifyClient;
+        const isEndOfDay = closeMode === 'end_of_day';
+        const sendExternal = !isStale3d && !isEndOfDay && shouldNotifyClient;
 
         const closingText = sendExternal
           ? buildClosingClientMessage(
@@ -5623,6 +5635,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         let nextDeals = prev.deals;
         let workingComp = prev;
         for (const item of toClose) {
+          if (item.closeMode === 'end_of_day') continue;
           nextDeals = syncDealForConversationEvent(workingComp, {
             conversationId: item.convId,
             contactId: item.contactId,
@@ -5654,11 +5667,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const item = closeMap.get(c.id);
             if (!item || c.status === 'finalizada') return c;
             const isStale3d = item.closeMode === 'stale_3d';
+            const isEndOfDay = item.closeMode === 'end_of_day';
             const sysMsg = {
               id: `sys-autoclose-${nowMs}-${c.id}`,
               sender: 'system' as const,
               type: 'system' as const,
-              text: isStale3d
+              text: isEndOfDay
+                ? 'Atendimento fechado automaticamente: encerramento do dia corrente.'
+                : isStale3d
                 ? `Atendimento fechado automaticamente: mais de ${item.staleDays} dias sem abertura ou resposta.`
                 : `Atendimento finalizado automaticamente por inatividade (${item.waitMinsUsed} min sem resposta do cliente).`,
               timestamp: closedAtTime,
@@ -5684,11 +5700,15 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               claimedByAssignee: false,
               aiTriageStatus: undefined,
               aiTriageTurns: 0,
-              closingReason: isStale3d
+              closingReason: isEndOfDay
+                ? 'Encerrado automaticamente (fim do dia)'
+                : isStale3d
                 ? 'Encerrado automaticamente (+3 dias sem abertura/resposta)'
                 : 'Encerrado automaticamente por inatividade',
               closedAt: closedAtTime,
-              closedBy: isStale3d
+              closedBy: isEndOfDay
+                ? 'Sistema (Automático - Fim do dia)'
+                : isStale3d
                 ? 'Sistema (Automático - 3 dias)'
                 : 'Sistema (Automático)',
               lastMessage: clientClosingMsg ? item.closingText : c.lastMessage,
@@ -5742,7 +5762,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       window.clearTimeout(initialSweepId);
       window.clearInterval(timerId);
     };
-  }, [activeCompany.id, isAuthenticated]);
+  }, [
+    activeCompany.id,
+    activeCompany.name,
+    activeCompany.settings?.autoClosePolicy,
+    isAuthenticated,
+  ]);
 
   // Poll Meta (Instagram Direct & Facebook Messenger) status and incoming messages per active company
   useEffect(() => {

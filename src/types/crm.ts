@@ -727,6 +727,31 @@ export function isWhatsAppLineConnected(
   return company.whatsapp?.status === 'conectado';
 }
 
+export type AutoClosePolicy = 'padrao' | 'fim_do_dia';
+
+export function isDefaultEndOfDayAutoCloseCompany(companyName?: string): boolean {
+  const normalized = (companyName || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/gi, ' ')
+    .trim()
+    .toLowerCase();
+  return normalized.includes('guarato') && normalized.includes('fiscal');
+}
+
+export function resolveCompanyAutoClosePolicy(company?: {
+  name?: string;
+  settings?: { autoClosePolicy?: AutoClosePolicy };
+}): AutoClosePolicy {
+  const explicit = company?.settings?.autoClosePolicy;
+  if (explicit === 'padrao' || explicit === 'fim_do_dia') {
+    return explicit;
+  }
+  return isDefaultEndOfDayAutoCloseCompany(company?.name)
+    ? 'fim_do_dia'
+    : 'padrao';
+}
+
 export interface CompanySettingsData {
   followupStaleDays: number;
   followupAutoHours: string;
@@ -743,6 +768,8 @@ export interface CompanySettingsData {
   throttledIntervalSec: number;
   sendClosingMessageToClient?: boolean;
   closingMessageTemplate?: string;
+  /** Regra de fechamento automático na Caixa de Entrada ('padrao' ou 'fim_do_dia') */
+  autoClosePolicy?: AutoClosePolicy;
   funnelMode?: 'automatica' | 'manual';
   funnelAutoCreateOnIncoming?: boolean;
   funnelAutoAdvanceOnClaim?: boolean;
