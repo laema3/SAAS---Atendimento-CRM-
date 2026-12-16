@@ -1132,7 +1132,8 @@ export function buildNewTenantWorkspace(params: {
     (s) =>
       s !== 'redes_sociais' &&
       (resolvedFeatures.scheduling || s !== 'agendamentos') &&
-      (resolvedFeatures.socialChannels || s !== 'canais_sociais')
+      (resolvedFeatures.socialChannels || s !== 'canais_sociais') &&
+      (resolvedFeatures.marketingHub || s !== 'marketing')
   );
 
   const masterUser: TeamUser = {
@@ -1159,6 +1160,9 @@ export function buildNewTenantWorkspace(params: {
   }
   if (!resolvedFeatures.socialChannels) {
     disabledSections.push('canais_sociais');
+  }
+  if (!resolvedFeatures.marketingHub) {
+    disabledSections.push('marketing');
   }
 
   return {
@@ -1703,7 +1707,10 @@ export function registerSaasRoutes(
 
             const prevDisabled = Array.isArray(baseWs.disabledSections)
               ? baseWs.disabledSections.filter(
-                  (s) => s !== 'agendamentos' && s !== 'canais_sociais'
+                  (s) =>
+                    s !== 'agendamentos' &&
+                    s !== 'canais_sociais' &&
+                    s !== 'marketing'
                 )
               : companyId === DEFAULT_COMPANY_ID
               ? []
@@ -1714,6 +1721,9 @@ export function registerSaasRoutes(
             }
             if (!mergedFeatures.socialChannels) {
               nextDisabledSet.add('canais_sociais');
+            }
+            if (!mergedFeatures.marketingHub) {
+              nextDisabledSet.add('marketing');
             }
             const nextDisabled = Array.from(nextDisabledSet);
 

@@ -11,6 +11,7 @@ export type SectionId =
   | 'setores'
   | 'whatsapp'
   | 'canais_sociais'
+  | 'marketing'
   | 'redes_sociais'
   | 'configuracoes';
 
@@ -169,6 +170,13 @@ export const ALL_MENU_SECTIONS: MenuSectionDef[] = [
     category: 'sistema',
   },
   {
+    id: 'marketing',
+    label: 'Marketing & Campanhas',
+    description: 'Agendamento de postagens, métricas de acessos e Meta Ads',
+    dotColor: '#7C3AED',
+    category: 'gestao',
+  },
+  {
     id: 'configuracoes',
     label: 'Configurações',
     description: 'Horários, templates e dados cadastrais',
@@ -197,6 +205,7 @@ export const DEFAULT_MASTER_SECTIONS: SectionId[] = [
   'setores',
   'whatsapp',
   'canais_sociais',
+  'marketing',
   'configuracoes',
   'redes_sociais',
 ];
@@ -211,6 +220,7 @@ export const DEFAULT_ADMIN_SECTIONS: SectionId[] = [
   'contatos',
   'cobrancas',
   'relatorios',
+  'marketing',
   'setores',
   'configuracoes',
 ];
@@ -252,6 +262,9 @@ export const isSectionEnabledForCompany = (
   }
   if (sectionId === 'canais_sociais') {
     return resolveCompanyFeatures(company).socialChannels;
+  }
+  if (sectionId === 'marketing') {
+    return resolveCompanyFeatures(company).marketingHub;
   }
   if (PROTECTED_MENU_SECTIONS.includes(sectionId)) return true;
   if (sectionId === 'agendamentos') {
@@ -818,6 +831,8 @@ export interface CompanyFeatureFlags {
   socialAiTriage: boolean;
   /** Criação e atualização automática de leads sociais no Kanban */
   socialKanbanSync: boolean;
+  /** Módulo de Marketing & Campanhas (Agendador de posts, Métricas e Meta Ads) */
+  marketingHub: boolean;
 }
 
 export const DEFAULT_PLAN_FEATURES: Record<
@@ -830,6 +845,7 @@ export const DEFAULT_PLAN_FEATURES: Record<
     socialChannels: false,
     socialAiTriage: false,
     socialKanbanSync: false,
+    marketingHub: false,
   },
   profissional: {
     whatsappSelfBooking: true,
@@ -837,6 +853,7 @@ export const DEFAULT_PLAN_FEATURES: Record<
     socialChannels: true,
     socialAiTriage: false,
     socialKanbanSync: true,
+    marketingHub: true,
   },
   enterprise: {
     whatsappSelfBooking: true,
@@ -844,6 +861,7 @@ export const DEFAULT_PLAN_FEATURES: Record<
     socialChannels: true,
     socialAiTriage: true,
     socialKanbanSync: true,
+    marketingHub: true,
   },
 };
 
@@ -887,6 +905,9 @@ export function resolveCompanyFeatures(
     socialChannels &&
     (typeof raw?.socialKanbanSync === 'boolean' ? raw.socialKanbanSync : isLaema);
 
+  const marketingHub =
+    typeof raw?.marketingHub === 'boolean' ? raw.marketingHub : isLaema;
+
   return {
     scheduling,
     whatsappSelfBooking,
@@ -894,6 +915,7 @@ export function resolveCompanyFeatures(
     socialChannels,
     socialAiTriage,
     socialKanbanSync,
+    marketingHub,
   };
 }
 

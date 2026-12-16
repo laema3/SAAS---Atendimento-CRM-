@@ -18,6 +18,7 @@ import {
   Loader2,
   Lock,
   LogOut,
+  Megaphone,
   Menu,
   MessageSquare,
   MessageSquareText,
@@ -134,6 +135,13 @@ export const NAV_ITEMS: NavItemDef[] = [
     label: 'Redes Sociais',
     icon: Instagram,
     dotColor: '#E1306C',
+    masterOnly: true,
+  },
+  {
+    id: 'marketing',
+    label: 'Marketing & Campanhas',
+    icon: Megaphone,
+    dotColor: '#7C3AED',
     masterOnly: true,
   },
   {

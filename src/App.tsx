@@ -14,6 +14,7 @@ import { FollowUpsScreen } from './screens/FollowUpsScreen';
 import { FunilVendasScreen } from './screens/FunilVendasScreen';
 import { LoginScreen } from './screens/LoginScreen';
 import { LandingPageScreen } from './screens/LandingPageScreen';
+import { MarketingScreen } from './screens/MarketingScreen';
 import { PainelScreen } from './screens/PainelScreen';
 import { PublicBookingScreen } from './screens/PublicBookingScreen';
 import { RedesSociaisScreen } from './screens/RedesSociaisScreen';
@@ -64,6 +65,12 @@ const ActiveScreenRouter: React.FC = () => {
     case 'canais_sociais':
       return isSectionEnabledForCompany(activeCompany, 'canais_sociais') ? (
         <CanaisSociaisScreen />
+      ) : (
+        <PainelScreen />
+      );
+    case 'marketing':
+      return isSectionEnabledForCompany(activeCompany, 'marketing') ? (
+        <MarketingScreen />
       ) : (
         <PainelScreen />
       );

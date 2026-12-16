@@ -4,6 +4,10 @@ export interface MetaStatusResponse {
   companyId?: string;
   oauthConfigured: boolean;
   verifyTokenConfigured: boolean;
+  realOAuthConnected?: boolean;
+  hasUserToken?: boolean;
+  adAccountId?: string | null;
+  adAccountName?: string | null;
   appUrl: string;
   webhookUrl: string;
   oauthCallbackUrl: string;

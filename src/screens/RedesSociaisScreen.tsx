@@ -24,6 +24,7 @@ import {
   Loader2,
   Lock,
   Mail,
+  Megaphone,
   MessageSquare,
   Plus,
   Power,
@@ -137,6 +138,7 @@ export const RedesSociaisScreen: React.FC = () => {
   const [compSocialChannels, setCompSocialChannels] = useState<boolean>(false);
   const [compSocialAiTriage, setCompSocialAiTriage] = useState<boolean>(false);
   const [compSocialKanbanSync, setCompSocialKanbanSync] = useState<boolean>(false);
+  const [compMarketingHub, setCompMarketingHub] = useState<boolean>(false);
   const [compPlan, setCompPlan] = useState<SaasPlanId>('profissional');
   const [compStatus, setCompStatus] = useState<SaasCompanyStatus>('ativo');
   const [compPrice, setCompPrice] = useState<number>(297);
@@ -484,6 +486,7 @@ export const RedesSociaisScreen: React.FC = () => {
     setCompSocialChannels(DEFAULT_PLAN_FEATURES[defaultPlan].socialChannels);
     setCompSocialAiTriage(DEFAULT_PLAN_FEATURES[defaultPlan].socialAiTriage);
     setCompSocialKanbanSync(DEFAULT_PLAN_FEATURES[defaultPlan].socialKanbanSync);
+    setCompMarketingHub(DEFAULT_PLAN_FEATURES[defaultPlan].marketingHub);
     setCompStatus('ativo');
     setCompPrice(297);
     setCompMaxUsers(15);
@@ -517,6 +520,7 @@ export const RedesSociaisScreen: React.FC = () => {
     setCompSocialChannels(resolvedFeatures.socialChannels);
     setCompSocialAiTriage(resolvedFeatures.socialAiTriage);
     setCompSocialKanbanSync(resolvedFeatures.socialKanbanSync);
+    setCompMarketingHub(resolvedFeatures.marketingHub);
     setCompPlan(comp.plan || 'profissional');
     setCompStatus(comp.status || 'ativo');
     setCompPrice(comp.monthlyPrice ?? PLAN_LABELS[comp.plan || 'profissional'].defaultPrice);
@@ -547,6 +551,7 @@ export const RedesSociaisScreen: React.FC = () => {
     setCompSocialChannels(preset.socialChannels);
     setCompSocialAiTriage(preset.socialAiTriage);
     setCompSocialKanbanSync(preset.socialKanbanSync);
+    setCompMarketingHub(preset.marketingHub);
   };
 
   const handlePlanChange = (nextPlan: SaasPlanId) => {
@@ -591,6 +596,7 @@ export const RedesSociaisScreen: React.FC = () => {
         socialChannels: compSocialChannels,
         socialAiTriage: compSocialChannels && compSocialAiTriage,
         socialKanbanSync: compSocialChannels && compSocialKanbanSync,
+        marketingHub: compMarketingHub,
       },
       plan: compPlan,
       status: compStatus,
@@ -1095,6 +1101,13 @@ export const RedesSociaisScreen: React.FC = () => {
                             <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
                               <Kanban className="w-3.5 h-3.5" />
                               Kanban Social
+                            </span>
+                          )}
+
+                          {resolveCompanyFeatures(comp).marketingHub && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-violet-50 text-[#7C3AED] border border-violet-200">
+                              <Megaphone className="w-3.5 h-3.5" />
+                              Marketing & Campanhas
                             </span>
                           )}
                         </div>
@@ -1938,6 +1951,24 @@ export const RedesSociaisScreen: React.FC = () => {
                         </div>
                         <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
                           Cria e movimenta leads de Instagram e Facebook automaticamente no funil de vendas.
+                        </p>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-white border border-slate-200 hover:border-purple-300 cursor-pointer transition-colors">
+                      <input
+                        type="checkbox"
+                        checked={compMarketingHub}
+                        onChange={(e) => setCompMarketingHub(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#6D28D9] focus:ring-[#6D28D9]"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                          <Megaphone className="w-3.5 h-3.5 text-[#7C3AED] shrink-0" />
+                          Marketing & Campanhas (Posts + Métricas + Ads)
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                          Libera calendário de postagens automáticas, métricas de acessos e controle de campanhas Meta Ads.
                         </p>
                       </div>
                     </label>

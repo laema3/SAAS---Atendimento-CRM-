@@ -44,6 +44,10 @@ export interface MetaPublicStatus {
   companyId: string;
   oauthConfigured: boolean;
   verifyTokenConfigured: boolean;
+  realOAuthConnected: boolean;
+  hasUserToken: boolean;
+  adAccountId: string | null;
+  adAccountName: string | null;
   appUrl: string;
   webhookUrl: string;
   oauthCallbackUrl: string;
@@ -77,16 +81,32 @@ export interface IncomingMetaMessage {
   timestamp: number;
 }
 
-interface StoredMetaSession {
+export interface StoredMetaSession {
   companyId: string;
   pageId: string;
   pageName: string;
   pageAccessToken: string;
+  userAccessToken?: string | null;
+  adAccountId?: string | null;
+  adAccountName?: string | null;
   igAccountId: string | null;
   igUsername: string | null;
   igName: string | null;
   connectedAt: string;
   tokenExpiresAt?: number | null;
+  isSimulated?: boolean;
+}
+
+export interface MetaSessionAccessor {
+  ensureLoaded: () => Promise<void>;
+  getSession: (companyId: string) => StoredMetaSession | null;
+  isRealOAuthSession: (session: StoredMetaSession | null) => boolean;
+  updateAdAccount: (
+    companyId: string,
+    adAccountId: string | null,
+    adAccountName: string | null
+  ) => Promise<StoredMetaSession | null>;
+  getAppBaseUrl: (req?: Request) => string;
 }
 
 interface PendingMetaOAuthState {
@@ -236,7 +256,7 @@ export function registerMetaRoutes(
   app: Express,
   requireSameOriginClient: (req: Request, res: Response, next: NextFunction) => void,
   dataDir: string
-): void {
+): MetaSessionAccessor {
   const legacySessionFile = path.join(dataDir, 'meta_session.json');
   const sessionsFile = path.join(dataDir, 'meta_sessions.json');
 
@@ -475,6 +495,13 @@ export function registerMetaRoutes(
     return { name: fallbackName };
   };
 
+  const isRealOAuthSession = (session: StoredMetaSession | null): boolean => {
+    if (!session || !session.pageAccessToken) return false;
+    if (session.isSimulated) return false;
+    if (session.pageAccessToken.startsWith('EAAG_SIMULATED_TOKEN_')) return false;
+    return true;
+  };
+
   const buildPublicStatus = (req: Request, companyId: string): MetaPublicStatus => {
     const cid = sanitizeCompanyId(companyId);
     const counters = ensureTodayCounters(cid);
@@ -488,6 +515,10 @@ export function registerMetaRoutes(
       companyId: cid,
       oauthConfigured: Boolean(appId && appSecret),
       verifyTokenConfigured: Boolean(verifyToken),
+      realOAuthConnected: isRealOAuthSession(active),
+      hasUserToken: Boolean(active?.userAccessToken),
+      adAccountId: active?.adAccountId || null,
+      adAccountName: active?.adAccountName || null,
       appUrl: baseUrl,
       webhookUrl: `${baseUrl}/api/meta/webhook`,
       oauthCallbackUrl: `${baseUrl}/api/meta/oauth/callback`,
@@ -542,13 +573,26 @@ export function registerMetaRoutes(
       maxAge: META_STATE_TTL_MS,
     });
 
-    const scopes = [
+    const includeMarketing = req.query['includeMarketing'] !== '0';
+    const scopeList = [
       'pages_show_list',
       'pages_messaging',
       'pages_manage_metadata',
       'instagram_basic',
       'instagram_manage_messages',
-    ].join(',');
+    ];
+    if (includeMarketing) {
+      scopeList.push(
+        'pages_manage_posts',
+        'pages_read_engagement',
+        'read_insights',
+        'instagram_content_publish',
+        'instagram_manage_insights',
+        'ads_read',
+        'ads_management'
+      );
+    }
+    const scopes = scopeList.join(',');
 
     const params = new URLSearchParams({
       client_id: appId,
@@ -683,11 +727,37 @@ export function registerMetaRoutes(
           // Ignore subscription error; admin can also subscribe in Meta Dashboard
         }
 
+        // Step E: Best-effort discovery of linked Meta Ad Account for Marketing & Campaigns
+        let adAccountId: string | null = null;
+        let adAccountName: string | null = null;
+        try {
+          const adAccResp = await fetch(
+            `${GRAPH_BASE}/me/adaccounts?fields=id,name,account_status&limit=5&access_token=${encodeURIComponent(userToken)}`
+          );
+          if (adAccResp.ok) {
+            const adAccJson = (await adAccResp.json()) as {
+              data?: Array<{ id?: string; name?: string; account_status?: number }>;
+            };
+            const firstActive =
+              adAccJson.data?.find((a) => a.account_status === 1) ||
+              adAccJson.data?.[0];
+            if (firstActive?.id) {
+              adAccountId = firstActive.id;
+              adAccountName = firstActive.name || firstActive.id;
+            }
+          }
+        } catch {
+          // Ignore if ads_read scope wasn't granted
+        }
+
         const newSession: StoredMetaSession = {
           companyId: targetCompanyId,
           pageId: chosen.id,
           pageName: chosen.name,
           pageAccessToken: chosen.access_token,
+          userAccessToken: userToken,
+          adAccountId,
+          adAccountName,
           igAccountId: chosen.instagram_business_account?.id || null,
           igUsername: chosen.instagram_business_account?.username || null,
           igName:
@@ -695,6 +765,7 @@ export function registerMetaRoutes(
             chosen.instagram_business_account?.username ||
             null,
           connectedAt: new Date().toISOString(),
+          isSimulated: false,
         };
 
         sessionsByCompany.set(targetCompanyId, newSession);
@@ -733,15 +804,20 @@ export function registerMetaRoutes(
     const cid = sanitizeCompanyId(companyId || DEFAULT_COMPANY_ID);
     const cleanUser = (username || '').trim() || 'usuario_comercial';
 
+    const envPageToken = (process.env['META_PAGE_ACCESS_TOKEN'] || '').trim();
     const existing = sessionsByCompany.get(cid) || {
       companyId: cid,
       pageId: `page-${cid}`,
       pageName: `Página de ${cleanUser}`,
-      pageAccessToken: process.env['META_PAGE_ACCESS_TOKEN'] || 'EAAG_SIMULATED_TOKEN_' + Date.now(),
+      pageAccessToken: envPageToken || 'EAAG_SIMULATED_TOKEN_' + Date.now(),
+      userAccessToken: null,
+      adAccountId: null,
+      adAccountName: null,
       igAccountId: null,
       igUsername: null,
       igName: null,
       connectedAt: new Date().toISOString(),
+      isSimulated: !envPageToken,
     };
 
     if (channel === 'instagram') {
@@ -1024,4 +1100,29 @@ export function registerMetaRoutes(
       res.status(500).json({ ok: false, error: msg });
     }
   });
+
+  return {
+    ensureLoaded: ensurePgSessionsLoaded,
+    getSession: getEffectiveSession,
+    isRealOAuthSession,
+    updateAdAccount: async (
+      companyId: string,
+      adAccountId: string | null,
+      adAccountName: string | null
+    ) => {
+      await ensurePgSessionsLoaded();
+      const cid = sanitizeCompanyId(companyId);
+      const current = sessionsByCompany.get(cid);
+      if (!current) return null;
+      const updated: StoredMetaSession = {
+        ...current,
+        adAccountId,
+        adAccountName,
+      };
+      sessionsByCompany.set(cid, updated);
+      await persistSessions();
+      return updated;
+    },
+    getAppBaseUrl,
+  };
 }

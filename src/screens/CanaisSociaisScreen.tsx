@@ -306,6 +306,20 @@ export const CanaisSociaisScreen: React.FC = () => {
               <button
                 type="button"
                 disabled={loading}
+                onClick={() => void handleConnectMeta()}
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-[10px] border border-[#1877F2]/30 bg-blue-50 hover:bg-blue-100 text-[#1877F2] text-sm font-semibold transition-all whitespace-nowrap cursor-pointer"
+                title="Autorização oficial via Meta for Developers (Direct, Messenger, Postagens, Métricas e Meta Ads)"
+              >
+                {loading ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Link2 className="w-4 h-4" />
+                )}
+                Conectar Meta Oficial (OAuth)
+              </button>
+              <button
+                type="button"
+                disabled={loading}
                 onClick={() => handleOpenLoginModal('instagram')}
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-[10px] bg-gradient-to-r from-[#833AB4] via-[#FD1D1D] to-[#FCB045] hover:opacity-95 text-white text-sm font-semibold shadow-2xs transition-all whitespace-nowrap cursor-pointer"
               >

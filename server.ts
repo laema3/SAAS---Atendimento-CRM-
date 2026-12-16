@@ -18,6 +18,7 @@ import pino from 'pino';
 import QRCode from 'qrcode';
 import { registerAiRoutes } from './server/aiAssistant.ts';
 import { registerMetaRoutes } from './server/metaIntegration.ts';
+import { registerMarketingRoutes } from './server/marketingRoutes.ts';
 import { registerPublicBookingRoutes } from './server/publicBooking.ts';
 import {
   type MetaCloudPublicStatus,
@@ -4136,7 +4137,10 @@ async function bootstrap(): Promise<void> {
   );
 
   // --- Meta (Instagram Direct & Facebook Messenger) routes ---
-  registerMetaRoutes(app, requireSameOriginClient, DATA_DIR);
+  const metaAccessor = registerMetaRoutes(app, requireSameOriginClient, DATA_DIR);
+
+  // --- Marketing & Campanhas (Scheduled Posts, Meta Insights, Meta Ads) routes ---
+  registerMarketingRoutes(app, requireSameOriginClient, DATA_DIR, metaAccessor);
 
   // --- Public Self-Booking Link routes (per companyId, gated by features.publicBookingLink) ---
   registerPublicBookingRoutes(
