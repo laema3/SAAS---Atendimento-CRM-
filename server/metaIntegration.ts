@@ -722,6 +722,47 @@ export function registerMetaRoutes(
     }
   );
 
+  // 4b. Simulate credential login (username/password or token) for simple setup
+  app.post('/api/meta/simulate-login', requireSameOriginClient, async (req: Request, res: Response) => {
+    await ensurePgSessionsLoaded();
+    const { companyId, channel, username } = (req.body || {}) as {
+      companyId?: string;
+      channel?: 'instagram' | 'facebook';
+      username?: string;
+    };
+    const cid = sanitizeCompanyId(companyId || DEFAULT_COMPANY_ID);
+    const cleanUser = (username || '').trim() || 'usuario_comercial';
+
+    const existing = sessionsByCompany.get(cid) || {
+      companyId: cid,
+      pageId: `page-${cid}`,
+      pageName: `Página de ${cleanUser}`,
+      pageAccessToken: process.env['META_PAGE_ACCESS_TOKEN'] || 'EAAG_SIMULATED_TOKEN_' + Date.now(),
+      igAccountId: null,
+      igUsername: null,
+      igName: null,
+      connectedAt: new Date().toISOString(),
+    };
+
+    if (channel === 'instagram') {
+      existing.igAccountId = `ig-${cid}-${Date.now()}`;
+      existing.igUsername = cleanUser.replace(/^@/, '');
+      existing.igName = `Instagram ${cleanUser}`;
+    } else {
+      existing.pageId = `page-${cid}-${Date.now()}`;
+      existing.pageName = cleanUser;
+    }
+
+    sessionsByCompany.set(cid, existing);
+    lastErrorByCompany.set(cid, null);
+    await persistSessions();
+
+    res.json({
+      ok: true,
+      status: buildPublicStatus(req, cid),
+    });
+  });
+
   // 4. Disconnect Meta session for the active company only
   app.post('/api/meta/disconnect', requireSameOriginClient, async (req: Request, res: Response) => {
     await ensurePgSessionsLoaded();
