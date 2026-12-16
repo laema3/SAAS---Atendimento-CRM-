@@ -85,13 +85,16 @@ import {
 } from '../data/seedData';
 import {
   buildClosingClientMessage,
+  buildReopenFieldsForConversation,
   createBackgroundSafeInterval,
+  ensureMessageTimestampWithDate,
   evaluateBusinessHours,
   evaluateConversationAutoClose,
   formatCurrentTime,
   formatDateTimeNow,
   getBrowserNotificationPermission,
   getConversationLatestTimestampMs,
+  getLastClosingLifecycleTimestamp,
   interpolateTemplate,
   isAppMinimizedOrBackground,
   isConversationLatestLifecycleClosed,
@@ -2757,6 +2760,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             : rc.status === 'finalizada'
             ? rc
             : baseConv;
+        const resolvedClosedAtVal =
+          closedSource.closedAt || lastMsgObj?.timestamp || baseConv.closedAt;
+        const resolvedClosedByVal =
+          closedSource.closedBy || 'Sistema (Automático)';
         const resolvedConv: Conversation = closedByLifecycle
           ? {
               ...lc,
@@ -2767,9 +2774,20 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               claimedByAssignee: false,
               aiTriageStatus: undefined,
               aiTriageTurns: 0,
-              closedAt:
-                closedSource.closedAt || lastMsgObj?.timestamp || baseConv.closedAt,
-              closedBy: closedSource.closedBy || 'Sistema (Automático)',
+              closedAt: resolvedClosedAtVal,
+              closedBy: resolvedClosedByVal,
+              lastClosedAt:
+                resolvedClosedAtVal ||
+                baseConv.lastClosedAt ||
+                rc.lastClosedAt ||
+                lc.lastClosedAt,
+              lastClosedBy:
+                resolvedClosedByVal ||
+                baseConv.lastClosedBy ||
+                rc.lastClosedBy ||
+                lc.lastClosedBy,
+              reopenedAt: undefined,
+              reopenedBy: undefined,
               closingReason:
                 closedSource.closingReason || 'Encerrado automaticamente',
               closingNote: closedSource.closingNote,
@@ -2781,6 +2799,18 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : {
               ...lc,
               ...baseConv,
+              lastClosedAt:
+                baseConv.lastClosedAt ||
+                rc.lastClosedAt ||
+                lc.lastClosedAt ||
+                (baseConv.status === 'finalizada' ? baseConv.closedAt : undefined),
+              lastClosedBy:
+                baseConv.lastClosedBy ||
+                rc.lastClosedBy ||
+                lc.lastClosedBy ||
+                (baseConv.status === 'finalizada' ? baseConv.closedBy : undefined),
+              reopenedAt: baseConv.reopenedAt || rc.reopenedAt || lc.reopenedAt,
+              reopenedBy: baseConv.reopenedBy || rc.reopenedBy || lc.reopenedBy,
               messages: mergedMsgs,
               lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
               lastMessageTime:
@@ -3120,6 +3150,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 : rc.status === 'finalizada'
                 ? rc
                 : baseConv;
+            const resolvedClosedAtVal =
+              closedSource.closedAt || lastMsgObj?.timestamp || baseConv.closedAt;
+            const resolvedClosedByVal =
+              closedSource.closedBy || 'Sistema (Automático)';
             convMap.set(
               rc.id,
               closedByLifecycle
@@ -3132,9 +3166,20 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     claimedByAssignee: false,
                     aiTriageStatus: undefined,
                     aiTriageTurns: 0,
-                    closedAt:
-                      closedSource.closedAt || lastMsgObj?.timestamp || baseConv.closedAt,
-                    closedBy: closedSource.closedBy || 'Sistema (Automático)',
+                    closedAt: resolvedClosedAtVal,
+                    closedBy: resolvedClosedByVal,
+                    lastClosedAt:
+                      resolvedClosedAtVal ||
+                      baseConv.lastClosedAt ||
+                      rc.lastClosedAt ||
+                      lc.lastClosedAt,
+                    lastClosedBy:
+                      resolvedClosedByVal ||
+                      baseConv.lastClosedBy ||
+                      rc.lastClosedBy ||
+                      lc.lastClosedBy,
+                    reopenedAt: undefined,
+                    reopenedBy: undefined,
                     closingReason:
                       closedSource.closingReason || 'Encerrado automaticamente',
                     closingNote: closedSource.closingNote,
@@ -3150,6 +3195,18 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       baseConv.status === 'finalizada' && !closedByLifecycle
                         ? 'aberta'
                         : baseConv.status,
+                    lastClosedAt:
+                      baseConv.lastClosedAt ||
+                      rc.lastClosedAt ||
+                      lc.lastClosedAt ||
+                      (baseConv.status === 'finalizada' ? baseConv.closedAt : undefined),
+                    lastClosedBy:
+                      baseConv.lastClosedBy ||
+                      rc.lastClosedBy ||
+                      lc.lastClosedBy ||
+                      (baseConv.status === 'finalizada' ? baseConv.closedBy : undefined),
+                    reopenedAt: baseConv.reopenedAt || rc.reopenedAt || lc.reopenedAt,
+                    reopenedBy: baseConv.reopenedBy || rc.reopenedBy || lc.reopenedBy,
                     messages: mergedMsgs,
                     lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
                     lastMessageTime:
@@ -4423,6 +4480,37 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const wasClaimedByHuman = wasFinished
           ? false
           : Boolean(conv.claimedByAssignee);
+        if (isLiveRealtimeMsg && wasFinished) {
+          const prevClosedAt = conv.closedAt
+            ? ensureMessageTimestampWithDate(
+                conv.closedAt,
+                undefined,
+                resolvedContact.createdAt
+              )
+            : getLastClosingLifecycleTimestamp(
+                conv.messages,
+                resolvedContact.createdAt
+              ) || conv.lastClosedAt;
+          const prevClosedBy = conv.closedBy || conv.lastClosedBy;
+          const reopenMarkerId = `sys-reopen-${msg.timestamp}-${expectedMsgId}`;
+          if (!msgMap.has(reopenMarkerId)) {
+            msgMap.set(reopenMarkerId, conv.messages.length);
+            conv.messages.push({
+              id: reopenMarkerId,
+              sender: 'system',
+              type: 'system',
+              text: `Conversa reaberta automaticamente (retorno do cliente) em ${timeStr}${
+                prevClosedAt ? ` · Último fechamento: ${prevClosedAt}` : ''
+              }.`,
+              timestamp: timeStr,
+              timestampMs: Math.max(msg.timestamp - 1, 0),
+            });
+          }
+          conv.lastClosedAt = prevClosedAt;
+          conv.lastClosedBy = prevClosedBy;
+          conv.reopenedAt = timeStr;
+          conv.reopenedBy = 'Cliente (WhatsApp)';
+        }
         msgMap.set(expectedMsgId, conv.messages.length);
         conv.messages.push(chatMsg);
         if (
@@ -5766,11 +5854,21 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               );
               let nextConversations = comp.conversations;
               if (existingConv) {
+                const reopenPatch =
+                  existingConv.status === 'finalizada'
+                    ? buildReopenFieldsForConversation(
+                        existingConv,
+                        sentTimeStr,
+                        'Follow-up automático',
+                        targetContact?.createdAt
+                      )
+                    : null;
                 nextConversations = comp.conversations.map((c) =>
                   c.id === existingConv.id
                     ? {
                         ...c,
                         status: 'aberta' as const,
+                        ...(reopenPatch || {}),
                         unanswered: false,
                         lastMessage: job.message,
                         lastMessageTime: sentTimeStr,
@@ -6017,6 +6115,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           conversations: prev.conversations.map((c) => {
             if (alreadyClosedHealIds.has(c.id) && c.status !== 'finalizada') {
               const lastMsg = c.messages[c.messages.length - 1];
+              const resolvedAutoClosedAt =
+                c.closedAt || lastMsg?.timestamp || closedAtTime;
+              const resolvedAutoClosedBy =
+                c.closedBy || 'Sistema (Automático)';
               return {
                 ...c,
                 status: 'finalizada' as const,
@@ -6028,8 +6130,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 aiTriageTurns: 0,
                 closingReason:
                   c.closingReason || 'Encerrado automaticamente',
-                closedAt: c.closedAt || lastMsg?.timestamp || closedAtTime,
-                closedBy: c.closedBy || 'Sistema (Automático)',
+                closedAt: resolvedAutoClosedAt,
+                closedBy: resolvedAutoClosedBy,
+                lastClosedAt: resolvedAutoClosedAt,
+                lastClosedBy: resolvedAutoClosedBy,
+                reopenedAt: undefined,
+                reopenedBy: undefined,
               };
             }
             const item = closeMap.get(c.id);
@@ -6060,6 +6166,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   read: true,
                 }
               : null;
+            const autoClosedByLabel = isEndOfDay
+              ? 'Sistema (Automático - Fim do dia)'
+              : isStale3d
+              ? 'Sistema (Automático - 3 dias)'
+              : 'Sistema (Automático)';
             return {
               ...c,
               status: 'finalizada' as const,
@@ -6075,11 +6186,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 ? 'Encerrado automaticamente (+3 dias sem abertura/resposta)'
                 : 'Encerrado automaticamente por inatividade',
               closedAt: closedAtTime,
-              closedBy: isEndOfDay
-                ? 'Sistema (Automático - Fim do dia)'
-                : isStale3d
-                ? 'Sistema (Automático - 3 dias)'
-                : 'Sistema (Automático)',
+              closedBy: autoClosedByLabel,
+              lastClosedAt: closedAtTime,
+              lastClosedBy: autoClosedByLabel,
+              reopenedAt: undefined,
+              reopenedBy: undefined,
               lastMessage: clientClosingMsg ? item.closingText : c.lastMessage,
               lastMessageTime: clientClosingMsg
                 ? closedAtTime
@@ -6293,11 +6404,34 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             let activeConvForDeal: Conversation;
             if (existingConv) {
               const isReopen = existingConv.status === 'finalizada';
+              const reopenPatch = isReopen
+                ? buildReopenFieldsForConversation(
+                    existingConv,
+                    timeStr,
+                    `Cliente (${channelLabel})`,
+                    contact.createdAt
+                  )
+                : null;
+              const metaIncomingTs = msg.timestamp || Date.now();
+              const reopenSysMsg: ChatMessage | null = isReopen
+                ? {
+                    id: `sys-reopen-${metaIncomingTs}-${chatMsg.id}`,
+                    sender: 'system',
+                    type: 'system',
+                    text: `Conversa reaberta automaticamente (retorno do cliente) em ${timeStr}${
+                      reopenPatch?.lastClosedAt
+                        ? ` · Último fechamento: ${reopenPatch.lastClosedAt}`
+                        : ''
+                    }.`,
+                    timestamp: timeStr,
+                    timestampMs: Math.max(metaIncomingTs - 1, 0),
+                  }
+                : null;
               activeConvForDeal = {
                 ...existingConv,
                 channel: msg.channel,
                 status: 'aberta' as const,
-                ...(isReopen
+                ...(isReopen && reopenPatch
                   ? {
                       sectorId: comp.sectors[0]?.id || existingConv.sectorId,
                       assigneeId: '',
@@ -6306,10 +6440,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       aiTriageTurns: 0,
                       aiTransferredSectorName: undefined,
                       aiTransferReason: undefined,
-                      closingReason: undefined,
-                      closingNote: undefined,
-                      closedAt: undefined,
-                      closedBy: undefined,
+                      ...reopenPatch,
                       startedAt: timeStr,
                     }
                   : {}),
@@ -6317,7 +6448,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 unreadCount: existingConv.unreadCount + 1,
                 lastMessage: msg.text,
                 lastMessageTime: timeStr,
-                messages: [...existingConv.messages, chatMsg],
+                messages: reopenSysMsg
+                  ? [...existingConv.messages, reopenSysMsg, chatMsg]
+                  : [...existingConv.messages, chatMsg],
               };
               nextConversations = comp.conversations.map((c) =>
                 c.id === existingConv.id ? activeConvForDeal : c
@@ -7839,11 +7972,21 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const existingConv = c.conversations.find((cv) => cv.contactId === contact.id);
       let nextConversations = c.conversations;
       if (existingConv) {
+        const reopenPatch =
+          existingConv.status === 'finalizada'
+            ? buildReopenFieldsForConversation(
+                existingConv,
+                timeStr,
+                activeUser.name,
+                contact.createdAt
+              )
+            : null;
         nextConversations = c.conversations.map((cv) =>
           cv.id === existingConv.id
             ? {
                 ...cv,
                 status: 'aberta' as const,
+                ...(reopenPatch || {}),
                 unanswered: false,
                 lastMessage: body,
                 lastMessageTime: timeStr,

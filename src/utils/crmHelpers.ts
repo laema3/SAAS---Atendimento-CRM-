@@ -1094,6 +1094,201 @@ export function sliceMessagesSinceLastClosure<
   return boundaryIdx >= 0 ? messages.slice(boundaryIdx + 1) : messages;
 }
 
+export interface ConversationReopenDetails {
+  isReopened: boolean;
+  lastClosedAt: string;
+  lastClosedDate: string;
+  lastClosedBy?: string;
+  reopenedAt: string;
+  reopenedDate: string;
+  reopenedBy?: string;
+}
+
+function getChronologicalMessagesForLifecycle<
+  T extends {
+    id?: string;
+    sender?: string;
+    senderName?: string;
+    text?: string;
+    timestamp?: string;
+    timestampMs?: number;
+  }
+>(messages: T[] | undefined, contactCreatedAt?: string): T[] {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  return messages
+    .map((m, idx) => ({
+      m,
+      idx,
+      ts:
+        typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
+          ? m.timestampMs
+          : parseMessageTimestampMs(m.timestamp, m.id, contactCreatedAt),
+    }))
+    .sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.idx - b.idx))
+    .map((entry) => entry.m);
+}
+
+export function getLastClosingLifecycleTimestamp(
+  messages:
+    | Array<{
+        id?: string;
+        sender?: string;
+        text?: string;
+        timestamp?: string;
+        timestampMs?: number;
+      }>
+    | undefined,
+  contactCreatedAt?: string
+): string | undefined {
+  const ordered = getChronologicalMessagesForLifecycle(messages, contactCreatedAt);
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    const m = ordered[i];
+    if (isClosingLifecycleMessage(m)) {
+      return ensureMessageTimestampWithDate(m.timestamp, m.id, contactCreatedAt);
+    }
+  }
+  return undefined;
+}
+
+export function buildReopenFieldsForConversation(
+  conv: {
+    closedAt?: string;
+    closedBy?: string;
+    lastClosedAt?: string;
+    lastClosedBy?: string;
+    messages?: Array<{
+      id?: string;
+      sender?: string;
+      text?: string;
+      timestamp?: string;
+      timestampMs?: number;
+    }>;
+  },
+  reopenedAt: string,
+  reopenedBy?: string,
+  contactCreatedAt?: string
+) {
+  const prevClosedAt = conv.closedAt
+    ? ensureMessageTimestampWithDate(conv.closedAt, undefined, contactCreatedAt)
+    : getLastClosingLifecycleTimestamp(conv.messages, contactCreatedAt) ||
+      (conv.lastClosedAt
+        ? ensureMessageTimestampWithDate(conv.lastClosedAt, undefined, contactCreatedAt)
+        : undefined);
+  const prevClosedBy = conv.closedBy || conv.lastClosedBy;
+  return {
+    lastClosedAt: prevClosedAt,
+    lastClosedBy: prevClosedBy,
+    reopenedAt,
+    reopenedBy,
+    closingReason: undefined,
+    closingNote: undefined,
+    closedAt: undefined,
+    closedBy: undefined,
+  };
+}
+
+export function getConversationReopenDetails(
+  conv: {
+    status?: string;
+    closedAt?: string;
+    closedBy?: string;
+    lastClosedAt?: string;
+    lastClosedBy?: string;
+    reopenedAt?: string;
+    reopenedBy?: string;
+    messages?: Array<{
+      id?: string;
+      sender?: string;
+      senderName?: string;
+      text?: string;
+      timestamp?: string;
+      timestampMs?: number;
+    }>;
+  },
+  contactCreatedAt?: string
+): ConversationReopenDetails | null {
+  if (!conv || conv.status === 'finalizada') return null;
+
+  const ordered = getChronologicalMessagesForLifecycle(conv.messages, contactCreatedAt);
+  let lastCloseIdx = -1;
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    if (isClosingLifecycleMessage(ordered[i])) {
+      lastCloseIdx = i;
+      break;
+    }
+  }
+
+  let postCloseReopenMsg: (typeof ordered)[number] | undefined;
+  let postCloseActivityMsg: (typeof ordered)[number] | undefined;
+  if (lastCloseIdx >= 0) {
+    for (let i = lastCloseIdx + 1; i < ordered.length; i += 1) {
+      const m = ordered[i];
+      if (!postCloseReopenMsg && isReopenLifecycleMessage(m)) {
+        postCloseReopenMsg = m;
+      }
+      if (
+        !postCloseActivityMsg &&
+        (isReopenLifecycleMessage(m) ||
+          isClaimLifecycleMessage(m) ||
+          m.sender === 'client' ||
+          (m.sender === 'agent' && isHumanAttendantMessage(m)))
+      ) {
+        postCloseActivityMsg = m;
+      }
+      if (postCloseReopenMsg && postCloseActivityMsg) break;
+    }
+  }
+
+  const rawLastClosed =
+    conv.lastClosedAt ||
+    conv.closedAt ||
+    (lastCloseIdx >= 0 && (postCloseReopenMsg || postCloseActivityMsg)
+      ? ensureMessageTimestampWithDate(
+          ordered[lastCloseIdx].timestamp,
+          ordered[lastCloseIdx].id,
+          contactCreatedAt
+        )
+      : '');
+
+  const lastClosedAt = rawLastClosed
+    ? ensureMessageTimestampWithDate(rawLastClosed, undefined, contactCreatedAt)
+    : '';
+
+  if (!lastClosedAt) return null;
+
+  const derivedReopenMsg = postCloseReopenMsg || postCloseActivityMsg;
+  const rawReopened =
+    conv.reopenedAt ||
+    (derivedReopenMsg
+      ? ensureMessageTimestampWithDate(
+          derivedReopenMsg.timestamp,
+          derivedReopenMsg.id,
+          contactCreatedAt
+        )
+      : '');
+
+  const reopenedAt = rawReopened
+    ? ensureMessageTimestampWithDate(rawReopened, undefined, contactCreatedAt)
+    : '';
+
+  if (!reopenedAt) return null;
+
+  const lastClosedDate =
+    lastClosedAt.match(/\d{2}\/\d{2}\/\d{4}/)?.[0] || lastClosedAt;
+  const reopenedDate =
+    reopenedAt.match(/\d{2}\/\d{2}\/\d{4}/)?.[0] || reopenedAt;
+
+  return {
+    isReopened: true,
+    lastClosedAt,
+    lastClosedDate,
+    lastClosedBy: conv.lastClosedBy || conv.closedBy,
+    reopenedAt,
+    reopenedDate,
+    reopenedBy: conv.reopenedBy,
+  };
+}
+
 const AUTOMATED_MESSAGE_ID_PREFIXES = [
   'wa-ai-',
   'wa-auto-',

@@ -62,11 +62,13 @@ import {
 } from '../types/crm';
 import {
   buildClosingClientMessage,
+  buildReopenFieldsForConversation,
   computeFollowUpGroup,
   downloadFile,
   ensureMessageTimestampWithDate,
   formatCurrentTime,
   getConversationLatestTimestampMs,
+  getConversationReopenDetails,
   getInitials,
   getLocalIsoDate,
   getTimeWithOffset,
@@ -1656,29 +1658,38 @@ export const CaixaEntradaScreen: React.FC = () => {
         ...comp.whatsapp,
         messagesToday: comp.whatsapp.messagesToday + 1,
       },
-      conversations: comp.conversations.map((c) =>
-        c.id === activeConversation.id
-          ? {
-              ...c,
-              status: c.status === 'finalizada' ? 'aberta' : c.status,
-              assigneeId: !isClient && !c.assigneeId ? activeUser.id : c.assigneeId,
-              claimedByAssignee:
-                !isClient && (c.claimedByAssignee || c.assigneeId === activeUser.id)
-                  ? true
-                  : c.claimedByAssignee,
-              claimedAt:
-                !isClient && (c.claimedByAssignee || c.assigneeId === activeUser.id)
-                  ? c.claimedAt || nowMs
-                  : c.claimedAt,
-              claimReleasedAt: !isClient ? undefined : c.claimReleasedAt,
-              unanswered: isClient,
-              unreadCount: 0,
-              lastMessage: stampedMsg.text || stampedMsg.fileName || 'Mídia enviada',
-              lastMessageTime: stampedMsg.timestamp,
-              messages: [...c.messages, stampedMsg],
-            }
-          : c
-      ),
+      conversations: comp.conversations.map((c) => {
+        if (c.id !== activeConversation.id) return c;
+        const reopenPatch =
+          c.status === 'finalizada'
+            ? buildReopenFieldsForConversation(
+                c,
+                stampedMsg.timestamp || formatCurrentTime(nowMs),
+                isClient ? 'Cliente' : activeUser.name,
+                activeContact?.createdAt
+              )
+            : null;
+        return {
+          ...c,
+          status: c.status === 'finalizada' ? 'aberta' : c.status,
+          ...(reopenPatch || {}),
+          assigneeId: !isClient && !c.assigneeId ? activeUser.id : c.assigneeId,
+          claimedByAssignee:
+            !isClient && (c.claimedByAssignee || c.assigneeId === activeUser.id)
+              ? true
+              : c.claimedByAssignee,
+          claimedAt:
+            !isClient && (c.claimedByAssignee || c.assigneeId === activeUser.id)
+              ? c.claimedAt || nowMs
+              : c.claimedAt,
+          claimReleasedAt: !isClient ? undefined : c.claimReleasedAt,
+          unanswered: isClient,
+          unreadCount: 0,
+          lastMessage: stampedMsg.text || stampedMsg.fileName || 'Mídia enviada',
+          lastMessageTime: stampedMsg.timestamp,
+          messages: [...c.messages, stampedMsg],
+        };
+      }),
     }));
   };
 
@@ -2412,12 +2423,23 @@ export const CaixaEntradaScreen: React.FC = () => {
     }
 
     const reopenNowMs = Date.now();
+    const reopenedAtStr = formatCurrentTime(reopenNowMs);
+    const reopenPatch = buildReopenFieldsForConversation(
+      activeConversation,
+      reopenedAtStr,
+      activeUser.name,
+      activeContact?.createdAt
+    );
     const sysMsg: ChatMessage = {
       id: `sys-reopen-${reopenNowMs}`,
       sender: 'system',
       type: 'system',
-      text: `Conversa reaberta por ${activeUser.name}.`,
-      timestamp: formatCurrentTime(reopenNowMs),
+      text: `Conversa reaberta por ${activeUser.name} em ${reopenedAtStr}${
+        reopenPatch.lastClosedAt
+          ? ` · Último fechamento: ${reopenPatch.lastClosedAt}`
+          : ''
+      }.`,
+      timestamp: reopenedAtStr,
       timestampMs: reopenNowMs,
     };
     updateActiveCompany((comp) => ({
@@ -2440,6 +2462,7 @@ export const CaixaEntradaScreen: React.FC = () => {
               claimedByAssignee: false,
               claimedAt: undefined,
               claimReleasedAt: reopenNowMs,
+              ...reopenPatch,
               messages: [...c.messages, sysMsg],
             }
           : c
@@ -2564,6 +2587,10 @@ export const CaixaEntradaScreen: React.FC = () => {
               closingNote: trimmedNote || undefined,
               closedAt: closedAtTime,
               closedBy: activeUser.name,
+              lastClosedAt: closedAtTime,
+              lastClosedBy: activeUser.name,
+              reopenedAt: undefined,
+              reopenedBy: undefined,
               lastMessage: clientClosingMsg ? closingTextToClient : c.lastMessage,
               lastMessageTime: clientClosingMsg ? closedAtTime : c.lastMessageTime,
               messages: clientClosingMsg
@@ -2749,26 +2776,35 @@ export const CaixaEntradaScreen: React.FC = () => {
             .slice(-5)
             .map((m) => m.text),
         }),
-        conversations: comp.conversations.map((c) =>
-          c.id === activeConversation.id
-            ? {
-                ...c,
-                status: 'aberta',
-                assigneeId: activeUser.id,
-                claimedByAssignee: true,
-                claimedAt: nowMs,
-                claimReleasedAt: undefined,
-                aiTriageStatus: 'assumido_humano',
-                unanswered: false,
-                unreadCount: 0,
-                lastMessage: clientClaimMsg ? clientClaimNoticeText : c.lastMessage,
-                lastMessageTime: clientClaimMsg ? nowTime : c.lastMessageTime,
-                messages: clientClaimMsg
-                  ? [...c.messages, sysMsg, clientClaimMsg]
-                  : [...c.messages, sysMsg],
-              }
-            : c
-        ),
+        conversations: comp.conversations.map((c) => {
+          if (c.id !== activeConversation.id) return c;
+          const reopenPatch =
+            c.status === 'finalizada'
+              ? buildReopenFieldsForConversation(
+                  c,
+                  nowTime,
+                  activeUser.name,
+                  activeContact.createdAt
+                )
+              : null;
+          return {
+            ...c,
+            status: 'aberta',
+            ...(reopenPatch || {}),
+            assigneeId: activeUser.id,
+            claimedByAssignee: true,
+            claimedAt: nowMs,
+            claimReleasedAt: undefined,
+            aiTriageStatus: 'assumido_humano',
+            unanswered: false,
+            unreadCount: 0,
+            lastMessage: clientClaimMsg ? clientClaimNoticeText : c.lastMessage,
+            lastMessageTime: clientClaimMsg ? nowTime : c.lastMessageTime,
+            messages: clientClaimMsg
+              ? [...c.messages, sysMsg, clientClaimMsg]
+              : [...c.messages, sysMsg],
+          };
+        }),
       }),
       { immediate: true }
     );
@@ -3251,6 +3287,10 @@ export const CaixaEntradaScreen: React.FC = () => {
                 contact.createdAt,
                 nowMs
               );
+              const reopenInfo = getConversationReopenDetails(
+                conv,
+                contact.createdAt
+              );
               const slaCardClass =
                 slaAlert.level === 'red'
                   ? 'sla-pulse-red'
@@ -3368,6 +3408,25 @@ export const CaixaEntradaScreen: React.FC = () => {
                         >
                           {primaryTag}
                         </span>
+                      )}
+                      {reopenInfo && (
+                        <div
+                          className="w-full flex flex-wrap items-center gap-1 mt-0.5"
+                          title={`Último fechamento: ${reopenInfo.lastClosedAt}${
+                            reopenInfo.lastClosedBy ? ` (${reopenInfo.lastClosedBy})` : ''
+                          } · Reaberta em: ${reopenInfo.reopenedAt}${
+                            reopenInfo.reopenedBy ? ` (${reopenInfo.reopenedBy})` : ''
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 tabular-nums">
+                            <Lock className="w-2.5 h-2.5 text-slate-500" />
+                            Fechada: {reopenInfo.lastClosedDate}
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 tabular-nums">
+                            <RefreshCw className="w-2.5 h-2.5 text-amber-700" />
+                            Reaberta: {reopenInfo.reopenedDate}
+                          </span>
+                        </div>
                       )}
                     </div>
                   </div>
@@ -3518,6 +3577,39 @@ export const CaixaEntradaScreen: React.FC = () => {
                             {activeConversation.closingReason}
                           </span>
                         )}
+                      {(() => {
+                        const activeReopenInfo = getConversationReopenDetails(
+                          activeConversation,
+                          activeContact.createdAt
+                        );
+                        if (!activeReopenInfo) return null;
+                        return (
+                          <>
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 text-slate-700 border border-slate-200 tabular-nums"
+                              title={
+                                activeReopenInfo.lastClosedBy
+                                  ? `Último fechamento por ${activeReopenInfo.lastClosedBy}`
+                                  : 'Data do último fechamento'
+                              }
+                            >
+                              <Lock className="w-2.5 h-2.5 text-slate-500" />
+                              Último fechamento: {activeReopenInfo.lastClosedAt}
+                            </span>
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 tabular-nums"
+                              title={
+                                activeReopenInfo.reopenedBy
+                                  ? `Reaberta por ${activeReopenInfo.reopenedBy}`
+                                  : 'Data da reabertura'
+                              }
+                            >
+                              <RefreshCw className="w-2.5 h-2.5 text-amber-700" />
+                              Reaberta em: {activeReopenInfo.reopenedAt}
+                            </span>
+                          </>
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>

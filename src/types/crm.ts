@@ -471,6 +471,10 @@ export interface Conversation {
   closingNote?: string;
   closedAt?: string;
   closedBy?: string;
+  lastClosedAt?: string;
+  lastClosedBy?: string;
+  reopenedAt?: string;
+  reopenedBy?: string;
   aiSummary?: ConversationAiSummary;
   aiTriageStatus?: AiTriageStatus;
   aiTriageTurns?: number;

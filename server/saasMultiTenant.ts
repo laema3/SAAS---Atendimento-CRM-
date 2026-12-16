@@ -1076,6 +1076,8 @@ export async function saveCompanyWorkspaceRecord(
       const closedNow = isLatestClosed(trimmedMsgs);
       const closedSrc =
         ic.status === 'finalizada' ? ic : ec.status === 'finalizada' ? ec : baseConv;
+      const mergedClosedAt = closedSrc.closedAt || lastMsg?.timestamp || baseConv.closedAt;
+      const mergedClosedBy = closedSrc.closedBy || 'Sistema (Automático)';
 
       convById.set(
         ic.id,
@@ -1090,8 +1092,20 @@ export async function saveCompanyWorkspaceRecord(
               claimedByAssignee: false,
               aiTriageStatus: undefined,
               aiTriageTurns: 0,
-              closedAt: closedSrc.closedAt || lastMsg?.timestamp || baseConv.closedAt,
-              closedBy: closedSrc.closedBy || 'Sistema (Automático)',
+              closedAt: mergedClosedAt,
+              closedBy: mergedClosedBy,
+              lastClosedAt:
+                mergedClosedAt ||
+                baseConv.lastClosedAt ||
+                ic.lastClosedAt ||
+                ec.lastClosedAt,
+              lastClosedBy:
+                mergedClosedBy ||
+                baseConv.lastClosedBy ||
+                ic.lastClosedBy ||
+                ec.lastClosedBy,
+              reopenedAt: undefined,
+              reopenedBy: undefined,
               closingReason: closedSrc.closingReason || 'Encerrado automaticamente',
               closingNote: closedSrc.closingNote,
               messages: trimmedMsgs,
@@ -1112,6 +1126,18 @@ export async function saveCompanyWorkspaceRecord(
                 baseConv.status === 'finalizada' && !closedNow
                   ? 'aberta'
                   : baseConv.status || 'aberta',
+              lastClosedAt:
+                baseConv.lastClosedAt ||
+                ic.lastClosedAt ||
+                ec.lastClosedAt ||
+                (baseConv.status === 'finalizada' ? baseConv.closedAt : undefined),
+              lastClosedBy:
+                baseConv.lastClosedBy ||
+                ic.lastClosedBy ||
+                ec.lastClosedBy ||
+                (baseConv.status === 'finalizada' ? baseConv.closedBy : undefined),
+              reopenedAt: baseConv.reopenedAt || ic.reopenedAt || ec.reopenedAt,
+              reopenedBy: baseConv.reopenedBy || ic.reopenedBy || ec.reopenedBy,
               messages: trimmedMsgs,
               lastMessage:
                 (typeof lastMsg?.text === 'string' && lastMsg.text) ||
