@@ -8,9 +8,12 @@ import {
   Loader2,
   Lock,
   Mail,
+  Moon,
   ShieldCheck,
+  Sun,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
+import { useTheme } from '../context/ThemeContext';
 
 interface LoginScreenProps {
   onBackToHome?: () => void;
@@ -18,6 +21,7 @@ interface LoginScreenProps {
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToHome }) => {
   const { smartLogin } = useCrm();
+  const { resolvedTheme, toggleTheme } = useTheme();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -91,15 +95,41 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToHome }) => {
       <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-purple-900/40 via-slate-900 to-slate-950 pointer-events-none" />
 
       <div className="relative w-full max-w-md bg-white/95 backdrop-blur-md rounded-[20px] shadow-2xl border border-white/20 p-8 space-y-6">
-        {onBackToHome && (
+        <div className="flex items-center justify-between gap-2">
+          {onBackToHome ? (
+            <button
+              type="button"
+              onClick={onBackToHome}
+              className="text-xs font-semibold text-purple-700 hover:text-purple-900 inline-flex items-center gap-1"
+            >
+              ← Voltar para o Início
+            </button>
+          ) : (
+            <span />
+          )}
           <button
             type="button"
-            onClick={onBackToHome}
-            className="text-xs font-semibold text-purple-700 hover:text-purple-900 inline-flex items-center gap-1"
+            onClick={toggleTheme}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
+            title={
+              resolvedTheme === 'dark'
+                ? 'Alternar para tema claro'
+                : 'Alternar para tema escuro'
+            }
           >
-            ← Voltar para o Início
+            {resolvedTheme === 'dark' ? (
+              <>
+                <Sun className="w-3.5 h-3.5 text-amber-400" />
+                <span>Claro</span>
+              </>
+            ) : (
+              <>
+                <Moon className="w-3.5 h-3.5 text-slate-600" />
+                <span>Escuro</span>
+              </>
+            )}
           </button>
-        )}
+        </div>
         <div className="text-center space-y-2">
           <div className="w-12 h-12 rounded-2xl bg-[#6D28D9]/10 text-[#6D28D9] flex items-center justify-center mx-auto mb-3">
             <ShieldCheck className="w-6 h-6" />

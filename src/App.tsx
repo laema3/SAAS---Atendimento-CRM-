@@ -2,6 +2,7 @@ import React from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LayoutShell } from './components/LayoutShell';
 import { CrmProvider, useCrm } from './context/CrmContext';
+import { ThemeProvider } from './context/ThemeContext';
 import { AgendamentosScreen } from './screens/AgendamentosScreen';
 import { CaixaEntradaScreen } from './screens/CaixaEntradaScreen';
 import { CanaisSociaisScreen } from './screens/CanaisSociaisScreen';
@@ -127,17 +128,21 @@ export default function App() {
   const publicBookingCompanyId = extractPublicBookingCompanyId();
   if (publicBookingCompanyId) {
     return (
-      <ErrorBoundary>
-        <PublicBookingScreen companyId={publicBookingCompanyId} />
-      </ErrorBoundary>
+      <ThemeProvider>
+        <ErrorBoundary>
+          <PublicBookingScreen companyId={publicBookingCompanyId} />
+        </ErrorBoundary>
+      </ThemeProvider>
     );
   }
 
   return (
-    <ErrorBoundary>
-      <CrmProvider>
-        <MainApp />
-      </CrmProvider>
-    </ErrorBoundary>
+    <ThemeProvider>
+      <ErrorBoundary>
+        <CrmProvider>
+          <MainApp />
+        </CrmProvider>
+      </ErrorBoundary>
+    </ThemeProvider>
   );
 }

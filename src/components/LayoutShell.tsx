@@ -22,15 +22,18 @@ import {
   Menu,
   MessageSquare,
   MessageSquareText,
+  Moon,
   Settings,
   Share2,
   Smartphone,
+  Sun,
   Users,
   UsersRound,
   Volume2,
   X,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
+import { useTheme } from '../context/ThemeContext';
 import { NICHE_META } from '../data/seedData';
 import {
   SaasCompanySummary,
@@ -197,6 +200,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     userSectors,
     switchActiveSectorWithPassword,
   } = useCrm();
+  const { resolvedTheme, toggleTheme } = useTheme();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -530,6 +534,26 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                   <button
                     type="button"
                     onClick={() => {
+                      toggleTheme();
+                      setUserMenuOpen(false);
+                    }}
+                    className="w-full flex items-center gap-2 px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 font-semibold transition-colors"
+                  >
+                    {resolvedTheme === 'dark' ? (
+                      <>
+                        <Sun className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Mudar para tema claro</span>
+                      </>
+                    ) : (
+                      <>
+                        <Moon className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>Mudar para tema escuro</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
                       setUserMenuOpen(false);
                       setOwnNewPass('');
                       setOwnConfirmPass('');
@@ -800,6 +824,35 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
 
             {/* Install Desktop/Mobile App (PWA) for Windows Taskbar Red Badge */}
             <PWAInstallButton compact />
+
+            {/* Light / Dark Theme Quick Toggle */}
+            <button
+              type="button"
+              onClick={toggleTheme}
+              className="h-9 px-2.5 sm:px-3 rounded-full border border-slate-200 bg-white hover:bg-slate-50 flex items-center justify-center gap-1.5 shadow-2xs text-slate-700 text-xs font-semibold transition-colors cursor-pointer"
+              aria-label={
+                resolvedTheme === 'dark'
+                  ? 'Alternar para tema claro'
+                  : 'Alternar para tema escuro'
+              }
+              title={
+                resolvedTheme === 'dark'
+                  ? 'Alternar para tema claro'
+                  : 'Alternar para tema escuro'
+              }
+            >
+              {resolvedTheme === 'dark' ? (
+                <>
+                  <Sun className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span className="hidden xl:inline">Claro</span>
+                </>
+              ) : (
+                <>
+                  <Moon className="w-4 h-4 text-slate-600 shrink-0" />
+                  <span className="hidden xl:inline">Escuro</span>
+                </>
+              )}
+            </button>
 
             {/* Notification Bell + Dropdown */}
             <div className="relative" ref={notifRef}>

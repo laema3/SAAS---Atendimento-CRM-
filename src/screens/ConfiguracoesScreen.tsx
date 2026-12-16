@@ -13,6 +13,7 @@ import {
   HardDriveDownload,
   LayoutGrid,
   Mail,
+  Monitor,
   Moon,
   Pencil,
   Plus,
@@ -28,6 +29,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
+import { ThemeMode, useTheme } from '../context/ThemeContext';
 import {
   ALL_MENU_SECTIONS,
   BusinessHoursConfig,
@@ -92,6 +94,7 @@ interface ServerStorageDiagnostics {
 }
 
 export const ConfiguracoesScreen: React.FC = () => {
+  const { themeMode, setThemeMode } = useTheme();
   const {
     activeCompany,
     activeUser,
@@ -1338,7 +1341,163 @@ export const ConfiguracoesScreen: React.FC = () => {
 
           {/* 1. Dados da empresa */}
           {tab === 'empresa' && (
-            <form onSubmit={handleSaveCompany} className="space-y-4 max-w-xl">
+            <div className="space-y-6 max-w-2xl">
+              {/* Aparência do sistema (Tema Claro / Escuro / Automático) */}
+              <div className="p-4 sm:p-5 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-3.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                  <div>
+                    <h3 className="font-display font-bold text-base text-slate-900">
+                      Aparência do sistema
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Escolha se prefere usar o painel no tema claro, escuro ou seguindo o padrão do seu aparelho. Salvo neste navegador.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {(
+                    [
+                      {
+                        id: 'light' as ThemeMode,
+                        label: 'Tema Claro',
+                        desc: 'Fundo branco clássico',
+                        icon: Sun,
+                      },
+                      {
+                        id: 'dark' as ThemeMode,
+                        label: 'Tema Escuro',
+                        desc: 'Confortável à noite',
+                        icon: Moon,
+                      },
+                      {
+                        id: 'system' as ThemeMode,
+                        label: 'Automático',
+                        desc: 'Segue o dispositivo',
+                        icon: Monitor,
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const Icon = opt.icon;
+                    const active = themeMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setThemeMode(opt.id);
+                          showToast(
+                            opt.id === 'dark'
+                              ? 'Tema escuro ativado.'
+                              : opt.id === 'light'
+                              ? 'Tema claro ativado.'
+                              : 'Tema automático ativado (seguindo o sistema).'
+                          );
+                        }}
+                        className={`group text-left p-3 rounded-xl border transition-all cursor-pointer ${
+                          active
+                            ? 'border-[#6D28D9] ring-2 ring-[#6D28D9]/20 bg-white shadow-xs'
+                            : 'border-slate-200 bg-white hover:border-slate-300'
+                        }`}
+                      >
+                        {/* Mini visual preview */}
+                        {opt.id === 'light' && (
+                          <div className="theme-preview-light h-14 rounded-lg border border-slate-200 bg-[#F4F6F8] p-2 mb-2.5 flex gap-1.5 overflow-hidden">
+                            <div className="w-5 rounded bg-white border border-slate-200 flex flex-col gap-1 p-1">
+                              <span className="h-1.5 rounded bg-[#22C55E]" />
+                              <span className="h-1 rounded bg-slate-200" />
+                              <span className="h-1 rounded bg-slate-200" />
+                            </div>
+                            <div className="flex-1 flex flex-col gap-1.5">
+                              <div className="h-2 rounded-full bg-[#22C55E]" />
+                              <div className="flex-1 rounded bg-white border border-slate-200 p-1.5 space-y-1">
+                                <div className="h-1.5 w-2/3 rounded bg-slate-300" />
+                                <div className="h-1 w-1/2 rounded bg-slate-200" />
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                        {opt.id === 'dark' && (
+                          <div
+                            className="h-14 rounded-lg border p-2 mb-2.5 flex gap-1.5 overflow-hidden"
+                            style={{ backgroundColor: '#0B1120', borderColor: '#243044' }}
+                          >
+                            <div
+                              className="w-5 rounded border flex flex-col gap-1 p-1"
+                              style={{ backgroundColor: '#111827', borderColor: '#243044' }}
+                            >
+                              <span className="h-1.5 rounded" style={{ backgroundColor: '#005C4B' }} />
+                              <span className="h-1 rounded" style={{ backgroundColor: '#334155' }} />
+                              <span className="h-1 rounded" style={{ backgroundColor: '#334155' }} />
+                            </div>
+                            <div className="flex-1 flex flex-col gap-1.5">
+                              <div className="h-2 rounded-full" style={{ backgroundColor: '#22C55E' }} />
+                              <div
+                                className="flex-1 rounded border p-1.5 space-y-1"
+                                style={{ backgroundColor: '#111827', borderColor: '#243044' }}
+                              >
+                                <div className="h-1.5 w-2/3 rounded" style={{ backgroundColor: '#94A3B8' }} />
+                                <div className="h-1 w-1/2 rounded" style={{ backgroundColor: '#475569' }} />
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                        {opt.id === 'system' && (
+                          <div className="h-14 rounded-lg border border-slate-300 overflow-hidden mb-2.5 flex">
+                            <div className="theme-preview-light w-1/2 bg-[#F4F6F8] p-2 flex flex-col gap-1.5">
+                              <div className="h-1.5 rounded-full bg-[#22C55E]" />
+                              <div className="flex-1 rounded bg-white border border-slate-200 p-1 space-y-1">
+                                <div className="h-1 w-4/5 rounded bg-slate-300" />
+                                <div className="h-1 w-3/5 rounded bg-slate-200" />
+                              </div>
+                            </div>
+                            <div
+                              className="w-1/2 p-2 flex flex-col gap-1.5"
+                              style={{ backgroundColor: '#0B1120' }}
+                            >
+                              <div className="h-1.5 rounded-full" style={{ backgroundColor: '#22C55E' }} />
+                              <div
+                                className="flex-1 rounded border p-1 space-y-1"
+                                style={{ backgroundColor: '#111827', borderColor: '#243044' }}
+                              >
+                                <div className="h-1 w-4/5 rounded" style={{ backgroundColor: '#94A3B8' }} />
+                                <div className="h-1 w-3/5 rounded" style={{ backgroundColor: '#475569' }} />
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <Icon
+                              className={`w-4 h-4 shrink-0 ${
+                                active
+                                  ? 'text-[#6D28D9]'
+                                  : opt.id === 'light'
+                                  ? 'text-amber-500'
+                                  : opt.id === 'dark'
+                                  ? 'text-indigo-500'
+                                  : 'text-slate-500'
+                              }`}
+                            />
+                            <span className="text-xs font-bold text-slate-900 truncate">
+                              {opt.label}
+                            </span>
+                          </div>
+                          {active && (
+                            <CheckCircle2 className="w-4 h-4 text-[#6D28D9] shrink-0" />
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          {opt.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <form onSubmit={handleSaveCompany} className="space-y-4 max-w-xl">
               <h3 className="font-display font-bold text-base text-slate-900">
                 Dados cadastrais e nicho de atuação
               </h3>
@@ -1487,6 +1646,7 @@ export const ConfiguracoesScreen: React.FC = () => {
                 </div>
               )}
             </form>
+            </div>
           )}
 
           {/* 1.5 Horários de atendimento e mensagem fora de horário */}
