@@ -182,8 +182,14 @@ export async function applyAppUpdate(): Promise<void> {
     if (swUpdateFn) {
       await Promise.race([
         swUpdateFn(true),
-        new Promise((resolve) => window.setTimeout(resolve, 1200)),
+        new Promise((resolve) => window.setTimeout(resolve, 1000)),
       ]);
+    }
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(
+        regs.map((r) => (r.waiting ? r.unregister().catch(() => false) : Promise.resolve(false)))
+      );
     }
   } catch {
     // ignore SW skipWaiting failure and perform hard reload

@@ -492,16 +492,21 @@ html.dark .divide-slate-200 > :not([hidden]) ~ :not([hidden]) {
 
 /* Soft tinted surfaces & badges adapted to dark mode (full opacity coverage) */
 html.dark .bg-purple-50,
+html.dark .bg-purple-50\/95,
+html.dark .bg-purple-50\/90,
 html.dark .bg-purple-50\/80,
 html.dark .bg-purple-50\/70,
 html.dark .bg-purple-50\/60,
 html.dark .bg-purple-50\/50,
 html.dark .bg-purple-50\/40,
 html.dark .bg-violet-50,
+html.dark .bg-violet-50\/90,
 html.dark .bg-violet-50\/80,
 html.dark .bg-violet-50\/70,
 html.dark .bg-violet-50\/60,
-html.dark .bg-indigo-50 {
+html.dark .bg-indigo-50,
+html.dark .bg-indigo-50\/80,
+html.dark .bg-indigo-50\/70 {
   background-color: rgba(109, 40, 217, 0.18) !important;
 }
 html.dark .bg-purple-100,
@@ -524,6 +529,7 @@ html.dark .text-purple-800\/90,
 html.dark .text-purple-700,
 html.dark .text-purple-700\/70,
 html.dark .text-purple-600,
+html.dark .text-violet-950,
 html.dark .text-violet-900,
 html.dark .text-violet-800,
 html.dark .text-violet-700,
@@ -536,13 +542,18 @@ html.dark .text-indigo-600 {
 }
 
 html.dark .bg-emerald-50,
+html.dark .bg-emerald-50\/95,
 html.dark .bg-emerald-50\/90,
+html.dark .bg-emerald-50\/80,
 html.dark .bg-emerald-50\/70,
+html.dark .bg-emerald-50\/60,
 html.dark .bg-emerald-50\/50,
 html.dark .bg-emerald-50\/40,
 html.dark .bg-emerald-50\/30,
 html.dark .bg-green-50,
-html.dark .bg-teal-50 {
+html.dark .bg-green-50\/80,
+html.dark .bg-teal-50,
+html.dark .bg-teal-50\/80 {
   background-color: rgba(16, 185, 129, 0.16) !important;
 }
 html.dark .bg-emerald-100,
@@ -572,8 +583,11 @@ html.dark .text-teal-600 {
 html.dark .bg-amber-50,
 html.dark .bg-amber-50\/95,
 html.dark .bg-amber-50\/90,
+html.dark .bg-amber-50\/80,
 html.dark .bg-amber-50\/70,
-html.dark .bg-yellow-50 {
+html.dark .bg-amber-50\/60,
+html.dark .bg-yellow-50,
+html.dark .bg-yellow-50\/80 {
   background-color: rgba(245, 158, 11, 0.16) !important;
 }
 html.dark .bg-amber-100,
@@ -597,10 +611,15 @@ html.dark .text-orange-700 {
 }
 
 html.dark .bg-sky-50,
+html.dark .bg-sky-50\/90,
+html.dark .bg-sky-50\/80,
 html.dark .bg-sky-50\/70,
 html.dark .bg-sky-50\/60,
 html.dark .bg-sky-50\/25,
 html.dark .bg-blue-50,
+html.dark .bg-blue-50\/90,
+html.dark .bg-blue-50\/80,
+html.dark .bg-blue-50\/70,
 html.dark .bg-blue-50\/40,
 html.dark .bg-cyan-50 {
   background-color: rgba(14, 165, 233, 0.16) !important;

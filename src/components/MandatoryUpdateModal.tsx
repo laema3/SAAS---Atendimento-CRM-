@@ -92,7 +92,7 @@ export const MandatoryUpdateModal: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-start gap-2 rounded-xl bg-emerald-50/80 border border-emerald-200 px-3.5 py-2.5 text-[11px] text-emerald-900">
+          <div className="flex items-start gap-2.5 rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-900 font-medium leading-relaxed">
             <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
             <span>
               A atualização leva apenas alguns segundos e mantém todas as suas
