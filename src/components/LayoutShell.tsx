@@ -58,7 +58,6 @@ import { APP_RELEASE_DATE, APP_VERSION } from '../version';
 import {
   applyAppUpdate,
   checkForAppUpdate,
-  dismissUpdateBanner,
   useAppUpdateStatus,
 } from '../utils/appUpdate';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -1513,53 +1512,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
           </div>
         </header>
 
-        {/* System Update Banner (appears automatically whenever a new deploy/version is available) */}
-        {appUpdate.updateAvailable && !appUpdate.dismissedBanner && (
-          <div
-            role="status"
-            className="mx-2.5 sm:mx-5 lg:mx-6 mt-2.5 lg:mt-1 rounded-2xl border border-purple-300 bg-gradient-to-r from-[#6D28D9] to-[#4F46E5] px-3.5 sm:px-4 py-2.5 sm:py-3 text-white shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-          >
-            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
-                <Sparkles className="w-4 h-4 text-amber-300" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs sm:text-sm font-bold leading-snug">
-                  Nova atualização disponível
-                  {appUpdate.remoteVersion ? ` (v${appUpdate.remoteVersion}` : ''}
-                  {appUpdate.remoteVersion && appUpdate.remoteReleaseDate
-                    ? ` · ${appUpdate.remoteReleaseDate})`
-                    : appUpdate.remoteVersion
-                    ? ')'
-                    : ''}
-                </div>
-                <p className="text-[11px] sm:text-xs text-purple-100 leading-snug">
-                  Clique no botão ao lado para atualizar o sistema sem perder seus dados nem suas conversas.
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
-              <button
-                type="button"
-                disabled={appUpdate.isUpdating}
-                onClick={() => void applyAppUpdate()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white text-[#5B21B6] hover:bg-purple-50 disabled:opacity-70 text-xs font-bold shadow-xs transition-colors cursor-pointer"
-              >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 ${appUpdate.isUpdating ? 'animate-spin' : ''}`}
-                />
-                {appUpdate.isUpdating ? 'Atualizando...' : 'Atualizar agora'}
-              </button>
-              <button
-                type="button"
-                onClick={dismissUpdateBanner}
-                className="px-2.5 py-2 rounded-xl text-xs font-medium text-purple-100 hover:bg-white/15 transition-colors cursor-pointer"
-              >
-                Depois
-              </button>
-            </div>
-          </div>
-        )}
+        {/* Mandatory update enforcement is handled globally by MandatoryUpdateModal */}
 
         {/* Desktop Section Heading */}
         <div className="hidden lg:block px-6 pt-1 pb-3">

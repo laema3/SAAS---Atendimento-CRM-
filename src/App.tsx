@@ -1,6 +1,7 @@
 import React from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LayoutShell } from './components/LayoutShell';
+import { MandatoryUpdateModal } from './components/MandatoryUpdateModal';
 import { CrmProvider, useCrm } from './context/CrmContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { AgendamentosScreen } from './screens/AgendamentosScreen';
@@ -133,23 +134,34 @@ const MainApp: React.FC = () => {
   if (!isAuthenticated) {
     if (showLogin) {
       return (
-        <LoginScreen
-          onBackToHome={() => {
-            try {
-              sessionStorage.removeItem('laema_post_logout_login');
-            } catch {}
-            setShowLogin(false);
-          }}
-        />
+        <>
+          <LoginScreen
+            onBackToHome={() => {
+              try {
+                sessionStorage.removeItem('laema_post_logout_login');
+              } catch {}
+              setShowLogin(false);
+            }}
+          />
+          <MandatoryUpdateModal />
+        </>
       );
     }
-    return <LandingPageScreen onOpenLogin={() => setShowLogin(true)} />;
+    return (
+      <>
+        <LandingPageScreen onOpenLogin={() => setShowLogin(true)} />
+        <MandatoryUpdateModal />
+      </>
+    );
   }
 
   return (
-    <LayoutShell>
-      <ActiveScreenRouter />
-    </LayoutShell>
+    <>
+      <LayoutShell>
+        <ActiveScreenRouter />
+      </LayoutShell>
+      <MandatoryUpdateModal />
+    </>
   );
 };
 

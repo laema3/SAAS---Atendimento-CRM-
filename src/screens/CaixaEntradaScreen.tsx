@@ -3371,6 +3371,7 @@ export const CaixaEntradaScreen: React.FC = () => {
   const [bulkSelectMode, setBulkSelectMode] = useState(false);
   const [bulkSelectedIds, setBulkSelectedIds] = useState<string[]>([]);
   const [bulkClosing, setBulkClosing] = useState(false);
+  const [bulkConfirmModalOpen, setBulkConfirmModalOpen] = useState(false);
 
   const selectableOpenConversations = useMemo(
     () =>
@@ -3429,6 +3430,7 @@ export const CaixaEntradaScreen: React.FC = () => {
     if (filterTab === 'fechadas') {
       setBulkSelectMode(false);
       setBulkSelectedIds([]);
+      setBulkConfirmModalOpen(false);
     }
   }, [filterTab]);
 
@@ -3611,6 +3613,7 @@ export const CaixaEntradaScreen: React.FC = () => {
     }
 
     const totalClosed = Math.max(locallyClosedCount, payloadItems.length);
+    setBulkConfirmModalOpen(false);
     setBulkSelectedIds([]);
     setBulkSelectMode(false);
     logAudit(
@@ -3875,7 +3878,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                 <button
                   type="button"
                   disabled={bulkSelectedIds.length === 0 || bulkClosing}
-                  onClick={() => void handleBulkFinalizeSelected()}
+                  onClick={() => setBulkConfirmModalOpen(true)}
                   className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 disabled:cursor-not-allowed text-white text-[11px] font-bold shadow-2xs transition-colors cursor-pointer"
                 >
                   {bulkClosing ? (
@@ -6874,6 +6877,121 @@ export const CaixaEntradaScreen: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Modal: Confirmação de Finalização em Lote (Sem Motivo) */}
+      {bulkConfirmModalOpen && bulkSelectedIds.length > 0 && (() => {
+        const selectedPreview = activeCompany.conversations
+          .filter((c) => bulkSelectedSet.has(c.id) && c.status !== 'finalizada')
+          .map((c) => {
+            const ct = resolveContact(c.contactId);
+            const summary = getConversationCardSummary(c, ct.createdAt);
+            return {
+              id: c.id,
+              name: ct.name,
+              time: summary.displayTime,
+            };
+          });
+        const shownPreview = selectedPreview.slice(0, 5);
+        const remainingCount = Math.max(0, selectedPreview.length - shownPreview.length);
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md p-5 sm:p-6 space-y-4 animate-in fade-in zoom-in-95 duration-150">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-xl bg-purple-100 text-[#6D28D9] flex items-center justify-center shrink-0">
+                    <CheckSquare className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-display font-bold text-base text-slate-900">
+                      Confirmar finalização em lote
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Encerramento silencioso sem motivo
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={bulkClosing}
+                  onClick={() => setBulkConfirmModalOpen(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-2.5">
+                <p className="text-sm text-slate-700 leading-relaxed">
+                  Deseja realmente finalizar{' '}
+                  <strong className="text-slate-900">
+                    {selectedPreview.length}{' '}
+                    {selectedPreview.length === 1
+                      ? 'conversa selecionada'
+                      : 'conversas selecionadas'}
+                  </strong>{' '}
+                  sem informar motivo?
+                </p>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Elas serão movidas imediatamente para a aba <strong>FECHADAS</strong> e nenhuma mensagem de encerramento será enviada aos clientes.
+                </p>
+
+                {shownPreview.length > 0 && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-2.5 space-y-1.5 max-h-40 overflow-y-auto">
+                    {shownPreview.map((item) => (
+                      <div
+                        key={item.id}
+                        className="flex items-center justify-between gap-2 text-xs"
+                      >
+                        <span className="font-semibold text-slate-800 truncate">
+                          {item.name}
+                        </span>
+                        <span className="text-[10px] text-slate-500 tabular-nums shrink-0">
+                          {item.time}
+                        </span>
+                      </div>
+                    ))}
+                    {remainingCount > 0 && (
+                      <div className="text-[11px] font-semibold text-[#6D28D9] pt-1 border-t border-slate-200/80">
+                        + {remainingCount}{' '}
+                        {remainingCount === 1
+                          ? 'outra conversa selecionada'
+                          : 'outras conversas selecionadas'}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  disabled={bulkClosing}
+                  onClick={() => setBulkConfirmModalOpen(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkClosing}
+                  onClick={() => void handleBulkFinalizeSelected()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 text-white text-xs font-bold shadow-xs cursor-pointer"
+                >
+                  {bulkClosing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  {bulkClosing
+                    ? 'Finalizando...'
+                    : `Sim, finalizar ${selectedPreview.length}`}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };
