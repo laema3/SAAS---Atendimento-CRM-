@@ -21,13 +21,14 @@ import {
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
 import { CompanyNiche } from '../types/crm';
+import { SegmentPicker } from '../components/SegmentPicker';
 
 interface LandingPageScreenProps {
   onOpenLogin: () => void;
 }
 
 export const LandingPageScreen: React.FC<LandingPageScreenProps> = ({ onOpenLogin }) => {
-  const { saveSaasCompany, showToast } = useCrm();
+  const { saveSaasCompany, showToast, saasSegments, refreshSaasSegments } = useCrm();
 
   const [registerModalOpen, setRegisterModalOpen] = useState(false);
   const [successRegistered, setSuccessRegistered] = useState(false);
@@ -40,7 +41,16 @@ export const LandingPageScreen: React.FC<LandingPageScreenProps> = ({ onOpenLogi
   const [masterName, setMasterName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [niche, setNiche] = useState<CompanyNiche>('outro');
+  const [niche, setNiche] = useState<string>('');
+
+  const selectedSegment = saasSegments.find((s) => s.id === niche) || null;
+
+  const openRegisterModal = () => {
+    setSuccessRegistered(false);
+    setErrorMsg(null);
+    setRegisterModalOpen(true);
+    void refreshSaasSegments();
+  };
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -48,6 +58,11 @@ export const LandingPageScreen: React.FC<LandingPageScreenProps> = ({ onOpenLogi
 
     if (!companyName.trim() || !email.trim() || !password || !masterName.trim()) {
       setErrorMsg('Por favor, preencha todos os campos obrigatórios.');
+      return;
+    }
+
+    if (!niche) {
+      setErrorMsg('Por favor, selecione a categoria / segmento da sua empresa.');
       return;
     }
 
@@ -64,7 +79,14 @@ export const LandingPageScreen: React.FC<LandingPageScreenProps> = ({ onOpenLogi
         id: sanitizedId,
         name: companyName.trim(),
         cnpj: cnpj.trim() || '00.000.000/0001-00',
-        niche,
+        niche: niche as CompanyNiche,
+        hasScheduling: selectedSegment ? Boolean(selectedSegment.hasScheduling) : undefined,
+        enabledFeatures: selectedSegment
+          ? {
+              scheduling: Boolean(selectedSegment.hasScheduling),
+              whatsappOrders: Boolean(selectedSegment.hasWhatsappOrders),
+            }
+          : undefined,
         status: 'bloqueado', // Pending master approval / confirmation
         plan: 'profissional',
         monthlyPrice: 199,
@@ -128,10 +150,7 @@ export const LandingPageScreen: React.FC<LandingPageScreenProps> = ({ onOpenLogi
           </button>
           <button
             type="button"
-            onClick={() => {
-              setSuccessRegistered(false);
-              setRegisterModalOpen(true);
-            }}
+            onClick={openRegisterModal}
             className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs sm:text-sm font-semibold shadow-lg shadow-purple-900/30 transition-all transform active:scale-95"
           >
             Teste Grátis 7 Dias
@@ -141,7 +160,7 @@ export const LandingPageScreen: React.FC<LandingPageScreenProps> = ({ onOpenLogi
 
       {/* Hero Section */}
       <section className="relative px-4 lg:px-12 pt-20 pb-24 max-w-7xl mx-auto text-center space-y-8">
-        <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-purple-500/10 border border-purple-500/30 text-purple-300 text-xs font-semibold animate-pulse">
+        <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-purple-500/10 border border-purple-500/30 text-purple-300 text-xs font-semibold">
           <Sparkles className="w-3.5 h-3.5" />
           <span>A plataforma definitiva de atendimento para WhatsApp & Omnichannel</span>
         </div>
@@ -157,10 +176,7 @@ export const LandingPageScreen: React.FC<LandingPageScreenProps> = ({ onOpenLogi
         <div className="flex flex-col sm:flex-row items-center justify-center gap-4 pt-4">
           <button
             type="button"
-            onClick={() => {
-              setSuccessRegistered(false);
-              setRegisterModalOpen(true);
-            }}
+            onClick={openRegisterModal}
             className="w-full sm:w-auto px-8 py-4 rounded-2xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-bold text-base shadow-xl shadow-purple-900/40 flex items-center justify-center gap-3 transition-all transform hover:-translate-y-0.5"
           >
             <span>Começar 7 Dias Grátis</span>
@@ -317,19 +333,20 @@ export const LandingPageScreen: React.FC<LandingPageScreenProps> = ({ onOpenLogi
 
       {/* Registration Modal (7 Days Free Trial) */}
       {registerModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm">
-          <div className="relative w-full max-w-lg bg-slate-900 border border-slate-800 rounded-[24px] shadow-2xl p-6 sm:p-8 space-y-6">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-sm">
+          <div className="relative w-full max-w-lg max-h-[92dvh] overflow-y-auto bg-slate-900 border border-slate-800 rounded-[24px] shadow-2xl p-5 sm:p-8 space-y-5">
             <button
               type="button"
               onClick={() => setRegisterModalOpen(false)}
-              className="absolute top-5 right-5 text-slate-400 hover:text-white p-1 rounded-lg bg-slate-800/50"
+              className="absolute top-4 right-4 text-slate-400 hover:text-white p-1.5 rounded-lg bg-slate-800/50 cursor-pointer"
+              aria-label="Fechar cadastro"
             >
               <X className="w-5 h-5" />
             </button>
 
             {!successRegistered ? (
               <form onSubmit={(e) => void handleRegister(e)} className="space-y-4">
-                <div className="space-y-1">
+                <div className="space-y-1 pr-8">
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-purple-500/10 text-purple-300 text-[11px] font-bold border border-purple-500/20">
                     <Zap className="w-3.5 h-3.5" />
                     TESTE GRATUITO DE 7 DIAS
@@ -338,7 +355,7 @@ export const LandingPageScreen: React.FC<LandingPageScreenProps> = ({ onOpenLogi
                     Cadastre sua empresa
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Preencha os dados abaixo. Sua conta receberá 7 dias gratuitos e aguardará a confirmação do operador Master para liberar o acesso.
+                    Preencha os dados abaixo e escolha sua categoria/segmento. Sua conta receberá 7 dias gratuitos já vinculada ao seu ramo de atuação.
                   </p>
                 </div>
 
@@ -360,6 +377,39 @@ export const LandingPageScreen: React.FC<LandingPageScreenProps> = ({ onOpenLogi
                     placeholder="Ex.: Auto Escola Guimarães"
                     className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
                   />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">
+                    Categoria / Segmento da Empresa *
+                  </label>
+                  <SegmentPicker
+                    variant="dark"
+                    segments={saasSegments}
+                    value={niche}
+                    onChange={(id) => {
+                      setNiche(id);
+                      if (errorMsg) setErrorMsg(null);
+                    }}
+                    placeholder="Selecione a categoria / segmento do seu negócio..."
+                  />
+                  {selectedSegment ? (
+                    <p className="mt-1.5 text-[11px] text-emerald-400 leading-snug">
+                      Sua conta será vinculada automaticamente à categoria{' '}
+                      <strong className="text-emerald-300">{selectedSegment.label}</strong>
+                      {selectedSegment.hasScheduling && selectedSegment.hasWhatsappOrders
+                        ? ' (com Agendamento e Pedidos WhatsApp).'
+                        : selectedSegment.hasScheduling
+                        ? ' (com sistema de Agendamento incluso).'
+                        : selectedSegment.hasWhatsappOrders
+                        ? ' (com módulo de Pedidos WhatsApp incluso).'
+                        : '.'}
+                    </p>
+                  ) : (
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      Escolha seu segmento para configurar automaticamente o sistema para o seu negócio.
+                    </p>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -421,7 +471,7 @@ export const LandingPageScreen: React.FC<LandingPageScreenProps> = ({ onOpenLogi
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="w-full py-3 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-bold text-sm shadow-lg shadow-purple-900/40 transition-all flex items-center justify-center gap-2"
+                  className="w-full py-3 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-bold text-sm shadow-lg shadow-purple-900/40 transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
                 >
                   {submitting ? 'Cadastrando...' : 'Concluir Cadastro (7 Dias Grátis)'}
                 </button>
@@ -436,7 +486,14 @@ export const LandingPageScreen: React.FC<LandingPageScreenProps> = ({ onOpenLogi
                     Cadastro Realizado com Sucesso!
                   </h3>
                   <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                    Sua empresa recebeu <strong className="text-emerald-400">7 dias gratuitos</strong> de teste. O acesso está aguardando a confirmação/aprovação do administrador Master. Assim que aprovado, você poderá entrar no sistema!
+                    Sua empresa recebeu <strong className="text-emerald-400">7 dias gratuitos</strong> de teste
+                    {selectedSegment ? (
+                      <>
+                        {' '}e já foi vinculada à categoria{' '}
+                        <strong className="text-purple-300">{selectedSegment.label}</strong>
+                      </>
+                    ) : null}
+                    . O acesso está aguardando a confirmação/aprovação do administrador Master. Assim que aprovado, você poderá entrar no sistema!
                   </p>
                 </div>
                 <button
@@ -445,7 +502,7 @@ export const LandingPageScreen: React.FC<LandingPageScreenProps> = ({ onOpenLogi
                     setRegisterModalOpen(false);
                     onOpenLogin();
                   }}
-                  className="px-6 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-semibold text-sm transition-colors"
+                  className="px-6 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-semibold text-sm transition-colors cursor-pointer"
                 >
                   Ir para a Tela de Login
                 </button>

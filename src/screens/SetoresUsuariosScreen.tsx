@@ -140,6 +140,22 @@ export const SetoresUsuariosScreen: React.FC = () => {
   };
 
   useEffect(() => {
+    const handleOpenInternal = (e: Event) => {
+      const custom = e as CustomEvent<{ partnerId?: string }>;
+      const targetPartner =
+        custom.detail?.partnerId || unreadByPartnerId.latestUnreadPartner || 'all';
+      setScreenTab('monitor_chat');
+      if (targetPartner) {
+        setInternalRecipientId(targetPartner);
+      }
+    };
+    window.addEventListener('laema:open-internal-chat', handleOpenInternal);
+    return () => {
+      window.removeEventListener('laema:open-internal-chat', handleOpenInternal);
+    };
+  }, [unreadByPartnerId.latestUnreadPartner]);
+
+  useEffect(() => {
     if (screenTab === 'monitor_chat') {
       markInternalMessagesAsRead(internalRecipientId);
     }

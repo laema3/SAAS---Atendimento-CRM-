@@ -952,7 +952,8 @@ export const AgendamentosScreen: React.FC = () => {
         </div>
 
         {/* 7-Day Strip */}
-        <div className="grid grid-cols-7 gap-2 pt-1">
+        <div className="overflow-x-auto pb-1 -mx-1 px-1">
+        <div className="grid grid-cols-7 gap-2 pt-1 min-w-[540px] sm:min-w-0">
           {weekDaysStrip.map((d) => {
             const isSelected = d.iso === selectedDate;
             const isToday = d.iso === getTodayIso();
@@ -1000,6 +1001,7 @@ export const AgendamentosScreen: React.FC = () => {
               </button>
             );
           })}
+        </div>
         </div>
       </div>
 

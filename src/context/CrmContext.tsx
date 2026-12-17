@@ -1497,7 +1497,17 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(initial.isAuthenticated);
   const [isSuperAdmin, setIsSuperAdmin] = useState<boolean>(initial.isSuperAdmin);
-  const [saasCompanies, setSaasCompanies] = useState<SaasCompanySummary[]>([]);
+  const [saasCompanies, setSaasCompanies] = useState<SaasCompanySummary[]>(() => {
+    if (!initial.isSuperAdmin) return [];
+    try {
+      const raw = localStorage.getItem('laema_saas_companies_cache_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed as SaasCompanySummary[];
+      }
+    } catch {}
+    return [];
+  });
   const [saasSegments, setSaasSegments] = useState<SaasSegmentItem[]>(DEFAULT_SAAS_SEGMENTS);
   const [homeSession, setHomeSession] = useState<HomeModuleSession | null>(initial.homeSession);
   const [unlockedProtectedSections, setUnlockedProtectedSections] = useState<SectionId[]>([]);
@@ -1548,6 +1558,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         tokenOverride !== undefined ? tokenOverride : saasAdminTokenRef.current;
       if (!token) {
         setSaasCompanies([]);
+        try {
+          localStorage.removeItem('laema_saas_companies_cache_v1');
+        } catch {}
         return;
       }
       try {
@@ -1559,7 +1572,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           },
         });
         if (!res.ok) {
-          setSaasCompanies([]);
+          if (res.status === 401 || res.status === 403) {
+            setSaasCompanies([]);
+            try {
+              localStorage.removeItem('laema_saas_companies_cache_v1');
+            } catch {}
+          }
           return;
         }
         const data = (await res.json()) as {
@@ -1568,9 +1586,15 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
         if (Array.isArray(data.companies)) {
           setSaasCompanies(data.companies);
+          try {
+            localStorage.setItem(
+              'laema_saas_companies_cache_v1',
+              JSON.stringify(data.companies)
+            );
+          } catch {}
         }
       } catch {
-        // Ignore transient fetch error
+        // Ignore transient fetch error (keep cached company list available)
       }
     },
     []
@@ -1608,10 +1632,21 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   ]);
 
   const switchActiveCompanyById = async (targetCompanyId: string): Promise<boolean> => {
-    if (!isSuperAdmin || !saasAdminTokenRef.current) {
+    const isLaemaMasterSession = Boolean(
+      isSuperAdmin ||
+        (homeSession?.homeCompanyId === 'laema' && homeSession?.role === 'master')
+    );
+    if (!isLaemaMasterSession) {
       return false;
     }
     const cleanId = (targetCompanyId || 'laema').trim();
+    if (!saasAdminTokenRef.current && cleanId !== 'laema') {
+      showToast(
+        'Sessão de administrador expirada. Faça login novamente na LAEMA para alternar entre empresas.',
+        'warning'
+      );
+      return false;
+    }
     try {
       setActiveWhatsAppCompanyId(cleanId);
       const res = await fetch(
@@ -1629,7 +1664,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : {
               ...INITIAL_COMPANY,
               id: cleanId,
-              name: summary?.name || 'Empresa Cliente',
+              name: summary?.name || (cleanId === 'laema' ? 'LAEMA - Soluções Digitais' : 'Empresa Cliente'),
               cnpj: summary?.cnpj || '',
               niche: summary?.niche || 'outro',
               contacts: [],
@@ -1661,8 +1696,17 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             : loadCachedCompanyFromBrowser(cleanId)
         );
 
+      // When returning to LAEMA, restore the original LAEMA Master user from homeSession
       const masterUser =
-        nextComp.users.find((u) => u.role === 'master') || nextComp.users[0];
+        cleanId === 'laema' && homeSession?.homeCompanyId === 'laema'
+          ? nextComp.users.find(
+              (u) =>
+                u.id === homeSession.userId ||
+                u.email.toLowerCase() === (homeSession.email || '').toLowerCase()
+            ) ||
+            nextComp.users.find((u) => u.role === 'master') ||
+            nextComp.users[0]
+          : nextComp.users.find((u) => u.role === 'master') || nextComp.users[0];
 
       const nowTs = Number(data.updatedAt) || Date.now();
       lastRemoteUpdatedAtRef.current = nowTs;
@@ -1683,6 +1727,20 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (masterUser) {
         setActiveUserIdState(masterUser.id);
       }
+      // Reset active sector/module cleanly for the target company so filters from the previous company don't hide chats
+      if (masterUser?.role === 'master' && (nextComp.sectors?.length || 0) > 1) {
+        setActiveSectorId('todos');
+      } else {
+        setActiveSectorId(nextComp.sectors?.[0]?.id || '');
+      }
+      // If leaving LAEMA while on Painel Laema (admin), land cleanly on Painel
+      const nextSection: SectionId =
+        cleanId !== 'laema' && activeSection === 'redes_sociais'
+          ? 'painel'
+          : activeSection;
+      if (nextSection !== activeSection) {
+        setActiveSection(nextSection);
+      }
       setUnlockedProtectedSections([]);
       setSelectedConversationId(null);
       setNotifications([]);
@@ -1690,13 +1748,21 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         authenticated: true,
         companyId: nextComp.id,
         userId: nextActiveUserId,
-        activeSection,
-        isSuperAdmin,
+        activeSection: nextSection,
+        isSuperAdmin: true,
         saasAdminToken: saasAdminTokenRef.current,
         homeSession,
         savedAt: Date.now(),
       });
-      showToast(`Ambiente ativo: ${nextComp.name}`, 'info');
+      if (saasAdminTokenRef.current) {
+        void refreshSaasCompanies(saasAdminTokenRef.current);
+      }
+      showToast(
+        cleanId === 'laema'
+          ? `Voltou para a empresa principal: ${nextComp.name}`
+          : `Ambiente ativo: ${nextComp.name}`,
+        'success'
+      );
       return true;
     } catch {
       showToast('Não foi possível carregar o ambiente da empresa selecionada.', 'warning');
@@ -2191,6 +2257,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }).catch(() => {});
     }
     clearPersistedAuthSession();
+    try {
+      localStorage.removeItem('laema_saas_companies_cache_v1');
+    } catch {}
     setIsAuthenticated(false);
     setIsSuperAdmin(false);
     setSaasCompanies([]);
@@ -5513,6 +5582,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                         : absenceText;
                     autoReplySenderName = 'Atendimento automático (Fora de horário)';
                     autoReplyDedupeKey = `auto-ooh-${msg.id}`;
+                    waitingForHumanAgent = true;
                   }
                 } else if (
                   isAiAgentEnabled &&
@@ -6897,6 +6967,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     );
                     return {
                       ...c,
+                      unanswered: true,
                       lastMessage: absenceText,
                       lastMessageTime: timeStr,
                       messages: already ? c.messages : [...c.messages, autoMetaMsg],

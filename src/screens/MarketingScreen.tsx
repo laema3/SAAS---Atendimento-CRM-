@@ -1336,7 +1336,8 @@ export const MarketingScreen: React.FC = () => {
 
           {/* Calendar Grid View */}
           {postViewMode === 'calendario' ? (
-            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+              <div className="min-w-[600px]">
               <div className="grid grid-cols-7 border-b border-slate-200 bg-slate-50">
                 {WEEKDAYS.map((day) => (
                   <div
@@ -1405,6 +1406,7 @@ export const MarketingScreen: React.FC = () => {
                     </div>
                   );
                 })}
+              </div>
               </div>
             </div>
           ) : (

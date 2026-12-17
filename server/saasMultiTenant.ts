@@ -109,15 +109,65 @@ interface SuperAdminSessionEntry {
   expiresAt: number;
 }
 
-const SUPER_ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const SUPER_ADMIN_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_SUPER_ADMIN_SESSIONS = 500;
+const SAAS_TOKEN_PREFIX = 'laema_sa1.';
 
 const globalSaasAuthStore = globalThis as typeof globalThis & {
   __laemaSuperAdminSessions?: Map<string, SuperAdminSessionEntry>;
+  __laemaRevokedSuperAdminTokens?: Set<string>;
+  __laemaSuperAdminSecret?: string;
 };
 
 const superAdminSessions = (globalSaasAuthStore.__laemaSuperAdminSessions ??=
   new Map<string, SuperAdminSessionEntry>());
+const revokedSuperAdminTokens = (globalSaasAuthStore.__laemaRevokedSuperAdminTokens ??=
+  new Set<string>());
+
+function getSuperAdminSigningSecret(): string {
+  if (globalSaasAuthStore.__laemaSuperAdminSecret) {
+    return globalSaasAuthStore.__laemaSuperAdminSecret;
+  }
+  const envSecret = (
+    process.env.LAEMA_SAAS_ADMIN_SECRET ||
+    process.env.SESSION_SECRET ||
+    ''
+  ).trim();
+  if (envSecret.length >= 24) {
+    globalSaasAuthStore.__laemaSuperAdminSecret = envSecret;
+    return envSecret;
+  }
+  const keyDir = path.join(process.cwd(), '.baileys_data');
+  const keyFile = path.join(keyDir, 'saas_admin_signing.key');
+  try {
+    if (fs.existsSync(keyFile)) {
+      const existing = fs.readFileSync(keyFile, 'utf8').trim();
+      if (existing.length >= 32) {
+        globalSaasAuthStore.__laemaSuperAdminSecret = existing;
+        return existing;
+      }
+    }
+    fs.mkdirSync(keyDir, { recursive: true });
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(keyFile, generated, { mode: 0o600 });
+    globalSaasAuthStore.__laemaSuperAdminSecret = generated;
+    return generated;
+  } catch {
+    const fallback = crypto
+      .createHash('sha256')
+      .update(`laema-saas-fallback:${process.cwd()}`)
+      .digest('hex');
+    globalSaasAuthStore.__laemaSuperAdminSecret = fallback;
+    return fallback;
+  }
+}
+
+function signSuperAdminPayload(encodedPayload: string): string {
+  return crypto
+    .createHmac('sha256', getSuperAdminSigningSecret())
+    .update(encodedPayload)
+    .digest('hex');
+}
 
 function issueSuperAdminToken(userId: string, email: string): string {
   const now = Date.now();
@@ -129,11 +179,20 @@ function issueSuperAdminToken(userId: string, email: string): string {
     if (!oldest) break;
     superAdminSessions.delete(oldest);
   }
-  const token = crypto.randomBytes(32).toString('hex');
+  const expiresAt = now + SUPER_ADMIN_SESSION_TTL_MS;
+  const payloadObj = {
+    uid: userId,
+    em: email,
+    exp: expiresAt,
+    n: crypto.randomBytes(8).toString('hex'),
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const signature = signSuperAdminPayload(encodedPayload);
+  const token = `${SAAS_TOKEN_PREFIX}${encodedPayload}.${signature}`;
   superAdminSessions.set(token, {
     userId,
     email,
-    expiresAt: now + SUPER_ADMIN_SESSION_TTL_MS,
+    expiresAt,
   });
   return token;
 }
@@ -148,19 +207,63 @@ function extractBearerToken(req: Request): string | null {
 function verifySuperAdminSession(req: Request): SuperAdminSessionEntry | null {
   const token = extractBearerToken(req);
   if (!token) return null;
-  const entry = superAdminSessions.get(token);
-  if (!entry) return null;
-  if (entry.expiresAt <= Date.now()) {
-    superAdminSessions.delete(token);
+  if (revokedSuperAdminTokens.has(token)) return null;
+
+  const now = Date.now();
+  const cached = superAdminSessions.get(token);
+  if (cached) {
+    if (cached.expiresAt <= now) {
+      superAdminSessions.delete(token);
+      return null;
+    }
+    return cached;
+  }
+
+  // Stateless HMAC verification so LAEMA Master sessions survive server restarts/updates
+  if (!token.startsWith(SAAS_TOKEN_PREFIX)) return null;
+  const body = token.slice(SAAS_TOKEN_PREFIX.length);
+  const dotIdx = body.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const encodedPayload = body.slice(0, dotIdx);
+  const providedSig = body.slice(dotIdx + 1);
+  if (!encodedPayload || !providedSig) return null;
+
+  const expectedSig = signSuperAdminPayload(encodedPayload);
+  if (!safeTimingEqual(providedSig, expectedSig)) return null;
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encodedPayload, 'base64url').toString('utf8')
+    ) as { uid?: string; em?: string; exp?: number };
+    if (
+      typeof parsed?.uid !== 'string' ||
+      typeof parsed?.em !== 'string' ||
+      typeof parsed?.exp !== 'number' ||
+      parsed.exp <= now
+    ) {
+      return null;
+    }
+    const entry: SuperAdminSessionEntry = {
+      userId: parsed.uid,
+      email: parsed.em,
+      expiresAt: parsed.exp,
+    };
+    superAdminSessions.set(token, entry);
+    return entry;
+  } catch {
     return null;
   }
-  return entry;
 }
 
 function revokeSuperAdminSession(req: Request): void {
   const token = extractBearerToken(req);
   if (token) {
     superAdminSessions.delete(token);
+    revokedSuperAdminTokens.add(token);
+    if (revokedSuperAdminTokens.size > 1000) {
+      const oldest = revokedSuperAdminTokens.values().next().value;
+      if (oldest) revokedSuperAdminTokens.delete(oldest);
+    }
   }
 }
 
@@ -2654,8 +2757,8 @@ export function registerSaasRoutes(
             ? Boolean(currentSegments[segIdx].hasWhatsappOrders)
             : WHATSAPP_ORDERS_DEFAULT_NICHES.has(niche);
 
-        // If user answered "Sim" (or explicitly toggled hasScheduling) when registering the company, link this category automatically to scheduling!
-        if (typeof body?.hasScheduling === 'boolean' && segIdx >= 0) {
+        // If Master SaaS explicitly toggled hasScheduling when registering/editing the company, link this category automatically to scheduling!
+        if (session && typeof body?.hasScheduling === 'boolean' && segIdx >= 0) {
           if (currentSegments[segIdx].hasScheduling !== body.hasScheduling) {
             currentSegments[segIdx] = {
               ...currentSegments[segIdx],

@@ -116,7 +116,19 @@ const CHANNEL_BADGE_META: Record<
 
 type SlaPulseLevel = 'none' | 'green' | 'blue' | 'red';
 
-function isAutomatedAgentMsg(m: ChatMessage): boolean {
+function normalizeSlaCompareText(text: string): string {
+  return (text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isAutomatedAgentMsg(
+  m: ChatMessage,
+  outOfHoursMessage?: string
+): boolean {
   if (m.sender !== 'agent') return false;
   const id = m.id || '';
   if (
@@ -129,34 +141,72 @@ function isAutomatedAgentMsg(m: ChatMessage): boolean {
     return true;
   }
   const sn = (m.senderName || '').toLowerCase();
-  return (
+  if (
     sn.startsWith('atendimento automático') ||
     sn.startsWith('ausência automática') ||
-    sn.startsWith('agendamento automático')
-  );
+    sn.startsWith('agendamento automático') ||
+    sn.includes('fora de horário') ||
+    sn.includes('fora do horário') ||
+    sn.includes('chatbot')
+  ) {
+    return true;
+  }
+  const msgNorm = normalizeSlaCompareText(m.text || '');
+  if (msgNorm) {
+    if (
+      msgNorm.includes('fora do nosso horario') ||
+      msgNorm.includes('fora do hosso horario') ||
+      msgNorm.includes('fora do horario de expediente') ||
+      msgNorm.includes('fora do horario de atendimento')
+    ) {
+      return true;
+    }
+    if (outOfHoursMessage) {
+      const templateHead = normalizeSlaCompareText(
+        outOfHoursMessage.split('{')[0] || ''
+      ).slice(0, 48);
+      if (templateHead.length >= 18 && msgNorm.includes(templateHead)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function formatSlaWaitLabel(waitMinutes: number): string {
+  if (waitMinutes < 60) {
+    return `${waitMinutes} min sem atendimento`;
+  }
+  if (waitMinutes < 24 * 60) {
+    const hours = Math.floor(waitMinutes / 60);
+    const mins = waitMinutes % 60;
+    return mins > 0
+      ? `${hours}h ${mins}min sem atendimento`
+      : `${hours}h sem atendimento`;
+  }
+  const days = Math.floor(waitMinutes / (24 * 60));
+  const remHours = Math.floor((waitMinutes % (24 * 60)) / 60);
+  return remHours > 0
+    ? `${days}d ${remHours}h sem atendimento`
+    : `${days}d sem atendimento`;
 }
 
 function getConversationSlaAlert(
   conv: Conversation,
   contactCreatedAt: string | undefined,
-  nowMs: number
+  nowMs: number,
+  outOfHoursMessage?: string
 ): { level: SlaPulseLevel; waitMinutes: number } {
   if (conv.status === 'finalizada' || conv.aiTriageStatus === 'ativo') {
     return { level: 'none', waitMinutes: 0 };
   }
 
-  const nowDate = new Date(nowMs);
-  const startOfTodayMs = new Date(
-    nowDate.getFullYear(),
-    nowDate.getMonth(),
-    nowDate.getDate(),
-    0,
-    0,
-    0,
-    0
-  ).getTime();
+  const allMsgs = Array.isArray(conv.messages) ? conv.messages : [];
+  if (allMsgs.length === 0) {
+    return { level: 'none', waitMinutes: 0 };
+  }
 
-  const msgs = Array.isArray(conv.messages) ? conv.messages : [];
+  const msgs = sliceMessagesSinceLastClosure(allMsgs);
   if (msgs.length === 0) {
     return { level: 'none', waitMinutes: 0 };
   }
@@ -166,15 +216,12 @@ function getConversationSlaAlert(
       ? m.timestampMs
       : parseMessageTimestampMs(m.timestamp, m.id, contactCreatedAt);
 
-  // Regra válida apenas para conversas do dia
-  const latestMsgMs = getMsgMs(msgs[msgs.length - 1]);
-  if (!latestMsgMs || latestMsgMs < startOfTodayMs) {
-    return { level: 'none', waitMinutes: 0 };
-  }
-
   let lastHumanAgentIdx = -1;
   for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i].sender === 'agent' && !isAutomatedAgentMsg(msgs[i])) {
+    if (
+      msgs[i].sender === 'agent' &&
+      !isAutomatedAgentMsg(msgs[i], outOfHoursMessage)
+    ) {
       lastHumanAgentIdx = i;
       break;
     }
@@ -183,10 +230,11 @@ function getConversationSlaAlert(
   const tailAfterHuman = msgs.slice(lastHumanAgentIdx + 1);
   let waitStartMs = 0;
 
+  // Considera mensagens em aberto tanto do expediente quanto após o horário de expediente (inclusive virada de dia)
   for (const m of tailAfterHuman) {
     if (m.sender === 'client') {
       const ts = getMsgMs(m);
-      if (ts >= startOfTodayMs && ts <= nowMs + 60_000) {
+      if (ts > 946_684_800_000 && ts <= nowMs + 60_000) {
         waitStartMs = ts;
         break;
       }
@@ -196,7 +244,7 @@ function getConversationSlaAlert(
   if (!waitStartMs && conv.unanswered) {
     for (let i = tailAfterHuman.length - 1; i >= 0; i--) {
       const ts = getMsgMs(tailAfterHuman[i]);
-      if (ts >= startOfTodayMs && ts <= nowMs + 60_000) {
+      if (ts > 946_684_800_000 && ts <= nowMs + 60_000) {
         waitStartMs = ts;
         break;
       }
@@ -3319,7 +3367,7 @@ export const CaixaEntradaScreen: React.FC = () => {
   };
 
   return (
-    <div className="flex gap-5 h-[calc(100vh-140px)] min-h-[620px]">
+    <div className="flex gap-3 lg:gap-5 h-[calc(100dvh-132px)] lg:h-[calc(100vh-140px)] min-h-[420px] lg:min-h-[620px]">
       {/* COLUMN 1: Conversation List */}
       <section
         className={`${
@@ -3527,7 +3575,8 @@ export const CaixaEntradaScreen: React.FC = () => {
               const slaAlert = getConversationSlaAlert(
                 conv,
                 contact.createdAt,
-                nowMs
+                nowMs,
+                activeCompany.businessHours?.outOfHoursMessage
               );
               const reopenInfo = getConversationReopenDetails(
                 conv,
@@ -3591,7 +3640,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                           }`}
                         >
                           <Clock className="w-2.5 h-2.5" />
-                          {slaAlert.waitMinutes} min sem atendimento
+                          {formatSlaWaitLabel(slaAlert.waitMinutes)}
                         </span>
                       )}
                       {conv.status !== 'finalizada' &&

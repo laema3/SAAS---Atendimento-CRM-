@@ -43,6 +43,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
+import { SegmentPicker } from '../components/SegmentPicker';
 import { getNicheBlueprint } from '../data/nicheBlueprints';
 import {
   disconnectMeta,
@@ -1650,8 +1651,8 @@ export const RedesSociaisScreen: React.FC = () => {
 
       {/* Modal: Cadastrar / Editar Empresa Cliente SaaS */}
       {companyModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl p-6 space-y-5 my-8 animate-in fade-in zoom-in-95 duration-150">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl max-h-[92dvh] overflow-y-auto p-5 sm:p-6 space-y-5 animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 rounded-xl bg-purple-100 text-[#6D28D9] flex items-center justify-center">
@@ -1729,22 +1730,14 @@ export const RedesSociaisScreen: React.FC = () => {
                         Nova categoria
                       </button>
                     </div>
-                    <select
+                    <SegmentPicker
+                      variant="light"
+                      segments={segments}
                       value={compNiche}
-                      onChange={(e) => handleSelectCompanyNiche(e.target.value as NicheType)}
-                      className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]"
-                    >
-                      {segments.map((seg) => (
-                        <option key={seg.id} value={seg.id}>
-                          {seg.label}
-                          {seg.hasScheduling ? ' • (Agendamento)' : ''}
-                          {seg.hasWhatsappOrders ? ' • (Pedidos WhatsApp)' : ''}
-                        </option>
-                      ))}
-                      {!segments.some((s) => s.id === compNiche) && compNiche && (
-                        <option value={compNiche}>{getSegmentLabel(compNiche)}</option>
-                      )}
-                    </select>
+                      fallbackLabel={getSegmentLabel(compNiche)}
+                      onChange={(id) => handleSelectCompanyNiche(id as NicheType)}
+                      placeholder="Selecione a categoria / segmento..."
+                    />
 
                     {inlineNewSegmentOpen && (
                       <div className="mt-2 p-2.5 rounded-xl bg-purple-50/70 border border-purple-200 space-y-2">

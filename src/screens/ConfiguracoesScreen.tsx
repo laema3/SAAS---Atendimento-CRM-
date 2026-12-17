@@ -1407,12 +1407,12 @@ export const ConfiguracoesScreen: React.FC = () => {
                       Aparência do sistema
                     </h3>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Escolha se prefere usar o painel no tema claro, escuro ou seguindo o padrão do seu aparelho. Salvo neste navegador.
+                      Escolha entre Claro, Escuro, Azul Escuro, Cinza Médio, Bronze ou Automático. Sua preferência fica salva neste navegador.
                     </p>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                   {(
                     [
                       {
@@ -1420,18 +1420,72 @@ export const ConfiguracoesScreen: React.FC = () => {
                         label: 'Tema Claro',
                         desc: 'Fundo branco clássico',
                         icon: Sun,
+                        bg: '#F4F6F8',
+                        card: '#FFFFFF',
+                        border: '#E2E8F0',
+                        accent: '#22C55E',
+                        bar1: '#CBD5E1',
+                        bar2: '#E2E8F0',
                       },
                       {
                         id: 'dark' as ThemeMode,
                         label: 'Tema Escuro',
                         desc: 'Confortável à noite',
                         icon: Moon,
+                        bg: '#0B1120',
+                        card: '#111827',
+                        border: '#243044',
+                        accent: '#22C55E',
+                        bar1: '#94A3B8',
+                        bar2: '#475569',
+                      },
+                      {
+                        id: 'navy' as ThemeMode,
+                        label: 'Azul Escuro',
+                        desc: 'Azul marinho corporativo',
+                        icon: Moon,
+                        bg: '#07152B',
+                        card: '#0E213D',
+                        border: '#22416E',
+                        accent: '#38BDF8',
+                        bar1: '#93C5FD',
+                        bar2: '#3B82F6',
+                      },
+                      {
+                        id: 'gray' as ThemeMode,
+                        label: 'Cinza Médio',
+                        desc: 'Grafite neutro confortável',
+                        icon: Monitor,
+                        bg: '#3A414B',
+                        card: '#464E59',
+                        border: '#646E7D',
+                        accent: '#22C55E',
+                        bar1: '#E2E8F0',
+                        bar2: '#94A3B8',
+                      },
+                      {
+                        id: 'bronze' as ThemeMode,
+                        label: 'Bronze',
+                        desc: 'Tons quentes cobre e espresso',
+                        icon: Sun,
+                        bg: '#1C130C',
+                        card: '#2A1D13',
+                        border: '#563C29',
+                        accent: '#D99B52',
+                        bar1: '#E8B16D',
+                        bar2: '#8B6342',
                       },
                       {
                         id: 'system' as ThemeMode,
                         label: 'Automático',
                         desc: 'Segue o dispositivo',
                         icon: Monitor,
+                        bg: '#0B1120',
+                        card: '#111827',
+                        border: '#334155',
+                        accent: '#22C55E',
+                        bar1: '#94A3B8',
+                        bar2: '#475569',
                       },
                     ] as const
                   ).map((opt) => {
@@ -1443,13 +1497,7 @@ export const ConfiguracoesScreen: React.FC = () => {
                         type="button"
                         onClick={() => {
                           setThemeMode(opt.id);
-                          showToast(
-                            opt.id === 'dark'
-                              ? 'Tema escuro ativado.'
-                              : opt.id === 'light'
-                              ? 'Tema claro ativado.'
-                              : 'Tema automático ativado (seguindo o sistema).'
-                          );
+                          showToast(`Tema "${opt.label}" ativado.`);
                         }}
                         className={`group text-left p-3 rounded-xl border transition-all cursor-pointer ${
                           active
@@ -1458,7 +1506,7 @@ export const ConfiguracoesScreen: React.FC = () => {
                         }`}
                       >
                         {/* Mini visual preview */}
-                        {opt.id === 'light' && (
+                        {opt.id === 'light' ? (
                           <div className="theme-preview-light h-14 rounded-lg border border-slate-200 bg-[#F4F6F8] p-2 mb-2.5 flex gap-1.5 overflow-hidden">
                             <div className="w-5 rounded bg-white border border-slate-200 flex flex-col gap-1 p-1">
                               <span className="h-1.5 rounded bg-[#22C55E]" />
@@ -1473,33 +1521,7 @@ export const ConfiguracoesScreen: React.FC = () => {
                               </div>
                             </div>
                           </div>
-                        )}
-                        {opt.id === 'dark' && (
-                          <div
-                            className="h-14 rounded-lg border p-2 mb-2.5 flex gap-1.5 overflow-hidden"
-                            style={{ backgroundColor: '#0B1120', borderColor: '#243044' }}
-                          >
-                            <div
-                              className="w-5 rounded border flex flex-col gap-1 p-1"
-                              style={{ backgroundColor: '#111827', borderColor: '#243044' }}
-                            >
-                              <span className="h-1.5 rounded" style={{ backgroundColor: '#005C4B' }} />
-                              <span className="h-1 rounded" style={{ backgroundColor: '#334155' }} />
-                              <span className="h-1 rounded" style={{ backgroundColor: '#334155' }} />
-                            </div>
-                            <div className="flex-1 flex flex-col gap-1.5">
-                              <div className="h-2 rounded-full" style={{ backgroundColor: '#22C55E' }} />
-                              <div
-                                className="flex-1 rounded border p-1.5 space-y-1"
-                                style={{ backgroundColor: '#111827', borderColor: '#243044' }}
-                              >
-                                <div className="h-1.5 w-2/3 rounded" style={{ backgroundColor: '#94A3B8' }} />
-                                <div className="h-1 w-1/2 rounded" style={{ backgroundColor: '#475569' }} />
-                              </div>
-                            </div>
-                          </div>
-                        )}
-                        {opt.id === 'system' && (
+                        ) : opt.id === 'system' ? (
                           <div className="h-14 rounded-lg border border-slate-300 overflow-hidden mb-2.5 flex">
                             <div className="theme-preview-light w-1/2 bg-[#F4F6F8] p-2 flex flex-col gap-1.5">
                               <div className="h-1.5 rounded-full bg-[#22C55E]" />
@@ -1522,6 +1544,30 @@ export const ConfiguracoesScreen: React.FC = () => {
                               </div>
                             </div>
                           </div>
+                        ) : (
+                          <div
+                            className="h-14 rounded-lg border p-2 mb-2.5 flex gap-1.5 overflow-hidden"
+                            style={{ backgroundColor: opt.bg, borderColor: opt.border }}
+                          >
+                            <div
+                              className="w-5 rounded border flex flex-col gap-1 p-1"
+                              style={{ backgroundColor: opt.card, borderColor: opt.border }}
+                            >
+                              <span className="h-1.5 rounded" style={{ backgroundColor: opt.accent }} />
+                              <span className="h-1 rounded" style={{ backgroundColor: opt.bar2 }} />
+                              <span className="h-1 rounded" style={{ backgroundColor: opt.bar2 }} />
+                            </div>
+                            <div className="flex-1 flex flex-col gap-1.5">
+                              <div className="h-2 rounded-full" style={{ backgroundColor: opt.accent }} />
+                              <div
+                                className="flex-1 rounded border p-1.5 space-y-1"
+                                style={{ backgroundColor: opt.card, borderColor: opt.border }}
+                              >
+                                <div className="h-1.5 w-2/3 rounded" style={{ backgroundColor: opt.bar1 }} />
+                                <div className="h-1 w-1/2 rounded" style={{ backgroundColor: opt.bar2 }} />
+                              </div>
+                            </div>
+                          </div>
                         )}
 
                         <div className="flex items-center justify-between gap-2">
@@ -1532,6 +1578,10 @@ export const ConfiguracoesScreen: React.FC = () => {
                                   ? 'text-[#6D28D9]'
                                   : opt.id === 'light'
                                   ? 'text-amber-500'
+                                  : opt.id === 'navy'
+                                  ? 'text-sky-500'
+                                  : opt.id === 'bronze'
+                                  ? 'text-amber-600'
                                   : opt.id === 'dark'
                                   ? 'text-indigo-500'
                                   : 'text-slate-500'

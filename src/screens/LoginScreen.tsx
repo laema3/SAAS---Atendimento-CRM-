@@ -15,7 +15,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
-import { useTheme } from '../context/ThemeContext';
+import { THEME_OPTIONS, useTheme } from '../context/ThemeContext';
 import { applyAppUpdate, useAppUpdateStatus } from '../utils/appUpdate';
 
 interface LoginScreenProps {
@@ -25,6 +25,8 @@ interface LoginScreenProps {
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToHome }) => {
   const { smartLogin } = useCrm();
   const { resolvedTheme, toggleTheme } = useTheme();
+  const activeThemeMeta =
+    THEME_OPTIONS.find((t) => t.id === resolvedTheme) || THEME_OPTIONS[0];
   const appUpdate = useAppUpdateStatus();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -115,23 +117,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onBackToHome }) => {
             type="button"
             onClick={toggleTheme}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
-            title={
-              resolvedTheme === 'dark'
-                ? 'Alternar para tema claro'
-                : 'Alternar para tema escuro'
-            }
+            title={`Tema atual: ${activeThemeMeta.label} • Clique para trocar`}
           >
-            {resolvedTheme === 'dark' ? (
-              <>
-                <Sun className="w-3.5 h-3.5 text-amber-400" />
-                <span>Claro</span>
-              </>
-            ) : (
-              <>
-                <Moon className="w-3.5 h-3.5 text-slate-600" />
-                <span>Escuro</span>
-              </>
-            )}
+            <span
+              className="w-3 h-3 rounded-full border border-slate-300 shrink-0"
+              style={{ backgroundColor: activeThemeMeta.swatchBg }}
+            />
+            <span>{activeThemeMeta.shortLabel}</span>
           </button>
         </div>
         <div className="text-center space-y-2">

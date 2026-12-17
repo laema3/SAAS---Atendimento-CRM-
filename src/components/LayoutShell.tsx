@@ -4,8 +4,10 @@ import {
   BarChart3,
   Bell,
   Bot,
+  Building2,
   Calendar,
   CalendarClock,
+  Check,
   CheckCheck,
   ChevronDown,
   Cloud,
@@ -23,7 +25,10 @@ import {
   MessageSquare,
   MessageSquareText,
   Moon,
+  Palette,
   RefreshCw,
+  RotateCcw,
+  Search,
   Settings,
   Share2,
   ShoppingBag,
@@ -36,7 +41,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
-import { useTheme } from '../context/ThemeContext';
+import { THEME_OPTIONS, useTheme } from '../context/ThemeContext';
 import { NICHE_META } from '../data/seedData';
 import {
   SaasCompanySummary,
@@ -216,7 +221,11 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     userSectors,
     switchActiveSectorWithPassword,
   } = useCrm();
-  const { resolvedTheme, toggleTheme } = useTheme();
+  const { themeMode, resolvedTheme, setThemeMode } = useTheme();
+  const activeThemeMeta =
+    THEME_OPTIONS.find((t) => t.id === themeMode) ||
+    THEME_OPTIONS.find((t) => t.id === resolvedTheme) ||
+    THEME_OPTIONS[0];
   const appUpdate = useAppUpdateStatus();
 
   const handleManualUpdateCheck = async () => {
@@ -234,6 +243,10 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [companyMenuOpen, setCompanyMenuOpen] = useState(false);
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [companySearch, setCompanySearch] = useState('');
+  const [switchingCompanyId, setSwitchingCompanyId] = useState<string | null>(null);
   const [passwordPromptUser, setPasswordPromptUser] = useState<any | null>(null);
   const [switchPasswordInput, setSwitchPasswordInput] = useState('');
   const [changePassModalOpen, setChangePassModalOpen] = useState(false);
@@ -253,6 +266,8 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
   const [sectorSwitchError, setSectorSwitchError] = useState<string | null>(null);
   const [sectorSwitchSubmitting, setSectorSwitchSubmitting] = useState(false);
   const notifRef = useRef<HTMLDivElement>(null);
+  const companyMenuRef = useRef<HTMLDivElement>(null);
+  const themeMenuRef = useRef<HTMLDivElement>(null);
   const [exitSessionModalOpen, setExitSessionModalOpen] = useState(false);
 
   useEffect(() => {
@@ -289,19 +304,105 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
       : activeCompany.users.filter((u) => u.id === activeUser.id)
   );
 
+  const canSwitchSaasCompanies = Boolean(
+    isSuperAdmin || (homeCompanyId === 'laema' && activeUser.role === 'master')
+  );
+  const isViewingClientCompany = canSwitchSaasCompanies && activeCompany.id !== 'laema';
+
+  const orderedSaasCompanies = useMemo(() => {
+    const map = new Map<
+      string,
+      { id: string; name: string; status?: string; isPrimary?: boolean }
+    >();
+    for (const c of saasCompanies) {
+      map.set(c.id, {
+        id: c.id,
+        name: c.name,
+        status: c.status,
+        isPrimary: c.id === 'laema',
+      });
+    }
+    if (canSwitchSaasCompanies && !map.has('laema')) {
+      map.set('laema', {
+        id: 'laema',
+        name: 'LAEMA - Soluções Digitais',
+        status: 'ativo',
+        isPrimary: true,
+      });
+    }
+    if (!map.has(activeCompany.id)) {
+      map.set(activeCompany.id, {
+        id: activeCompany.id,
+        name: activeCompany.name,
+        status: activeCompany.saasStatus || 'ativo',
+        isPrimary: activeCompany.id === 'laema',
+      });
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.id === 'laema') return -1;
+      if (b.id === 'laema') return 1;
+      return a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' });
+    });
+  }, [saasCompanies, canSwitchSaasCompanies, activeCompany.id, activeCompany.name, activeCompany.saasStatus]);
+
+  const filteredSaasCompanies = useMemo(() => {
+    const q = companySearch.trim().toLowerCase();
+    if (!q) return orderedSaasCompanies;
+    return orderedSaasCompanies.filter(
+      (c) => c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q)
+    );
+  }, [orderedSaasCompanies, companySearch]);
+
+  const handleQuickCompanySwitch = async (targetId: string) => {
+    if (!targetId || targetId === activeCompany.id || switchingCompanyId) {
+      setCompanyMenuOpen(false);
+      return;
+    }
+    setSwitchingCompanyId(targetId);
+    try {
+      await switchActiveCompanyById(targetId);
+      setCompanyMenuOpen(false);
+      setCompanySearch('');
+      setMobileMenuOpen(false);
+    } finally {
+      setSwitchingCompanyId(null);
+    }
+  };
+
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (notifRef.current && !notifRef.current.contains(e.target as Node)) {
         setNotifOpen(false);
+      }
+      if (companyMenuRef.current && !companyMenuRef.current.contains(e.target as Node)) {
+        setCompanyMenuOpen(false);
+      }
+      if (themeMenuRef.current && !themeMenuRef.current.contains(e.target as Node)) {
+        setThemeMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  // Lock body scroll while mobile drawer is open
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [mobileMenuOpen]);
+
   const currentNav = useMemo(
     () => NAV_ITEMS.find((item) => item.id === activeSection) || NAV_ITEMS[0],
     [activeSection]
+  );
+
+  const currentNavLabel = useMemo(
+    () => getMenuSectionLabel(currentNav.id, activeCompany.customMenuLabels),
+    [currentNav.id, activeCompany.customMenuLabels]
   );
 
   // Compute pending counters scoped to active attendance module & claimed visibility
@@ -403,7 +504,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [visibleNavItems, activeSection, setActiveSection]);
 
-  const unreadInternalCount = useMemo(() => {
+  const unreadInternalMessages = useMemo(() => {
     return (activeCompany.internalMessages || []).filter((m) => {
       if ((m.clearedByUsers || []).includes(activeUser.id)) return false;
       if (m.senderId === activeUser.id) return false;
@@ -414,8 +515,36 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
         ? m.readByUsers.includes(activeUser.id)
         : Boolean(m.recipientId && m.recipientId !== 'all' && m.read);
       return !isReadByMe;
-    }).length;
+    });
   }, [activeCompany.internalMessages, activeUser.id]);
+
+  const unreadInternalCount = unreadInternalMessages.length;
+
+  const latestUnreadInternal = useMemo(() => {
+    if (unreadInternalMessages.length === 0) return null;
+    const latest = unreadInternalMessages.reduce((best, cur) =>
+      (cur.timestampMs || 0) >= (best.timestampMs || 0) ? cur : best
+    );
+    const partnerId =
+      !latest.recipientId || latest.recipientId === 'all' ? 'all' : latest.senderId;
+    const senderName =
+      latest.senderName ||
+      activeCompany.users.find((u) => u.id === latest.senderId)?.name ||
+      'Colega';
+    return { msg: latest, partnerId, senderName };
+  }, [unreadInternalMessages, activeCompany.users]);
+
+  const handleOpenInternalChatFromAlert = () => {
+    const partnerId = latestUnreadInternal?.partnerId || 'all';
+    handleSelectSection('setores');
+    window.setTimeout(() => {
+      window.dispatchEvent(
+        new CustomEvent('laema:open-internal-chat', {
+          detail: { partnerId },
+        })
+      );
+    }, 40);
+  };
 
   const getBadgeCount = (id: SectionId): number => {
     if (id === 'caixa') return unreadInboxCount;
@@ -424,6 +553,60 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     if (id === 'cobrancas') return overdueInvoicesCount;
     if (id === 'setores') return unreadInternalCount;
     return 0;
+  };
+
+  const mobileBottomTabs = useMemo(() => {
+    const priorityOrder: SectionId[] = [
+      'painel',
+      'caixa',
+      'funil',
+      'relatorios',
+      'agendamentos',
+      'pedidos',
+      'contatos',
+      'followups',
+      'configuracoes',
+    ];
+    const picked: NavItemDef[] = [];
+    for (const id of priorityOrder) {
+      const found = visibleNavItems.find((item) => item.id === id);
+      if (found && picked.length < 4) {
+        picked.push(found);
+      }
+    }
+    for (const item of visibleNavItems) {
+      if (picked.length >= 4) break;
+      if (!picked.some((p) => p.id === item.id)) {
+        picked.push(item);
+      }
+    }
+    return picked;
+  }, [visibleNavItems]);
+
+  const getMobileShortLabel = (id: SectionId): string => {
+    const custom = activeCompany.customMenuLabels?.[id];
+    if (custom && custom.trim()) {
+      return custom.trim().split(/\s+/)[0].slice(0, 11);
+    }
+    const shortMap: Partial<Record<SectionId, string>> = {
+      painel: 'Painel',
+      caixa: 'Caixa',
+      agendamentos: 'Agenda',
+      pedidos: 'Pedidos',
+      chatbot: 'Bot',
+      followups: 'Follow-up',
+      funil: 'Funil',
+      contatos: 'Contatos',
+      cobrancas: 'Cobranças',
+      relatorios: 'Relatórios',
+      setores: 'Equipe',
+      whatsapp: 'WhatsApp',
+      canais_sociais: 'Sociais',
+      marketing: 'Marketing',
+      configuracoes: 'Config.',
+      redes_sociais: 'Admin',
+    };
+    return shortMap[id] || getMenuSectionLabel(id, activeCompany.customMenuLabels);
   };
 
   const handleSelectSection = (id: SectionId) => {
@@ -478,7 +661,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
           <button
             type="button"
             onClick={() => setMobileMenuOpen(false)}
-            className="lg:hidden p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+            className="lg:hidden min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100"
             aria-label="Fechar menu"
           >
             <X className="w-5 h-5" />
@@ -491,30 +674,68 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             <span className="text-[10px] font-medium text-slate-400 leading-none">
               Empresa Ativa
             </span>
-            {isSuperAdmin && activeUser.role === 'master' ? (
+            {canSwitchSaasCompanies ? (
               <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-purple-100 text-[#6D28D9]">
-                SUPER ADMIN
+                MASTER LAEMA
               </span>
             ) : null}
           </div>
-          {isSuperAdmin && activeUser.role === 'master' && saasCompanies.length > 1 ? (
-            <select
-              value={activeCompany.id}
-              onChange={(e) => {
-                void switchActiveCompanyById(e.target.value);
-              }}
-              className="w-full px-2 py-1.5 rounded-lg border border-purple-200 bg-white text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/20"
-              title="Trocar ambiente de empresa (Super Admin SaaS)"
-            >
-              {saasCompanies.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} {c.status === 'bloqueado' ? '(Bloqueada)' : ''}
-                </option>
-              ))}
-            </select>
+          {canSwitchSaasCompanies && orderedSaasCompanies.length > 1 ? (
+            <div className="space-y-1.5">
+              <div className="relative">
+                <select
+                  value={activeCompany.id}
+                  disabled={Boolean(switchingCompanyId)}
+                  onChange={(e) => {
+                    void handleQuickCompanySwitch(e.target.value);
+                  }}
+                  className="w-full min-h-[38px] lg:min-h-[34px] px-2.5 py-1.5 rounded-lg border border-purple-200 bg-white text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/20 disabled:opacity-60"
+                  title="Alternar entre empresas cadastradas (Master LAEMA)"
+                >
+                  {orderedSaasCompanies.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.id === 'laema' ? `★ ${c.name} (Principal)` : c.name}
+                      {c.status === 'bloqueado' ? ' (Bloqueada)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {isViewingClientCompany && (
+                <button
+                  type="button"
+                  disabled={Boolean(switchingCompanyId)}
+                  onClick={() => void handleQuickCompanySwitch('laema')}
+                  className="w-full min-h-[38px] lg:min-h-[32px] flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold transition-colors shadow-2xs disabled:opacity-60 cursor-pointer"
+                >
+                  {switchingCompanyId === 'laema' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  ) : (
+                    <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>Voltar para LAEMA</span>
+                </button>
+              )}
+            </div>
           ) : (
-            <div className="text-xs font-bold text-slate-900 leading-snug line-clamp-2">
-              {activeCompany.name}
+            <div className="space-y-1.5">
+              <div className="text-xs font-bold text-slate-900 leading-snug line-clamp-2">
+                {activeCompany.name}
+              </div>
+              {isViewingClientCompany && (
+                <button
+                  type="button"
+                  disabled={Boolean(switchingCompanyId)}
+                  onClick={() => void handleQuickCompanySwitch('laema')}
+                  className="w-full min-h-[38px] lg:min-h-[32px] flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold transition-colors shadow-2xs disabled:opacity-60 cursor-pointer"
+                >
+                  {switchingCompanyId === 'laema' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  ) : (
+                    <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>Voltar para LAEMA</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -522,12 +743,15 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             <span className="text-[10px] font-medium text-slate-400 leading-none">
               Usuário logado
             </span>
-            <span
-              className="text-[10px] font-semibold text-[#6D28D9] bg-purple-50 border border-purple-200/70 px-1.5 py-0.5 rounded-md tabular-nums leading-none shrink-0"
-              title={`Versão do sistema v${APP_VERSION} • Atualizado em ${APP_RELEASE_DATE}`}
+            <button
+              type="button"
+              onClick={() => void handleManualUpdateCheck()}
+              disabled={appUpdate.isChecking}
+              className="text-[10px] font-semibold text-[#6D28D9] bg-purple-50 hover:bg-purple-100 border border-purple-200/70 px-1.5 py-0.5 rounded-md tabular-nums leading-none shrink-0 cursor-pointer transition-colors"
+              title={`Versão do sistema v${APP_VERSION} • Atualizado em ${APP_RELEASE_DATE} • Clique para verificar atualizações`}
             >
               v{APP_VERSION} · {APP_RELEASE_DATE}
-            </span>
+            </button>
           </div>
           <div className="relative">
             <button
@@ -570,27 +794,40 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                     {u.id === activeUser.id && <span className="text-[10px] text-emerald-600 font-bold">Ativo</span>}
                   </button>
                 ))}
-                <div className="border-t border-slate-100 pt-1 mt-1 space-y-0.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      toggleTheme();
-                      setUserMenuOpen(false);
-                    }}
-                    className="w-full flex items-center gap-2 px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 font-semibold transition-colors"
-                  >
-                    {resolvedTheme === 'dark' ? (
-                      <>
-                        <Sun className="w-3.5 h-3.5 text-amber-400" />
-                        <span>Mudar para tema claro</span>
-                      </>
-                    ) : (
-                      <>
-                        <Moon className="w-3.5 h-3.5 text-indigo-600" />
-                        <span>Mudar para tema escuro</span>
-                      </>
-                    )}
-                  </button>
+                <div className="border-t border-slate-100 pt-1.5 mt-1 space-y-0.5">
+                  <div className="px-3 pt-1 pb-1">
+                    <div className="text-[10px] font-medium text-slate-400 mb-1.5">
+                      Tema visual
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {THEME_OPTIONS.filter((t) => t.id !== 'system').map((opt) => {
+                        const isCur = themeMode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setThemeMode(opt.id);
+                              showToast(`Tema "${opt.label}" ativado.`);
+                              setUserMenuOpen(false);
+                            }}
+                            className={`flex items-center gap-1 px-1.5 py-1 rounded-md border text-[10px] font-semibold truncate transition-colors cursor-pointer ${
+                              isCur
+                                ? 'border-[#6D28D9] bg-purple-50 text-[#6D28D9]'
+                                : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                            }`}
+                            title={opt.label}
+                          >
+                            <span
+                              className="w-2.5 h-2.5 rounded-full border border-slate-300 shrink-0"
+                              style={{ backgroundColor: opt.swatchBg }}
+                            />
+                            <span className="truncate">{opt.shortLabel}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                   <button
                     type="button"
                     onClick={() => {
@@ -680,7 +917,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
       </div>
 
       {/* Navigation Links (Filtered by User Permissions) */}
-      <nav className="flex-1 overflow-y-auto px-3 py-1 space-y-0.5">
+      <nav className="flex-1 overflow-y-auto overscroll-contain px-3 py-1.5 space-y-1 lg:space-y-0.5">
         {visibleNavItems.length > 0 ? (
           visibleNavItems.map((item) => {
             const isActive = activeSection === item.id;
@@ -693,7 +930,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                 key={item.id}
                 type="button"
                 onClick={() => handleSelectSection(item.id)}
-                className={`w-full flex items-center gap-2.5 px-3.5 py-2 rounded-xl text-xs sm:text-[13px] transition-colors ${
+                className={`w-full min-h-[44px] lg:min-h-0 flex items-center gap-2.5 px-3.5 py-2.5 lg:py-2 rounded-xl text-[13px] transition-colors ${
                   isActive
                     ? 'bg-[#DCFCE7] text-[#065F46] font-semibold'
                     : 'text-slate-700 hover:bg-slate-100/70 hover:text-slate-900 font-medium'
@@ -798,10 +1035,10 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
-            className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px]"
+            className="fixed inset-0 bg-slate-900/50 backdrop-blur-[1px]"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <aside className="relative w-[272px] max-w-[85vw] h-full shadow-2xl z-10">
+          <aside className="relative w-[300px] max-w-[88vw] h-dvh shadow-2xl z-10 pb-[env(safe-area-inset-bottom)]">
             {renderSidebarContent()}
           </aside>
         </div>
@@ -809,119 +1046,226 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 min-h-screen">
-        {/* System Update Banner (appears automatically whenever a new deploy/version is available) */}
-        {appUpdate.updateAvailable && !appUpdate.dismissedBanner && (
-          <div
-            role="status"
-            className="mx-6 mt-4 rounded-2xl border border-purple-300 bg-gradient-to-r from-[#6D28D9] to-[#4F46E5] px-4 py-3 text-white shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-          >
-            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
-                <Sparkles className="w-4 h-4 text-amber-300" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs sm:text-sm font-bold leading-snug">
-                  Nova atualização disponível
-                  {appUpdate.remoteVersion ? ` (v${appUpdate.remoteVersion}` : ''}
-                  {appUpdate.remoteVersion && appUpdate.remoteReleaseDate
-                    ? ` · ${appUpdate.remoteReleaseDate})`
-                    : appUpdate.remoteVersion
-                    ? ')'
-                    : ''}
-                </div>
-                <p className="text-[11px] sm:text-xs text-purple-100 leading-snug">
-                  Clique no botão ao lado para atualizar o sistema sem perder seus dados nem suas conversas.
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
-              <button
-                type="button"
-                disabled={appUpdate.isUpdating}
-                onClick={() => void applyAppUpdate()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white text-[#5B21B6] hover:bg-purple-50 disabled:opacity-70 text-xs font-bold shadow-xs transition-colors cursor-pointer"
-              >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 ${appUpdate.isUpdating ? 'animate-spin' : ''}`}
-                />
-                {appUpdate.isUpdating ? 'Atualizando...' : 'Atualizar agora'}
-              </button>
-              <button
-                type="button"
-                onClick={dismissUpdateBanner}
-                className="px-2.5 py-2 rounded-xl text-xs font-medium text-purple-100 hover:bg-white/15 transition-colors cursor-pointer"
-              >
-                Depois
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Top Header Bar matching screenshot: Green Accent Bar + Bell Button */}
-        <header className="px-6 pt-5 pb-3 flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-3 flex-1 min-w-0">
+        {/* Top Header Bar: Compact App Bar on Mobile, Signature Green Bar + Controls on Desktop */}
+        <header className="sticky top-0 z-30 lg:static bg-[#F8F9FB]/95 lg:bg-transparent backdrop-blur-md lg:backdrop-blur-none border-b border-slate-200/70 lg:border-b-0 px-2.5 sm:px-5 lg:px-6 py-2 lg:pt-5 lg:pb-3 flex items-center justify-between gap-2 lg:gap-4 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-3 flex-1 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden relative p-2 rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
-              aria-label="Abrir menu"
+              className="lg:hidden relative min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 shrink-0 shadow-2xs"
+              aria-label="Abrir menu completo"
             >
-              <Menu className="w-4 h-4" />
+              <Menu className="w-5 h-5" />
               {unreadInternalCount > 0 && (
-                <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums animate-pulse ring-2 ring-red-300 shadow-xs">
+                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums ring-2 ring-red-300 shadow-xs">
                   {unreadInternalCount}
                 </span>
               )}
             </button>
 
-            {/* Horizontal Green Accent Bar from Screenshot */}
-            <div className="flex-1 h-2 bg-[#22C55E] rounded-full max-w-full" />
+            {/* Mobile Active Title + Company Context */}
+            <div className="lg:hidden min-w-0 flex-1">
+              <div className="text-[15px] font-bold text-slate-900 leading-tight truncate">
+                {currentNavLabel}
+              </div>
+              <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
+                <span className="text-[11px] font-medium text-slate-500 truncate">
+                  {activeCompany.name}
+                </span>
+              </div>
+            </div>
+
+            {/* Desktop Horizontal Green Accent Bar */}
+            <div className="hidden lg:block flex-1 h-2 bg-[#22C55E] rounded-full max-w-full" />
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* LAEMA Master Quick Company Switcher + 1-Tap Return to LAEMA (Works on Mobile & Desktop!) */}
+            {canSwitchSaasCompanies && (
+              <div className="flex items-center gap-1.5" ref={companyMenuRef}>
+                {isViewingClientCompany && (
+                  <button
+                    type="button"
+                    disabled={Boolean(switchingCompanyId)}
+                    onClick={() => void handleQuickCompanySwitch('laema')}
+                    className="inline-flex items-center gap-1.5 h-9 px-2.5 sm:px-3 rounded-full bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                    title="Voltar imediatamente para a empresa principal LAEMA"
+                  >
+                    {switchingCompanyId === 'laema' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span className="hidden sm:inline">Voltar p/ LAEMA</span>
+                    <span className="sm:hidden">LAEMA</span>
+                  </button>
+                )}
+
+                {orderedSaasCompanies.length > 1 && (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setCompanyMenuOpen((v) => !v)}
+                      className={`h-9 px-2.5 sm:px-3 rounded-full border text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        isViewingClientCompany
+                          ? 'border-purple-300 bg-purple-50 text-[#6D28D9] hover:bg-purple-100'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                      title="Alternar entre empresas cadastradas (Master LAEMA)"
+                      aria-label="Alternar empresa"
+                    >
+                      {switchingCompanyId ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      ) : (
+                        <Building2 className="w-3.5 h-3.5 text-[#6D28D9] shrink-0" />
+                      )}
+                      <span className="hidden md:inline max-w-[140px] truncate">
+                        {activeCompany.name}
+                      </span>
+                      <span className="md:hidden text-[11px] font-bold">
+                        Empresas
+                      </span>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 shrink-0 transition-transform ${
+                          companyMenuOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {companyMenuOpen && (
+                      <div className="fixed left-2 right-2 top-[60px] sm:absolute sm:left-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-[300px] bg-white border border-slate-200 rounded-2xl shadow-xl z-50 overflow-hidden">
+                        <div className="px-3.5 py-2.5 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/70">
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-slate-900">
+                              Alternar empresa
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              Acesso Master LAEMA ({orderedSaasCompanies.length})
+                            </div>
+                          </div>
+                          {isViewingClientCompany && (
+                            <button
+                              type="button"
+                              onClick={() => void handleQuickCompanySwitch('laema')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-[11px] font-bold shrink-0 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              LAEMA
+                            </button>
+                          )}
+                        </div>
+
+                        {orderedSaasCompanies.length > 5 && (
+                          <div className="p-2 border-b border-slate-100">
+                            <div className="relative">
+                              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                              <input
+                                type="text"
+                                value={companySearch}
+                                onChange={(e) => setCompanySearch(e.target.value)}
+                                placeholder="Buscar empresa..."
+                                className="w-full pl-8 pr-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-800 focus:outline-none focus:border-[#6D28D9]"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="max-h-[300px] overflow-y-auto py-1 divide-y divide-slate-100/70">
+                          {filteredSaasCompanies.map((c) => {
+                            const isCurrent = c.id === activeCompany.id;
+                            const isSwitching = switchingCompanyId === c.id;
+                            return (
+                              <button
+                                key={c.id}
+                                type="button"
+                                disabled={Boolean(switchingCompanyId)}
+                                onClick={() => void handleQuickCompanySwitch(c.id)}
+                                className={`w-full min-h-[44px] px-3.5 py-2 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+                                  isCurrent
+                                    ? 'bg-purple-50/90 text-[#6D28D9]'
+                                    : 'text-slate-700 hover:bg-slate-50'
+                                }`}
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="text-xs font-bold truncate">
+                                      {c.name}
+                                    </span>
+                                    {c.id === 'laema' && (
+                                      <span className="px-1.5 py-0.5 rounded bg-purple-100 text-[#6D28D9] text-[9px] font-bold shrink-0">
+                                        PRINCIPAL
+                                      </span>
+                                    )}
+                                  </div>
+                                  {c.status === 'bloqueado' && (
+                                    <span className="text-[10px] font-semibold text-rose-600">
+                                      Bloqueada
+                                    </span>
+                                  )}
+                                </div>
+                                {isSwitching ? (
+                                  <Loader2 className="w-4 h-4 animate-spin text-[#6D28D9] shrink-0" />
+                                ) : isCurrent ? (
+                                  <Check className="w-4 h-4 text-[#6D28D9] shrink-0" />
+                                ) : null}
+                              </button>
+                            );
+                          })}
+                          {filteredSaasCompanies.length === 0 && (
+                            <div className="px-3.5 py-5 text-center text-xs text-slate-400">
+                              Nenhuma empresa encontrada.
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Compact Header Update Button (stays visible even if wide banner was dismissed) */}
             {appUpdate.updateAvailable && (
               <button
                 type="button"
                 disabled={appUpdate.isUpdating}
                 onClick={() => void applyAppUpdate()}
-                className="inline-flex items-center gap-1.5 px-3 h-9 rounded-full bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold shadow-sm transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 h-9 rounded-full bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-bold shadow-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 title={
                   appUpdate.remoteVersion
                     ? `Clique para atualizar para a versão v${appUpdate.remoteVersion}`
                     : 'Clique para aplicar a nova atualização do sistema'
                 }
               >
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
                 <RefreshCw
                   className={`w-3.5 h-3.5 ${appUpdate.isUpdating ? 'animate-spin' : ''}`}
                 />
-                <span>
+                <span className="hidden sm:inline">
                   {appUpdate.isUpdating
                     ? 'Atualizando...'
                     : appUpdate.remoteVersion
                     ? `Atualizar v${appUpdate.remoteVersion}`
-                    : 'Atualizar sistema'}
+                    : 'Atualizar'}
                 </span>
               </button>
             )}
 
-            {/* Active User + Clickable Release Version & Date */}
+            {/* Active User + Clickable Release Version & Date (Desktop/Tablet) */}
             <button
               type="button"
               onClick={() => void handleManualUpdateCheck()}
               disabled={appUpdate.isChecking}
-              className="hidden sm:flex items-center gap-1.5 px-3 h-9 rounded-full border border-slate-200 bg-white hover:bg-slate-50 text-xs text-slate-700 shadow-2xs transition-colors cursor-pointer"
+              className="hidden md:flex items-center gap-1.5 px-3 h-9 rounded-full border border-slate-200 bg-white hover:bg-slate-50 text-xs text-slate-700 shadow-2xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               title={`Usuário: ${activeUser.name} • Versão ${APP_VERSION} (${APP_RELEASE_DATE}) • Clique para verificar atualizações`}
             >
-              <span className="font-semibold text-slate-800 max-w-[130px] truncate">
+              <span className="font-semibold text-slate-800 max-w-[120px] truncate">
                 {activeUser.name}
               </span>
               <span className="text-slate-300">•</span>
               <span className="text-[11px] font-bold text-[#6D28D9] tabular-nums">
                 v{APP_VERSION}
               </span>
-              <span className="text-[11px] text-slate-400 tabular-nums">
+              <span className="hidden xl:inline text-[11px] text-slate-400 tabular-nums">
                 {APP_RELEASE_DATE}
               </span>
               {appUpdate.isChecking && (
@@ -929,58 +1273,103 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               )}
             </button>
 
-            {/* Cloud Sync Status (Always active across all computers) */}
+            {/* Cloud Sync Status (Desktop/Tablet — also accessible in mobile drawer) */}
             <button
               type="button"
               onClick={syncActiveCompanyToCloud}
               disabled={cloudSyncStatus === 'syncing'}
-              className="px-3 h-9 rounded-full border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100 flex items-center gap-1.5 text-emerald-700 text-xs font-semibold transition-colors shadow-2xs"
+              className="hidden sm:flex px-2.5 sm:px-3 h-9 rounded-full border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100 items-center gap-1.5 text-emerald-700 text-xs font-semibold transition-colors shadow-2xs whitespace-nowrap shrink-0"
               title="Sincronizar usuários, contatos e conversas com todos os computadores"
             >
-              <Cloud className="w-4 h-4" />
-              <span className="hidden md:inline">
-                {cloudSyncStatus === 'syncing' ? 'Sincronizando...' : 'Sincronizado na Nuvem'}
+              <Cloud className="w-4 h-4 shrink-0" />
+              <span className="hidden xl:inline">
+                {cloudSyncStatus === 'syncing' ? 'Sincronizando...' : 'Sincronizado'}
               </span>
             </button>
 
-            {/* Install Desktop/Mobile App (PWA) for Windows Taskbar Red Badge */}
-            <PWAInstallButton compact />
+            {/* Install Desktop/Mobile App (PWA) */}
+            <div className="hidden sm:block">
+              <PWAInstallButton compact />
+            </div>
 
-            {/* Light / Dark Theme Quick Toggle */}
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className="h-9 px-2.5 sm:px-3 rounded-full border border-slate-200 bg-white hover:bg-slate-50 flex items-center justify-center gap-1.5 shadow-2xs text-slate-700 text-xs font-semibold transition-colors cursor-pointer"
-              aria-label={
-                resolvedTheme === 'dark'
-                  ? 'Alternar para tema claro'
-                  : 'Alternar para tema escuro'
-              }
-              title={
-                resolvedTheme === 'dark'
-                  ? 'Alternar para tema claro'
-                  : 'Alternar para tema escuro'
-              }
-            >
-              {resolvedTheme === 'dark' ? (
-                <>
-                  <Sun className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span className="hidden xl:inline">Claro</span>
-                </>
-              ) : (
-                <>
-                  <Moon className="w-4 h-4 text-slate-600 shrink-0" />
-                  <span className="hidden xl:inline">Escuro</span>
-                </>
+            {/* Multi-Theme Quick Picker Dropdown (Claro, Escuro, Azul Escuro, Cinza Médio, Bronze, Automático) */}
+            <div className="relative" ref={themeMenuRef}>
+              <button
+                type="button"
+                onClick={() => setThemeMenuOpen((v) => !v)}
+                className="h-9 w-9 sm:w-auto sm:px-3 rounded-full border border-slate-200 bg-white hover:bg-slate-50 flex items-center justify-center gap-1.5 shadow-2xs text-slate-700 text-xs font-semibold transition-colors shrink-0 cursor-pointer"
+                aria-label="Escolher tema visual"
+                title={`Tema atual: ${activeThemeMeta.label} • Clique para escolher`}
+              >
+                <span
+                  className="w-3.5 h-3.5 rounded-full border border-slate-300 shrink-0"
+                  style={{ backgroundColor: activeThemeMeta.swatchBg }}
+                />
+                <span className="hidden xl:inline">{activeThemeMeta.shortLabel}</span>
+              </button>
+
+              {themeMenuOpen && (
+                <div className="fixed left-2 right-2 top-[60px] sm:absolute sm:left-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-[230px] bg-white border border-slate-200 rounded-2xl shadow-xl z-50 overflow-hidden">
+                  <div className="px-3.5 py-2.5 border-b border-slate-100 flex items-center gap-2 bg-slate-50/70">
+                    <Palette className="w-3.5 h-3.5 text-[#6D28D9]" />
+                    <span className="text-xs font-bold text-slate-900">
+                      Escolher tema
+                    </span>
+                  </div>
+                  <div className="py-1 divide-y divide-slate-100/70">
+                    {THEME_OPTIONS.map((opt) => {
+                      const isSelected = themeMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setThemeMode(opt.id);
+                            setThemeMenuOpen(false);
+                            showToast(`Tema "${opt.label}" ativado.`);
+                          }}
+                          className={`w-full min-h-[40px] px-3.5 py-2 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-purple-50 text-[#6D28D9] font-bold'
+                              : 'text-slate-700 hover:bg-slate-50 font-medium'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span
+                              className="w-4 h-4 rounded-full border border-slate-300 shrink-0 flex items-center justify-center overflow-hidden"
+                              style={{ backgroundColor: opt.swatchBg }}
+                            >
+                              <span
+                                className="w-1.5 h-1.5 rounded-full"
+                                style={{ backgroundColor: opt.swatchAccent }}
+                              />
+                            </span>
+                            <div className="min-w-0">
+                              <div className="text-xs leading-tight truncate">
+                                {opt.label}
+                              </div>
+                              <div className="text-[10px] text-slate-400 truncate">
+                                {opt.description}
+                              </div>
+                            </div>
+                          </div>
+                          {isSelected && (
+                            <Check className="w-4 h-4 text-[#6D28D9] shrink-0" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               )}
-            </button>
+            </div>
 
             {/* Notification Bell + Dropdown */}
             <div className="relative" ref={notifRef}>
               <button
                 type="button"
                 onClick={() => setNotifOpen((o) => !o)}
-                className="w-9 h-9 rounded-full border border-slate-200 bg-white hover:bg-slate-50 flex items-center justify-center relative shadow-2xs text-slate-700 transition-colors"
+                className="w-9 h-9 rounded-full border border-slate-200 bg-white hover:bg-slate-50 flex items-center justify-center relative shadow-2xs text-slate-700 transition-colors shrink-0"
                 aria-label="Notificações"
               >
                 <Bell className="w-4 h-4" />
@@ -992,7 +1381,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               </button>
 
               {notifOpen && (
-                <div className="absolute right-0 mt-2 w-[340px] max-w-[92vw] bg-white border border-slate-200 rounded-2xl shadow-xl z-40 overflow-hidden">
+                <div className="fixed left-2 right-2 top-[60px] sm:absolute sm:left-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-[340px] bg-white border border-slate-200 rounded-2xl shadow-xl z-50 overflow-hidden">
                   <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
                     <div>
                       <div className="text-sm font-semibold text-slate-900">
@@ -1124,22 +1513,180 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
           </div>
         </header>
 
-        {/* Section Heading matching Screenshot */}
-        <div className="px-6 pt-1 pb-3">
+        {/* System Update Banner (appears automatically whenever a new deploy/version is available) */}
+        {appUpdate.updateAvailable && !appUpdate.dismissedBanner && (
+          <div
+            role="status"
+            className="mx-2.5 sm:mx-5 lg:mx-6 mt-2.5 lg:mt-1 rounded-2xl border border-purple-300 bg-gradient-to-r from-[#6D28D9] to-[#4F46E5] px-3.5 sm:px-4 py-2.5 sm:py-3 text-white shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+          >
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
+                <Sparkles className="w-4 h-4 text-amber-300" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs sm:text-sm font-bold leading-snug">
+                  Nova atualização disponível
+                  {appUpdate.remoteVersion ? ` (v${appUpdate.remoteVersion}` : ''}
+                  {appUpdate.remoteVersion && appUpdate.remoteReleaseDate
+                    ? ` · ${appUpdate.remoteReleaseDate})`
+                    : appUpdate.remoteVersion
+                    ? ')'
+                    : ''}
+                </div>
+                <p className="text-[11px] sm:text-xs text-purple-100 leading-snug">
+                  Clique no botão ao lado para atualizar o sistema sem perder seus dados nem suas conversas.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+              <button
+                type="button"
+                disabled={appUpdate.isUpdating}
+                onClick={() => void applyAppUpdate()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white text-[#5B21B6] hover:bg-purple-50 disabled:opacity-70 text-xs font-bold shadow-xs transition-colors cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${appUpdate.isUpdating ? 'animate-spin' : ''}`}
+                />
+                {appUpdate.isUpdating ? 'Atualizando...' : 'Atualizar agora'}
+              </button>
+              <button
+                type="button"
+                onClick={dismissUpdateBanner}
+                className="px-2.5 py-2 rounded-xl text-xs font-medium text-purple-100 hover:bg-white/15 transition-colors cursor-pointer"
+              >
+                Depois
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Desktop Section Heading */}
+        <div className="hidden lg:block px-6 pt-1 pb-3">
           <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
-            {currentNav.label}
+            {currentNavLabel}
           </h1>
         </div>
 
         {/* Active Screen Viewport */}
-        <main className="flex-1 min-w-0 px-6 pb-6">{children}</main>
+        <main className="flex-1 min-w-0 px-2.5 sm:px-5 lg:px-6 pt-2.5 lg:pt-0 pb-20 lg:pb-6">
+          {children}
+        </main>
       </div>
+
+      {/* Mobile Bottom Navigation Bar (1-tap thumb access for admins on the go) */}
+      <nav
+        aria-label="Navegação rápida móvel"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200/80 shadow-[0_-4px_18px_rgba(15,23,42,0.06)] pb-[env(safe-area-inset-bottom)]"
+      >
+        <div className="flex items-stretch justify-around px-1">
+          {mobileBottomTabs.map((item) => {
+            const isActive = activeSection === item.id;
+            const badge = getBadgeCount(item.id);
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleSelectSection(item.id)}
+                className={`relative flex-1 min-w-0 min-h-[54px] py-1.5 px-1 flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                  isActive
+                    ? 'text-[#065F46] font-bold'
+                    : 'text-slate-500 hover:text-slate-800 font-medium'
+                }`}
+              >
+                {isActive && (
+                  <span className="absolute top-0 left-3 right-3 h-[2.5px] rounded-b-full bg-[#16A34A]" />
+                )}
+                <div className="relative flex items-center justify-center">
+                  <Icon
+                    className="w-[19px] h-[19px]"
+                    style={{ color: isActive ? '#16A34A' : item.dotColor }}
+                  />
+                  {badge > 0 && (
+                    <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-[16px] px-1 rounded-full bg-red-600 text-white text-[9px] font-bold flex items-center justify-center tabular-nums leading-none shadow-xs">
+                      {badge > 99 ? '99+' : badge}
+                    </span>
+                  )}
+                </div>
+                <span className="text-[10px] leading-tight truncate max-w-full">
+                  {getMobileShortLabel(item.id)}
+                </span>
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            className={`relative flex-1 min-w-0 min-h-[54px] py-1.5 px-1 flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              !mobileBottomTabs.some((t) => t.id === activeSection)
+                ? 'text-[#6D28D9] font-bold'
+                : 'text-slate-500 hover:text-slate-800 font-medium'
+            }`}
+            aria-label="Abrir todas as opções do menu"
+          >
+            {!mobileBottomTabs.some((t) => t.id === activeSection) && (
+              <span className="absolute top-0 left-3 right-3 h-[2.5px] rounded-b-full bg-[#6D28D9]" />
+            )}
+            <div className="relative flex items-center justify-center">
+              <Menu className="w-[19px] h-[19px]" />
+              {unreadInternalCount > 0 && (
+                <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-[16px] px-1 rounded-full bg-red-600 text-white text-[9px] font-bold flex items-center justify-center tabular-nums leading-none shadow-xs">
+                  {unreadInternalCount > 99 ? '99+' : unreadInternalCount}
+                </span>
+              )}
+            </div>
+            <span className="text-[10px] leading-tight truncate max-w-full">
+              Menu
+            </span>
+          </button>
+        </div>
+      </nav>
+
+      {/* Pulsing Red Balloon Alert when someone calls this user in Internal Chat */}
+      {unreadInternalCount > 0 && latestUnreadInternal && (
+        <button
+          type="button"
+          onClick={handleOpenInternalChatFromAlert}
+          role="alert"
+          aria-live="assertive"
+          className="fixed bottom-[74px] lg:bottom-6 right-3 sm:right-6 z-40 group max-w-[calc(100vw-24px)] text-left cursor-pointer"
+          title="Clique para abrir e responder a nova mensagem interna"
+        >
+          <div className="relative bg-red-600 hover:bg-red-700 text-white rounded-2xl rounded-br-sm px-4 py-3 shadow-2xl border-2 border-red-300 ring-4 ring-red-500/45 animate-pulse flex items-center gap-3 transition-colors">
+            <div className="w-9 h-9 rounded-full bg-white/20 flex items-center justify-center shrink-0">
+              <MessageSquareText className="w-5 h-5 text-white" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-xs sm:text-[13px] font-extrabold tracking-wide uppercase whitespace-nowrap">
+                  NOVA MENSAGEM INTERNA
+                </span>
+                <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-white text-red-700 text-[11px] font-extrabold flex items-center justify-center tabular-nums shrink-0">
+                  {unreadInternalCount}
+                </span>
+              </div>
+              <div className="text-[11px] text-red-100 font-medium truncate max-w-[220px] sm:max-w-[260px] mt-0.5">
+                {latestUnreadInternal.senderName} chamou você • Clique para responder
+              </div>
+            </div>
+            {/* Speech-bubble tail */}
+            <span
+              aria-hidden="true"
+              className="absolute -bottom-2 right-3 w-3.5 h-3.5 bg-red-600 border-r-2 border-b-2 border-red-300 rotate-45"
+            />
+          </div>
+        </button>
+      )}
 
       {/* Global Toast Feedback */}
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-5 right-5 z-50 max-w-sm px-4 py-3 rounded-[12px] shadow-lg border text-sm font-medium flex items-center gap-2.5 ${
+          className={`fixed ${
+            unreadInternalCount > 0 ? 'bottom-[152px] lg:bottom-28' : 'bottom-[72px] lg:bottom-5'
+          } left-3 right-3 sm:left-auto sm:right-5 z-50 sm:max-w-sm px-4 py-3 rounded-[12px] shadow-lg border text-sm font-medium flex items-center gap-2.5 ${
             toast.tone === 'success'
               ? 'bg-slate-900 text-white border-slate-800'
               : toast.tone === 'warning'
