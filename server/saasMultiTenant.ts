@@ -880,8 +880,36 @@ export async function saveCompanyWorkspaceRecord(
         const parsed = Number(match[1]);
         if (parsed > 946_684_800_000) return parsed;
       }
+      const tsStr = typeof m.timestamp === 'string' ? m.timestamp.trim() : '';
+      const brMatch = tsStr.match(
+        /(\d{2})\/(\d{2})\/(\d{4})(?:\D+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/
+      );
+      if (brMatch) {
+        const parsedUtc = Date.UTC(
+          Number(brMatch[3]),
+          Number(brMatch[2]) - 1,
+          Number(brMatch[1]),
+          brMatch[4] ? Number(brMatch[4]) : 0,
+          brMatch[5] ? Number(brMatch[5]) : 0,
+          brMatch[6] ? Number(brMatch[6]) : 0,
+          0
+        );
+        if (Number.isFinite(parsedUtc) && parsedUtc > 946_684_800_000) {
+          return parsedUtc;
+        }
+      }
       return 0;
     };
+
+    const normalizeServerMsgText = (raw: unknown): string =>
+      typeof raw === 'string'
+        ? raw
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/\*/g, '')
+            .trim()
+            .toLowerCase()
+        : '';
 
     const isServerClosingMsg = (m: Record<string, unknown>): boolean => {
       const mid = typeof m.id === 'string' ? m.id : '';
@@ -894,10 +922,23 @@ export async function saveCompanyWorkspaceRecord(
       ) {
         return true;
       }
-      return (
+      if (
         m.sender === 'system' &&
         (mtxt.startsWith('Atendimento finalizado') || mtxt.startsWith('Atendimento fechado'))
-      );
+      ) {
+        return true;
+      }
+      if (m.sender === 'agent') {
+        const normTxt = normalizeServerMsgText(mtxt);
+        if (
+          normTxt.startsWith('seu atendimento foi finalizado') ||
+          normTxt.startsWith('atendimento foi finalizado') ||
+          normTxt.includes('seu atendimento foi finalizado. caso precise')
+        ) {
+          return true;
+        }
+      }
+      return false;
     };
 
     const isServerReopenOrClaimMsg = (m: Record<string, unknown>): boolean => {
@@ -978,6 +1019,8 @@ export async function saveCompanyWorkspaceRecord(
         if (m.sender === 'client') return false;
         if (m.sender === 'agent') {
           const mid = typeof m.id === 'string' ? m.id.toLowerCase() : '';
+          const normTxt = normalizeServerMsgText(m.text);
+          const normSender = normalizeServerMsgText(m.senderName);
           const isAuto =
             mid.startsWith('wa-ai-') ||
             mid.startsWith('wa-auto-') ||
@@ -986,7 +1029,15 @@ export async function saveCompanyWorkspaceRecord(
             mid.startsWith('meta-bot-') ||
             mid.startsWith('fu-auto-') ||
             mid.startsWith('msg-autoclose-') ||
-            mid.startsWith('msg-close-');
+            mid.startsWith('msg-close-') ||
+            normSender.startsWith('atendimento automatico') ||
+            normSender.startsWith('assistente virtual') ||
+            normSender === 'bot' ||
+            normSender === 'sistema' ||
+            normTxt.startsWith('seu atendimento foi finalizado') ||
+            normTxt.includes('para agilizar seu atendimento, responda com o numero') ||
+            normTxt.includes('no momento estamos fora do nosso horario') ||
+            normTxt.includes('no momento estamos fora do hosso horario');
           if (!isAuto) return false;
         }
       }
@@ -1074,7 +1125,22 @@ export async function saveCompanyWorkspaceRecord(
         }
       }
 
-      const closedNow = isLatestClosed(trimmedMsgs);
+      const maxClosedAtMs = Math.max(
+        typeof ic.closedAtMs === 'number' ? ic.closedAtMs : 0,
+        typeof ec.closedAtMs === 'number' ? ec.closedAtMs : 0
+      );
+      const hasClientOrReopenAfterClose =
+        maxClosedAtMs > 0 &&
+        trimmedMsgs.some((m) => {
+          const ts = extractMsgTs(m);
+          if (ts <= maxClosedAtMs + 2000) return false;
+          return m.sender === 'client' || isServerReopenOrClaimMsg(m);
+        });
+      const closedNow =
+        isLatestClosed(trimmedMsgs) ||
+        ((ic.status === 'finalizada' || ec.status === 'finalizada') &&
+          maxClosedAtMs > 0 &&
+          !hasClientOrReopenAfterClose);
       const closedSrc =
         ic.status === 'finalizada' ? ic : ec.status === 'finalizada' ? ec : baseConv;
       const mergedClosedAt = closedSrc.closedAt || lastMsg?.timestamp || baseConv.closedAt;
@@ -1094,6 +1160,7 @@ export async function saveCompanyWorkspaceRecord(
               aiTriageStatus: undefined,
               aiTriageTurns: 0,
               closedAt: mergedClosedAt,
+              closedAtMs: maxClosedAtMs || closedSrc.closedAtMs || undefined,
               closedBy: mergedClosedBy,
               lastClosedAt:
                 mergedClosedAt ||
@@ -1150,6 +1217,100 @@ export async function saveCompanyWorkspaceRecord(
                 ic.lastMessageTime,
             }
       );
+    }
+
+    // Propagate finalization across any duplicate conversations sharing the same contactId or Brazilian phone key
+    // so a hidden duplicate server record can NEVER reopen a conversation that was just finalized.
+    const normServerPhoneKey = (raw: unknown): string => {
+      const digits = typeof raw === 'string' ? raw.replace(/\D/g, '') : '';
+      if (!digits) return '';
+      const noBr = digits.startsWith('55') && digits.length >= 12 ? digits.slice(2) : digits;
+      if (noBr.length === 11 && noBr[2] === '9') return noBr.slice(0, 2) + noBr.slice(3);
+      return noBr.length >= 8 ? noBr.slice(-10) : noBr;
+    };
+    const closedByPhoneOrContact = new Map<
+      string,
+      { closedAtMs: number; closedAt: unknown; closedBy: unknown; closingReason: unknown; closingNote: unknown }
+    >();
+    for (const cv of convById.values()) {
+      if (cv.status !== 'finalizada') continue;
+      const cvMsgs = Array.isArray(cv.messages) ? (cv.messages as Record<string, unknown>[]) : [];
+      const cvClosedMs = Math.max(
+        typeof cv.closedAtMs === 'number' ? cv.closedAtMs : 0,
+        cvMsgs.reduce((acc, m) => (isServerClosingMsg(m) ? Math.max(acc, extractMsgTs(m)) : acc), 0)
+      );
+      if (cvClosedMs <= 0) continue;
+      const ct = typeof cv.contactId === 'string' ? contactById.get(cv.contactId) : undefined;
+      const keys: string[] = [];
+      if (typeof cv.contactId === 'string' && cv.contactId) keys.push(`ct:${cv.contactId}`);
+      const pk = normServerPhoneKey(ct?.phone || ct?.whatsappJid || cv.contactId);
+      if (pk.length >= 8) keys.push(`ph:${pk}`);
+      for (const k of keys) {
+        const prev = closedByPhoneOrContact.get(k);
+        if (!prev || cvClosedMs > prev.closedAtMs) {
+          closedByPhoneOrContact.set(k, {
+            closedAtMs: cvClosedMs,
+            closedAt: cv.closedAt,
+            closedBy: cv.closedBy,
+            closingReason: cv.closingReason,
+            closingNote: cv.closingNote,
+          });
+        }
+      }
+    }
+    if (closedByPhoneOrContact.size > 0) {
+      for (const [cidKey, cv] of convById.entries()) {
+        if (cv.status === 'finalizada') continue;
+        const ct = typeof cv.contactId === 'string' ? contactById.get(cv.contactId) : undefined;
+        const pk = normServerPhoneKey(ct?.phone || ct?.whatsappJid || cv.contactId);
+        const match =
+          (typeof cv.contactId === 'string' && closedByPhoneOrContact.get(`ct:${cv.contactId}`)) ||
+          (pk.length >= 8 ? closedByPhoneOrContact.get(`ph:${pk}`) : undefined);
+        if (!match) continue;
+        const cvMsgs = Array.isArray(cv.messages) ? (cv.messages as Record<string, unknown>[]) : [];
+        const hasNewerClientOrReopen = cvMsgs.some((m) => {
+          const ts = extractMsgTs(m);
+          return ts > match.closedAtMs + 2000 && (m.sender === 'client' || isServerReopenOrClaimMsg(m));
+        });
+        if (hasNewerClientOrReopen) continue;
+        const maxMsgTs = cvMsgs.reduce((acc, m) => Math.max(acc, extractMsgTs(m)), 0);
+        const safeCloseTs = Math.max(match.closedAtMs, maxMsgTs + 1000);
+        const closeSysId = `sys-close-${safeCloseTs}`;
+        const nextMsgs = cvMsgs.some((m) => m && m.id === closeSysId)
+          ? cvMsgs
+          : [
+              ...cvMsgs,
+              {
+                id: closeSysId,
+                sender: 'system',
+                type: 'system',
+                text: `Atendimento finalizado por ${String(match.closedBy || 'Atendente')}.`,
+                timestamp: match.closedAt || '',
+                timestampMs: safeCloseTs,
+              },
+            ];
+        convById.set(cidKey, {
+          ...cv,
+          status: 'finalizada',
+          unanswered: false,
+          unreadCount: 0,
+          claimedByAssignee: false,
+          claimedAt: undefined,
+          claimReleasedAt: safeCloseTs,
+          aiTriageStatus: undefined,
+          aiTriageTurns: 0,
+          closedAt: match.closedAt,
+          closedAtMs: safeCloseTs,
+          closedBy: match.closedBy,
+          lastClosedAt: match.closedAt,
+          lastClosedBy: match.closedBy,
+          closingReason: match.closingReason || 'Atendimento concluído',
+          closingNote: match.closingNote,
+          reopenedAt: undefined,
+          reopenedBy: undefined,
+          messages: nextMsgs.slice(-120),
+        });
+      }
     }
 
     const orderById = new Map<string, Record<string, unknown>>();
@@ -1483,6 +1644,7 @@ export function sweepEndOfDayAutoCloseForWorkspace(
       aiTriageTurns: 0,
       closingReason: 'Encerrado automaticamente (fim do dia)',
       closedAt: closedAtStr,
+      closedAtMs: safeCloseTs,
       closedBy: 'Sistema (Automático - Fim do dia)',
       lastClosedAt: closedAtStr,
       lastClosedBy: 'Sistema (Automático - Fim do dia)',
@@ -1575,6 +1737,163 @@ export async function sweepEndOfDayAutoCloseForAllCompanies(
     console.warn('[AutoClose Fim do Dia] Falha ao listar empresas:', err);
   }
   return totalClosed;
+}
+
+export async function finalizeConversationAuthoritativelyOnServer(
+  rawCompanyId: string,
+  authBaseDir: string,
+  dataBaseDir: string,
+  params: {
+    conversationId?: string;
+    contactId?: string;
+    phone?: string;
+    closingReason?: string;
+    closingNote?: string;
+    closedBy?: string;
+    closedAt?: string;
+    closedAtMs?: number;
+    sysMessage?: Record<string, unknown>;
+    clientClosingMessage?: Record<string, unknown> | null;
+  }
+): Promise<{ finalizedCount: number; updatedAt: number }> {
+  const companyId = sanitizeCompanyId(rawCompanyId);
+  const rec = await loadCompanyWorkspaceRecord(companyId, authBaseDir, dataBaseDir);
+  if (!rec.workspace || !Array.isArray(rec.workspace.conversations)) {
+    return { finalizedCount: 0, updatedAt: rec.updatedAt };
+  }
+
+  const normPhone = (raw: unknown): string => {
+    const digits = typeof raw === 'string' ? raw.replace(/\D/g, '') : '';
+    if (!digits) return '';
+    const noBr = digits.startsWith('55') && digits.length >= 12 ? digits.slice(2) : digits;
+    if (noBr.length === 11 && noBr[2] === '9') return noBr.slice(0, 2) + noBr.slice(3);
+    return noBr.length >= 8 ? noBr.slice(-10) : noBr;
+  };
+
+  const targetConvId = (params.conversationId || '').trim();
+  const targetContactId = (params.contactId || '').trim();
+  const targetPhoneKey = normPhone(params.phone || targetContactId);
+  const nowMs = Math.max(Date.now(), Number(params.closedAtMs) || 0);
+  const closedAtStr =
+    (params.closedAt || '').trim() || formatServerTimeInTimezone(nowMs, 'America/Sao_Paulo');
+  const closedByStr = (params.closedBy || '').trim() || 'Atendente';
+  const closingReasonStr = (params.closingReason || '').trim() || 'Atendimento concluído';
+
+  const contacts = Array.isArray(rec.workspace.contacts)
+    ? (rec.workspace.contacts as Record<string, unknown>[])
+    : [];
+  const contactById = new Map<string, Record<string, unknown>>();
+  for (const c of contacts) {
+    if (c && typeof c.id === 'string') contactById.set(c.id, c);
+  }
+
+  let finalizedCount = 0;
+  const nextConvs = (rec.workspace.conversations as Record<string, unknown>[]).map((conv) => {
+    if (!conv || typeof conv !== 'object') return conv;
+    const cid = typeof conv.id === 'string' ? conv.id : '';
+    const cContactId = typeof conv.contactId === 'string' ? conv.contactId : '';
+    const ct = contactById.get(cContactId);
+    const cPhoneKey = normPhone(ct?.phone || ct?.whatsappJid || cContactId);
+
+    const matches =
+      (targetConvId && cid === targetConvId) ||
+      (targetContactId && cContactId === targetContactId) ||
+      (targetPhoneKey.length >= 8 && cPhoneKey === targetPhoneKey);
+
+    if (!matches) return conv;
+
+    finalizedCount += 1;
+    const msgs = Array.isArray(conv.messages)
+      ? (conv.messages as Record<string, unknown>[])
+      : [];
+    let maxExistingTs = 0;
+    for (const m of msgs) {
+      if (!m || typeof m !== 'object') continue;
+      if (typeof m.timestampMs === 'number' && m.timestampMs > maxExistingTs) {
+        maxExistingTs = m.timestampMs;
+      }
+      const mid = typeof m.id === 'string' ? m.id : '';
+      const ep = mid.match(/(?:^|[^\d])(\d{13})(?:[^\d]|$)/);
+      if (ep) {
+        const parsed = Number(ep[1]);
+        if (parsed > maxExistingTs && parsed < 4_000_000_000_000) {
+          maxExistingTs = parsed;
+        }
+      }
+    }
+    const safeCloseTs = Math.max(nowMs, maxExistingTs + 1000);
+    const sysId =
+      params.sysMessage && typeof params.sysMessage.id === 'string' && safeCloseTs <= nowMs
+        ? params.sysMessage.id
+        : `sys-close-${safeCloseTs}`;
+    const sysMsgObj: Record<string, unknown> = {
+      ...(params.sysMessage || {}),
+      id: sysId,
+      sender: 'system',
+      type: 'system',
+      text:
+        (params.sysMessage && typeof params.sysMessage.text === 'string'
+          ? params.sysMessage.text
+          : `Atendimento finalizado por ${closedByStr} · Motivo: ${closingReasonStr}${
+              params.closingNote ? ` (${params.closingNote})` : ''
+            }.`),
+      timestamp: closedAtStr,
+      timestampMs: safeCloseTs,
+    };
+
+    const nextMsgs = msgs.some((m) => m && m.id === sysId)
+      ? msgs.map((m) => (m && m.id === sysId ? { ...m, timestampMs: safeCloseTs } : m))
+      : [...msgs, sysMsgObj];
+
+    if (params.clientClosingMessage && typeof params.clientClosingMessage === 'object') {
+      const clientMsgId =
+        typeof params.clientClosingMessage.id === 'string' && safeCloseTs <= nowMs
+          ? params.clientClosingMessage.id
+          : `msg-close-${safeCloseTs + 1}`;
+      if (!nextMsgs.some((m) => m && m.id === clientMsgId)) {
+        nextMsgs.push({
+          ...params.clientClosingMessage,
+          id: clientMsgId,
+          timestamp: closedAtStr,
+          timestampMs: safeCloseTs + 1,
+        });
+      }
+    }
+
+    return {
+      ...conv,
+      status: 'finalizada',
+      unanswered: false,
+      unreadCount: 0,
+      claimedByAssignee: false,
+      claimedAt: undefined,
+      claimReleasedAt: safeCloseTs,
+      aiTriageStatus: undefined,
+      aiTriageTurns: 0,
+      closingReason: closingReasonStr,
+      closingNote: params.closingNote || undefined,
+      closedAt: closedAtStr,
+      closedAtMs: safeCloseTs,
+      closedBy: closedByStr,
+      lastClosedAt: closedAtStr,
+      lastClosedBy: closedByStr,
+      reopenedAt: undefined,
+      reopenedBy: undefined,
+      messages: nextMsgs.slice(-120),
+    };
+  });
+
+  if (finalizedCount === 0) {
+    return { finalizedCount: 0, updatedAt: rec.updatedAt };
+  }
+
+  const saved = await saveCompanyWorkspaceRecord(companyId, authBaseDir, dataBaseDir, {
+    workspace: {
+      ...rec.workspace,
+      conversations: nextConvs,
+    },
+  });
+  return { finalizedCount, updatedAt: saved.updatedAt };
 }
 
 function getDefaultPrimarySummary(): SaasCompanySummary {

@@ -1260,10 +1260,24 @@ export function isClosingLifecycleMessage(m: {
   ) {
     return true;
   }
+  const normTxt = mtxt
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
   if (
     m.sender === 'system' &&
     (mtxt.startsWith('Atendimento finalizado') ||
       mtxt.startsWith('Atendimento fechado'))
+  ) {
+    return true;
+  }
+  if (
+    m.sender === 'agent' &&
+    (normTxt.startsWith('seu atendimento foi finalizado') ||
+      normTxt.startsWith('atendimento foi finalizado') ||
+      normTxt.startsWith('atendimento finalizado') ||
+      normTxt.includes('seu atendimento foi finalizado. caso precise'))
   ) {
     return true;
   }
@@ -1549,6 +1563,7 @@ export function isHumanAttendantMessage(
     id?: string;
     sender?: string;
     senderName?: string;
+    text?: string;
   },
   aiAgentName?: string
 ): boolean {
@@ -1581,6 +1596,25 @@ export function isHumanAttendantMessage(
       .trim()
       .toLowerCase();
     if (normalizedAiName && normalizedSender === normalizedAiName) {
+      return false;
+    }
+  }
+  // Also recognize WhatsApp-echoed automated bot/closing messages (which arrive as wa-in-... without senderName)
+  const normText = (msg.text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\*/g, '')
+    .trim()
+    .toLowerCase();
+  if (normText) {
+    if (
+      normText.startsWith('seu atendimento foi finalizado') ||
+      normText.includes('seu atendimento foi finalizado. caso precise') ||
+      normText.includes('para agilizar seu atendimento, responda com o numero') ||
+      normText.includes('no momento estamos fora do nosso horario') ||
+      normText.includes('no momento estamos fora do hosso horario') ||
+      normText.includes('obrigado por entrar em contato') && normText.includes('fora do')
+    ) {
       return false;
     }
   }

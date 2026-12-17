@@ -59,6 +59,7 @@ import {
   extractCompanyIdFromReq,
   extractConnectionIdFromReq,
   extractWhatsAppSessionKeyFromReq,
+  finalizeConversationAuthoritativelyOnServer,
   getCachedWorkspaceTimestamps,
   getCompanyStoragePaths,
   getSeedWorkspaceForCompanySummary,
@@ -4231,6 +4232,45 @@ async function bootstrap(): Promise<void> {
       res.status(500).json({
         ok: false,
         error: 'Falha ao encerrar conversas de dias anteriores no servidor.',
+      });
+    }
+  });
+
+  app.post('/api/workspace/finalize-conversation', async (req: Request, res: Response) => {
+    const companyId = extractCompanyIdFromReq(req);
+    if (hasPostgresConfig() && !isPostgresReady()) {
+      await initPostgresStore();
+    }
+    try {
+      const body = (req.body || {}) as {
+        conversationId?: string;
+        contactId?: string;
+        phone?: string;
+        closingReason?: string;
+        closingNote?: string;
+        closedBy?: string;
+        closedAt?: string;
+        closedAtMs?: number;
+        sysMessage?: Record<string, unknown>;
+        clientClosingMessage?: Record<string, unknown> | null;
+      };
+      const result = await finalizeConversationAuthoritativelyOnServer(
+        companyId,
+        BASE_AUTH_DIR,
+        DATA_DIR,
+        body
+      );
+      res.json({
+        ok: true,
+        companyId,
+        finalizedCount: result.finalizedCount,
+        updatedAt: result.updatedAt,
+      });
+    } catch (err) {
+      console.error('[Workspace] Erro ao finalizar conversa no servidor:', err);
+      res.status(500).json({
+        ok: false,
+        error: 'Falha ao finalizar conversa no servidor.',
       });
     }
   });

@@ -470,6 +470,7 @@ export interface Conversation {
   closingReason?: string;
   closingNote?: string;
   closedAt?: string;
+  closedAtMs?: number;
   closedBy?: string;
   lastClosedAt?: string;
   lastClosedBy?: string;

@@ -2525,15 +2525,45 @@ export const CaixaEntradaScreen: React.FC = () => {
     const trimmedNote = closeNote.trim();
     const closedAtTime = formatCurrentTime();
     const nowMs = Date.now();
+    const targetContactId = activeConversation.contactId;
+    const normalizeFinishPhoneKey = (raw?: string): string => {
+      const digits = (raw || '').replace(/\D/g, '');
+      if (!digits) return '';
+      const noBr = digits.startsWith('55') && digits.length >= 12 ? digits.slice(2) : digits;
+      if (noBr.length === 11 && noBr[2] === '9') return noBr.slice(0, 2) + noBr.slice(3);
+      return noBr.length >= 8 ? noBr.slice(-10) : noBr;
+    };
+    const targetPhoneKey = normalizeFinishPhoneKey(
+      activeContact?.phone || activeContact?.whatsappJid || targetContactId
+    );
+    const computeSafeCloseTs = (msgs: ChatMessage[]): number => {
+      let maxExistingTs = 0;
+      for (const m of msgs || []) {
+        if (!m) continue;
+        if (typeof m.timestampMs === 'number' && m.timestampMs > maxExistingTs) {
+          maxExistingTs = m.timestampMs;
+        }
+        const parsedTs = parseMessageTimestampMs(
+          m.timestamp,
+          m.id,
+          activeContact?.createdAt
+        );
+        if (parsedTs > maxExistingTs && parsedTs < 4_000_000_000_000) {
+          maxExistingTs = parsedTs;
+        }
+      }
+      return Math.max(nowMs, maxExistingTs + 1000);
+    };
+    const safeCloseTs = computeSafeCloseTs(activeConversation.messages || []);
     const sysMsg: ChatMessage = {
-      id: `sys-${nowMs}`,
+      id: `sys-close-${safeCloseTs}`,
       sender: 'system',
       type: 'system',
       text: `Atendimento finalizado por ${activeUser.name} · Motivo: ${chosen.label}${
         trimmedNote ? ` (${trimmedNote})` : ''
       }.`,
       timestamp: closedAtTime,
-      timestampMs: nowMs,
+      timestampMs: safeCloseTs,
     };
 
     const isGroupChat = Boolean(
@@ -2555,65 +2585,127 @@ export const CaixaEntradaScreen: React.FC = () => {
 
     const clientClosingMsg: ChatMessage | null = shouldNotifyClient
       ? {
-          id: `msg-close-${nowMs + 1}`,
+          id: `msg-close-${safeCloseTs + 1}`,
           sender: 'agent',
           senderName: activeUser.name,
           type: 'text',
           text: closingTextToClient,
           timestamp: closedAtTime,
-          timestampMs: nowMs + 1,
+          timestampMs: safeCloseTs + 1,
           read: true,
         }
       : null;
 
     const finishedConvId = activeConversation.id;
-    const nextOpenConv =
-      filteredConversations.find(
-        (c) => c.id !== finishedConvId && c.status !== 'finalizada'
-      ) || null;
 
-    updateActiveCompany((comp) => ({
-      ...comp,
-      deals: activeContact
-        ? syncDealForConversationEvent(comp, {
-            conversationId: finishedConvId,
-            contactId: activeContact.id,
-            contactName: activeContact.name,
-            sectorId: activeConversation.sectorId,
-            event: 'finish',
-            targetStageId: chosen.targetStageId,
-            serviceHint: trimmedNote || activeConversation.lastMessage,
-          })
-        : comp.deals,
-      conversations: comp.conversations.map((c) =>
-        c.id === finishedConvId
-          ? {
+    updateActiveCompany(
+      (comp) => {
+        const contactById = new Map(comp.contacts.map((ct) => [ct.id, ct]));
+        return {
+          ...comp,
+          deals: activeContact
+            ? syncDealForConversationEvent(comp, {
+                conversationId: finishedConvId,
+                contactId: activeContact.id,
+                contactName: activeContact.name,
+                sectorId: activeConversation.sectorId,
+                event: 'finish',
+                targetStageId: chosen.targetStageId,
+                serviceHint: trimmedNote || activeConversation.lastMessage,
+              })
+            : comp.deals,
+          conversations: comp.conversations.map((c) => {
+            const ct = contactById.get(c.contactId);
+            const cPhoneKey = normalizeFinishPhoneKey(
+              ct?.phone || ct?.whatsappJid || c.contactId
+            );
+            const isSameThread =
+              c.id === finishedConvId ||
+              (targetContactId && c.contactId === targetContactId) ||
+              (targetPhoneKey.length >= 8 && cPhoneKey === targetPhoneKey);
+            if (!isSameThread) return c;
+            const convSafeTs = Math.max(
+              safeCloseTs,
+              computeSafeCloseTs(c.messages || [])
+            );
+            const convSysMsg: ChatMessage =
+              convSafeTs === safeCloseTs
+                ? sysMsg
+                : {
+                    ...sysMsg,
+                    id: `sys-close-${convSafeTs}`,
+                    timestampMs: convSafeTs,
+                  };
+            const convClientClosingMsg: ChatMessage | null = clientClosingMsg
+              ? convSafeTs === safeCloseTs
+                ? clientClosingMsg
+                : {
+                    ...clientClosingMsg,
+                    id: `msg-close-${convSafeTs + 1}`,
+                    timestampMs: convSafeTs + 1,
+                  }
+              : null;
+            return {
               ...c,
               status: 'finalizada',
               unanswered: false,
               unreadCount: 0,
               claimedByAssignee: false,
               claimedAt: undefined,
-              claimReleasedAt: Date.now(),
+              claimReleasedAt: convSafeTs,
               aiTriageStatus: undefined,
               aiTriageTurns: 0,
               closingReason: chosen.label,
               closingNote: trimmedNote || undefined,
               closedAt: closedAtTime,
+              closedAtMs: convSafeTs,
               closedBy: activeUser.name,
               lastClosedAt: closedAtTime,
               lastClosedBy: activeUser.name,
               reopenedAt: undefined,
               reopenedBy: undefined,
-              lastMessage: clientClosingMsg ? closingTextToClient : c.lastMessage,
-              lastMessageTime: clientClosingMsg ? closedAtTime : c.lastMessageTime,
-              messages: clientClosingMsg
-                ? [...c.messages, sysMsg, clientClosingMsg]
-                : [...c.messages, sysMsg],
-            }
-          : c
-      ),
-    }));
+              lastMessage: convClientClosingMsg
+                ? closingTextToClient
+                : c.lastMessage,
+              lastMessageTime: convClientClosingMsg
+                ? closedAtTime
+                : c.lastMessageTime,
+              messages: convClientClosingMsg
+                ? [...c.messages, convSysMsg, convClientClosingMsg]
+                : [...c.messages, convSysMsg],
+            };
+          }),
+        };
+      },
+      { immediate: true }
+    );
+
+    // Also finalize authoritatively on the backend (including any duplicate phone records in Postgres/disk)
+    void fetch(
+      `/api/workspace/finalize-conversation?companyId=${encodeURIComponent(
+        activeCompany.id
+      )}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Company-Id': activeCompany.id,
+        },
+        body: JSON.stringify({
+          companyId: activeCompany.id,
+          conversationId: finishedConvId,
+          contactId: targetContactId,
+          phone: activeContact?.phone || activeContact?.whatsappJid || '',
+          closingReason: chosen.label,
+          closingNote: trimmedNote || undefined,
+          closedBy: activeUser.name,
+          closedAt: closedAtTime,
+          closedAtMs: safeCloseTs,
+          sysMessage: sysMsg,
+          clientClosingMessage: clientClosingMsg,
+        }),
+      }
+    ).catch(() => {});
 
     setSelectedConversationId(null);
     setMobileView('list');

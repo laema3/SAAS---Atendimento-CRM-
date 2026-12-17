@@ -1093,7 +1093,22 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
     if (!existing) {
       convByPhoneOrId.set(dedupeKey, conv);
     } else {
-      const combinedMessages = mergeMessages(existing.messages, conv.messages);
+      const combinedMessages = mergeMessages(existing.messages, conv.messages).sort(
+        (a, b) => {
+          const getSafeTs = (m: Conversation['messages'][number]): number => {
+            if (typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000) {
+              return m.timestampMs;
+            }
+            const raw = (m.timestamp || '').trim().toLowerCase();
+            if (raw === 'agora' || raw === 'hoje') {
+              const ep = (m.id || '').match(/(?:^|-)(\d{13})(?:-|$)/);
+              return ep ? Number(ep[1]) : 0;
+            }
+            return parseMessageTimestampMs(m.timestamp, m.id);
+          };
+          return getSafeTs(a) - getSafeTs(b);
+        }
+      );
       const lastMsgObj = combinedMessages[combinedMessages.length - 1];
       const existingClaimed = Boolean(existing.claimedByAssignee && existing.assigneeId);
       const convClaimed = Boolean(conv.claimedByAssignee && conv.assigneeId);
@@ -1108,22 +1123,120 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
       const primary = preferNew ? conv : existing;
       const secondary = preferNew ? existing : conv;
 
-      convByPhoneOrId.set(dedupeKey, {
-        ...secondary,
-        ...primary,
-        assigneeId: primary.assigneeId || secondary.assigneeId || '',
-        claimedByAssignee: primary.claimedByAssignee ?? secondary.claimedByAssignee,
-        claimedAt: Math.max(existing.claimedAt || 0, conv.claimedAt || 0) || undefined,
-        claimReleasedAt:
-          Math.max(existing.claimReleasedAt || 0, conv.claimReleasedAt || 0) || undefined,
-        sectorId: primary.assigneeId ? primary.sectorId : (secondary.sectorId || primary.sectorId),
-        transfersCount: Math.max(existing.transfersCount || 0, conv.transfersCount || 0),
-        unreadCount: Math.max(existing.unreadCount || 0, conv.unreadCount || 0),
-        unanswered: existing.unanswered || conv.unanswered,
-        lastMessage: lastMsgObj?.text || primary.lastMessage || secondary.lastMessage,
-        lastMessageTime: lastMsgObj?.timestamp || primary.lastMessageTime || secondary.lastMessageTime,
-        messages: combinedMessages,
-      });
+      const maxClosedAtMs = Math.max(existing.closedAtMs || 0, conv.closedAtMs || 0);
+      const closedByLifecycle = isConversationLatestLifecycleClosed(combinedMessages);
+      const hasClientOrReopenAfterClose =
+        maxClosedAtMs > 0 &&
+        combinedMessages.some((m) => {
+          if (!m) return false;
+          const ts =
+            typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
+              ? m.timestampMs
+              : 0;
+          if (ts <= maxClosedAtMs + 2000) return false;
+          return m.sender === 'client' || isReopenLifecycleMessage(m);
+        });
+      const shouldStayClosed =
+        closedByLifecycle ||
+        ((existing.status === 'finalizada' || conv.status === 'finalizada') &&
+          maxClosedAtMs > 0 &&
+          !hasClientOrReopenAfterClose);
+      const closedSrc =
+        conv.status === 'finalizada' &&
+        (conv.closedAtMs || 0) >= (existing.closedAtMs || 0)
+          ? conv
+          : existing.status === 'finalizada'
+          ? existing
+          : primary;
+
+      convByPhoneOrId.set(
+        dedupeKey,
+        shouldStayClosed
+          ? {
+              ...secondary,
+              ...primary,
+              status: 'finalizada',
+              assigneeId: primary.assigneeId || secondary.assigneeId || '',
+              claimedByAssignee: false,
+              claimedAt: undefined,
+              claimReleasedAt:
+                Math.max(
+                  existing.claimReleasedAt || 0,
+                  conv.claimReleasedAt || 0,
+                  maxClosedAtMs
+                ) || undefined,
+              sectorId: primary.assigneeId
+                ? primary.sectorId
+                : secondary.sectorId || primary.sectorId,
+              transfersCount: Math.max(
+                existing.transfersCount || 0,
+                conv.transfersCount || 0
+              ),
+              unreadCount: 0,
+              unanswered: false,
+              closedAt: closedSrc.closedAt || primary.closedAt || secondary.closedAt,
+              closedAtMs: maxClosedAtMs || undefined,
+              closedBy: closedSrc.closedBy || primary.closedBy || secondary.closedBy,
+              lastClosedAt:
+                closedSrc.closedAt ||
+                closedSrc.lastClosedAt ||
+                primary.lastClosedAt ||
+                secondary.lastClosedAt,
+              lastClosedBy:
+                closedSrc.closedBy ||
+                closedSrc.lastClosedBy ||
+                primary.lastClosedBy ||
+                secondary.lastClosedBy,
+              closingReason:
+                closedSrc.closingReason ||
+                primary.closingReason ||
+                secondary.closingReason,
+              closingNote:
+                closedSrc.closingNote || primary.closingNote || secondary.closingNote,
+              reopenedAt: undefined,
+              reopenedBy: undefined,
+              lastMessage:
+                lastMsgObj?.text || primary.lastMessage || secondary.lastMessage,
+              lastMessageTime:
+                lastMsgObj?.timestamp ||
+                primary.lastMessageTime ||
+                secondary.lastMessageTime,
+              messages: combinedMessages,
+            }
+          : {
+              ...secondary,
+              ...primary,
+              assigneeId: primary.assigneeId || secondary.assigneeId || '',
+              claimedByAssignee:
+                primary.claimedByAssignee ?? secondary.claimedByAssignee,
+              claimedAt:
+                Math.max(existing.claimedAt || 0, conv.claimedAt || 0) || undefined,
+              claimReleasedAt:
+                Math.max(
+                  existing.claimReleasedAt || 0,
+                  conv.claimReleasedAt || 0
+                ) || undefined,
+              sectorId: primary.assigneeId
+                ? primary.sectorId
+                : secondary.sectorId || primary.sectorId,
+              transfersCount: Math.max(
+                existing.transfersCount || 0,
+                conv.transfersCount || 0
+              ),
+              unreadCount: Math.max(
+                existing.unreadCount || 0,
+                conv.unreadCount || 0
+              ),
+              unanswered: existing.unanswered || conv.unanswered,
+              lastMessage:
+                lastMsgObj?.text || primary.lastMessage || secondary.lastMessage,
+              lastMessageTime:
+                lastMsgObj?.timestamp ||
+                primary.lastMessageTime ||
+                secondary.lastMessageTime,
+              messages: combinedMessages,
+            }
+      );
     }
   }
 
@@ -2667,11 +2780,18 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (mergedMsgs.length > (rc.messages || []).length) {
           restoredFromLocal = true;
         }
-        mergedMsgs.sort((a, b) => {
-          const ta = a.timestampMs || parseMessageTimestampMs(a.timestamp, a.id);
-          const tb = b.timestampMs || parseMessageTimestampMs(b.timestamp, b.id);
-          return ta - tb;
-        });
+        const getSafeMergeMsgTs = (m: Conversation['messages'][number]): number => {
+          if (typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000) {
+            return m.timestampMs;
+          }
+          const raw = (m.timestamp || '').trim().toLowerCase();
+          if (raw === 'agora' || raw === 'hoje') {
+            const ep = (m.id || '').match(/(?:^|-)(\d{13})(?:-|$)/);
+            return ep ? Number(ep[1]) : 0;
+          }
+          return parseMessageTimestampMs(m.timestamp, m.id);
+        };
+        mergedMsgs.sort((a, b) => getSafeMergeMsgTs(a) - getSafeMergeMsgTs(b));
         const lastMsgObj = mergedMsgs[mergedMsgs.length - 1];
         const getConvClaimTs = (conv: Conversation): number => {
           let latest = typeof conv.claimedAt === 'number' && conv.claimedAt > 0 ? conv.claimedAt : 0;
@@ -2755,7 +2875,20 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             baseConv = rc;
           }
         }
-        const closedByLifecycle = isConversationLatestLifecycleClosed(mergedMsgs);
+        const maxClosedAtMs = Math.max(lc.closedAtMs || 0, rc.closedAtMs || 0);
+        const hasClientOrReopenAfterClose =
+          maxClosedAtMs > 0 &&
+          mergedMsgs.some((m) => {
+            if (!m) return false;
+            const ts = getSafeMergeMsgTs(m);
+            if (ts <= maxClosedAtMs + 2000) return false;
+            return m.sender === 'client' || isReopenLifecycleMessage(m);
+          });
+        const closedByLifecycle =
+          isConversationLatestLifecycleClosed(mergedMsgs) ||
+          ((lc.status === 'finalizada' || rc.status === 'finalizada') &&
+            maxClosedAtMs > 0 &&
+            !hasClientOrReopenAfterClose);
         const closedSource =
           lc.status === 'finalizada'
             ? lc
@@ -2777,6 +2910,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               aiTriageStatus: undefined,
               aiTriageTurns: 0,
               closedAt: resolvedClosedAtVal,
+              closedAtMs: maxClosedAtMs || closedSource.closedAtMs || undefined,
               closedBy: resolvedClosedByVal,
               lastClosedAt:
                 resolvedClosedAtVal ||
@@ -3041,11 +3175,22 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (mergedMsgs.length > (rc.messages || []).length) {
               anyLocalOperationalPreserved = true;
             }
-            mergedMsgs.sort((a, b) => {
-              const ta = a.timestampMs || parseMessageTimestampMs(a.timestamp, a.id);
-              const tb = b.timestampMs || parseMessageTimestampMs(b.timestamp, b.id);
-              return ta - tb;
-            });
+            const getSafeRemoteMergeMsgTs = (
+              m: Conversation['messages'][number]
+            ): number => {
+              if (typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000) {
+                return m.timestampMs;
+              }
+              const raw = (m.timestamp || '').trim().toLowerCase();
+              if (raw === 'agora' || raw === 'hoje') {
+                const ep = (m.id || '').match(/(?:^|-)(\d{13})(?:-|$)/);
+                return ep ? Number(ep[1]) : 0;
+              }
+              return parseMessageTimestampMs(m.timestamp, m.id);
+            };
+            mergedMsgs.sort(
+              (a, b) => getSafeRemoteMergeMsgTs(a) - getSafeRemoteMergeMsgTs(b)
+            );
             const lastMsgObj = mergedMsgs[mergedMsgs.length - 1];
             const getConvClaimTs = (conv: Conversation): number => {
               let latest = typeof conv.claimedAt === 'number' && conv.claimedAt > 0 ? conv.claimedAt : 0;
@@ -3145,7 +3290,25 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               hasPendingLocalWorkspaceEditRef.current = true;
               immediatePushRequestedRef.current = true;
             }
-            const closedByLifecycle = isConversationLatestLifecycleClosed(mergedMsgs);
+            const maxClosedAtMs = Math.max(lc.closedAtMs || 0, rc.closedAtMs || 0);
+            const hasClientOrReopenAfterClose =
+              maxClosedAtMs > 0 &&
+              mergedMsgs.some((m) => {
+                if (!m) return false;
+                const ts = getSafeRemoteMergeMsgTs(m);
+                if (ts <= maxClosedAtMs + 2000) return false;
+                return m.sender === 'client' || isReopenLifecycleMessage(m);
+              });
+            const closedByLifecycle =
+              isConversationLatestLifecycleClosed(mergedMsgs) ||
+              ((lc.status === 'finalizada' || rc.status === 'finalizada') &&
+                maxClosedAtMs > 0 &&
+                !hasClientOrReopenAfterClose);
+            if (closedByLifecycle && rc.status !== 'finalizada') {
+              anyLocalOperationalPreserved = true;
+              hasPendingLocalWorkspaceEditRef.current = true;
+              immediatePushRequestedRef.current = true;
+            }
             const closedSource =
               lc.status === 'finalizada'
                 ? lc
@@ -3169,6 +3332,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     aiTriageStatus: undefined,
                     aiTriageTurns: 0,
                     closedAt: resolvedClosedAtVal,
+                    closedAtMs: maxClosedAtMs || closedSource.closedAtMs || undefined,
                     closedBy: resolvedClosedByVal,
                     lastClosedAt:
                       resolvedClosedAtVal ||
@@ -4547,17 +4711,38 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           continue;
         }
         if (isFromMeMsg) {
-          const trimmedTxt = (msg.text || '').trim();
+          const normOutboundTxt = (msg.text || '')
+            .replace(/\s+/g, ' ')
+            .replace(/\*/g, '')
+            .trim()
+            .toLowerCase();
           const duplicateOutbound = conv.messages.some((m) => {
             if (m.sender === 'client') return false;
-            if ((m.text || '').trim() !== trimmedTxt) return false;
+            const existingNorm = (m.text || '')
+              .replace(/\s+/g, ' ')
+              .replace(/\*/g, '')
+              .trim()
+              .toLowerCase();
+            if (!normOutboundTxt || existingNorm !== normOutboundTxt) return false;
             const existingTs =
               typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
                 ? m.timestampMs
                 : parseMessageTimestampMs(m.timestamp, m.id, resolvedContact.createdAt);
-            return Math.abs(existingTs - msg.timestamp) <= 120_000;
+            return Math.abs(existingTs - msg.timestamp) <= 600_000;
           });
           if (duplicateOutbound) continue;
+          // If this conversation is already finalized and WhatsApp echoes back a closing notice
+          // or an old automated bot message, skip appending it as a human attendant message
+          if (
+            conv.status === 'finalizada' &&
+            (normOutboundTxt.startsWith('seu atendimento foi finalizado') ||
+              normOutboundTxt.includes('seu atendimento foi finalizado. caso precise') ||
+              (typeof conv.closedAtMs === 'number' &&
+                conv.closedAtMs > 0 &&
+                msg.timestamp <= conv.closedAtMs + 60_000))
+          ) {
+            continue;
+          }
         }
 
         const wasFinished = conv.status === 'finalizada';
