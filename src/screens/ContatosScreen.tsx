@@ -3,7 +3,7 @@ import { MessageSquare, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react'
 import { ContactAvatar } from '../components/ContactAvatar';
 import { useCrm } from '../context/CrmContext';
 import { NICHE_META } from '../data/seedData';
-import { Contact, getCompanyWhatsAppLines } from '../types/crm';
+import { Contact, getCompanyWhatsAppLines, isWhatsAppLineConnected } from '../types/crm';
 import { maskPhoneForRole } from '../utils/crmHelpers';
 
 export const ContatosScreen: React.FC = () => {
@@ -353,7 +353,10 @@ export const ContatosScreen: React.FC = () => {
                             phone={ct.phone}
                             jid={ct.whatsappJid}
                             avatarUrl={ct.avatarUrl}
-                            whatsappConnected={activeCompany.whatsapp.status === 'conectado'}
+                            whatsappConnected={isWhatsAppLineConnected(
+                              activeCompany,
+                              ct.connectionId
+                            )}
                             sizeClass="w-9 h-9"
                             textSizeClass="text-xs"
                           />

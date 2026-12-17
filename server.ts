@@ -49,7 +49,9 @@ import {
   initPostgresStore,
   isPostgresReady,
   pgDeleteRecord,
+  pgGetAvatar,
   pgGetRecord,
+  pgSetAvatar,
   pgSetRecord,
 } from './server/postgresStore.ts';
 import {
@@ -1367,12 +1369,9 @@ async function upsertContactRecord(input: {
     bestName = phone;
   }
 
-  let avatarUrl = existing?.avatarUrl;
-  if (sock && jid) {
-    try {
-      avatarUrl = await sock.profilePictureUrl(jid, 'preview').catch(() => undefined);
-    } catch {}
-  }
+  // Do NOT flood sock.profilePictureUrl() during bulk contact ingestion (triggers WhatsApp rate limits).
+  // Contact avatars are fetched on-demand with throttling + PostgreSQL/disk caching via /api/whatsapp/avatar.
+  const avatarUrl = existing?.avatarUrl;
 
   const record: SyncedWaContact = {
     id: key,
@@ -3079,6 +3078,10 @@ async function startBaileysSession(forceFresh = false): Promise<void> {
         state.qrUpdatedAt = null;
         state.lastError = null;
         state.lastSync = formatNowBr();
+        // Clear any negative avatar cache entries on reconnect so photos fetch fresh immediately
+        for (const [k, entry] of avatarCache.entries()) {
+          if (entry.notFound) avatarCache.delete(k);
+        }
         schedulePersistAuthDirToPostgres();
         if (socket.user?.id) {
           const connectedPhone = formatBrPhone(socket.user.id);
@@ -3272,10 +3275,10 @@ const avatarInFlight = new Map<
   Promise<{ buffer: Buffer; contentType: string } | null>
 >();
 const AVATAR_FOUND_TTL_MS = 6 * 60 * 60 * 1000;
-const AVATAR_DISK_FRESH_TTL_MS = 24 * 60 * 60 * 1000;
-const AVATAR_MISS_TTL_MS = 3 * 60 * 1000;
-const MAX_AVATAR_CACHE_ENTRIES = 500;
-const MAX_CONCURRENT_AVATAR_FETCHES = 4;
+const AVATAR_PERSISTED_FRESH_TTL_MS = 24 * 60 * 60 * 1000;
+const AVATAR_MISS_TTL_MS = 5 * 60 * 1000;
+const MAX_AVATAR_CACHE_ENTRIES = 600;
+const MAX_CONCURRENT_AVATAR_FETCHES = 6;
 let activeAvatarFetches = 0;
 const avatarFetchWaitQueue: Array<() => void> = [];
 
@@ -3318,11 +3321,17 @@ function detectImageContentType(buf: Buffer): string {
   return 'image/jpeg';
 }
 
-const AVATAR_DISK_DIR = path.join(DATA_DIR, 'avatars', sanitizeCompanyId(rawCompanyId));
+// Share persisted avatar cache across all WhatsApp lines of the same company
+const AVATAR_COMPANY_BASE_ID = sanitizeCompanyId(rawCompanyId).split('__')[0] || sanitizeCompanyId(rawCompanyId);
+const AVATAR_DISK_DIR = path.join(DATA_DIR, 'avatars', AVATAR_COMPANY_BASE_ID);
 
 function getAvatarDiskFilePath(cacheKey: string): string {
   const safeFile = cacheKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
   return path.join(AVATAR_DISK_DIR, `${safeFile}.img`);
+}
+
+function getAvatarPgKey(cacheKey: string): string {
+  return `${AVATAR_COMPANY_BASE_ID}:${cacheKey}`;
 }
 
 function readAvatarFromDisk(
@@ -3334,7 +3343,7 @@ function readAvatarFromDisk(
     if (!fs.existsSync(filePath)) return null;
     const stat = fs.statSync(filePath);
     if (!stat.size) return null;
-    const isFresh = Date.now() - stat.mtimeMs < AVATAR_DISK_FRESH_TTL_MS;
+    const isFresh = Date.now() - stat.mtimeMs < AVATAR_PERSISTED_FRESH_TTL_MS;
     if (!isFresh && !allowStale) return null;
     const buffer = fs.readFileSync(filePath);
     if (!buffer.length) return null;
@@ -3359,25 +3368,160 @@ function writeAvatarToDisk(cacheKey: string, buffer: Buffer): void {
   }
 }
 
+function setMemoryAvatarCache(
+  cacheKey: string,
+  entry: { buffer?: Buffer; contentType?: string; notFound?: boolean; fetchedAt: number }
+): void {
+  if (avatarCache.size >= MAX_AVATAR_CACHE_ENTRIES) {
+    const oldestKey = avatarCache.keys().next().value;
+    if (oldestKey) avatarCache.delete(oldestKey);
+  }
+  avatarCache.set(cacheKey, entry);
+}
+
+function normalizeAvatarJidCandidate(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  // Strip device suffix like 5511999999999:12@s.whatsapp.net -> 5511999999999@s.whatsapp.net
+  const stripped = trimmed.replace(/:(\d+)@/, '@');
+  if (/^\d{8,20}@(s\.whatsapp\.net|lid)$/.test(stripped)) return stripped;
+  if (/^[\d-]+@g\.us$/.test(stripped)) return stripped;
+  return '';
+}
+
+function isDefinitiveAvatarNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as {
+    data?: unknown;
+    statusCode?: unknown;
+    output?: { statusCode?: unknown };
+    message?: unknown;
+  };
+  const code = Number(e.data ?? e.statusCode ?? e.output?.statusCode ?? 0);
+  if (code === 401 || code === 404) return true;
+  const msg = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+  return (
+    msg.includes('item-not-found') ||
+    msg.includes('not-authorized') ||
+    msg.includes('404') ||
+    msg.includes('401')
+  );
+}
+
+function buildAvatarLookupKeys(rawPhone: string, cleanJid: string): {
+  primaryKey: string;
+  lookupKeys: string[];
+  normalizedDigits: string;
+} {
+  const keys = new Set<string>();
+  const rawDigits = extractDigits(rawPhone || cleanJid);
+
+  // Resolve LID -> phone digits if known
+  let resolvedDigits = rawDigits;
+  if (cleanJid.endsWith('@lid')) {
+    const mappedPn = lidToPnMap.get(extractDigits(cleanJid));
+    if (mappedPn) {
+      resolvedDigits = mappedPn;
+    }
+  }
+
+  // Canonical Brazilian normalization (10/11 digits -> 55 + digits)
+  const brCandidates = resolvedDigits ? buildBrazilianPhoneCandidates(resolvedDigits) : [];
+  for (const cand of brCandidates) {
+    keys.add(cand);
+  }
+  if (resolvedDigits) keys.add(resolvedDigits);
+  if (rawDigits) keys.add(rawDigits);
+
+  const normalizedJid = normalizeAvatarJidCandidate(cleanJid);
+  if (normalizedJid && normalizedJid.endsWith('@g.us')) {
+    keys.add(normalizedJid);
+  } else if (normalizedJid && keys.size === 0) {
+    keys.add(normalizedJid);
+  }
+
+  const lookupKeys = Array.from(keys);
+  const primaryKey = brCandidates[0] || resolvedDigits || rawDigits || normalizedJid;
+  return {
+    primaryKey,
+    lookupKeys,
+    normalizedDigits: brCandidates[0] || resolvedDigits || rawDigits,
+  };
+}
+
+async function readPersistedAvatar(
+  lookupKeys: string[],
+  allowStale: boolean
+): Promise<{ buffer: Buffer; contentType: string; isFresh: boolean; matchedKey: string } | null> {
+  // 1. Check fast local disk first
+  for (const key of lookupKeys) {
+    const disk = readAvatarFromDisk(key, allowStale);
+    if (disk) {
+      return { ...disk, matchedKey: key };
+    }
+  }
+  // 2. Check PostgreSQL persistent avatar table (survives Railway/Cloud Run container deploys!)
+  if (isPostgresReady()) {
+    for (const key of lookupKeys) {
+      const pgHit = await pgGetAvatar(getAvatarPgKey(key));
+      if (pgHit) {
+        const isFresh = Date.now() - pgHit.updatedAt < AVATAR_PERSISTED_FRESH_TTL_MS;
+        if (!isFresh && !allowStale) continue;
+        // Warm local disk for instant subsequent reads
+        writeAvatarToDisk(key, pgHit.buffer);
+        return {
+          buffer: pgHit.buffer,
+          contentType: pgHit.contentType || detectImageContentType(pgHit.buffer),
+          isFresh,
+          matchedKey: key,
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function persistAvatarEverywhere(
+  primaryKey: string,
+  buffer: Buffer,
+  contentType: string
+): void {
+  setMemoryAvatarCache(primaryKey, { buffer, contentType, fetchedAt: Date.now() });
+  writeAvatarToDisk(primaryKey, buffer);
+  if (isPostgresReady()) {
+    void pgSetAvatar(getAvatarPgKey(primaryKey), buffer, contentType, Date.now());
+  }
+}
+
 async function getContactAvatarBuffer(
   rawPhone: string,
   rawJid?: string
 ): Promise<{ buffer: Buffer; contentType: string } | null> {
   const cleanJid = typeof rawJid === 'string' ? rawJid.trim() : '';
-  const digits = extractDigits(rawPhone || cleanJid);
-  const cacheKey = digits || cleanJid;
-  if (!cacheKey) return null;
+  const { primaryKey, lookupKeys, normalizedDigits } = buildAvatarLookupKeys(rawPhone, cleanJid);
+  if (!primaryKey) return null;
 
   const now = Date.now();
-  const cached = avatarCache.get(cacheKey);
-  if (cached) {
+  const isConnectedNow = Boolean(sock && state.status === 'connected');
+
+  // 1. Fast RAM cache lookup across canonical keys
+  for (const key of lookupKeys) {
+    const cached = avatarCache.get(key);
+    if (!cached) continue;
     const ttl = cached.notFound ? AVATAR_MISS_TTL_MS : AVATAR_FOUND_TTL_MS;
     if (now - cached.fetchedAt < ttl) {
       if (cached.notFound || !cached.buffer) {
-        // Still try disk cache if we somehow have a previously persisted image
-        const diskFallback = readAvatarFromDisk(cacheKey, true);
-        if (diskFallback) {
-          return { buffer: diskFallback.buffer, contentType: diskFallback.contentType };
+        const persistedFallback = await readPersistedAvatar(lookupKeys, true);
+        if (persistedFallback) {
+          setMemoryAvatarCache(primaryKey, {
+            buffer: persistedFallback.buffer,
+            contentType: persistedFallback.contentType,
+            fetchedAt: now,
+          });
+          return {
+            buffer: persistedFallback.buffer,
+            contentType: persistedFallback.contentType,
+          };
         }
         return null;
       }
@@ -3388,29 +3532,36 @@ async function getContactAvatarBuffer(
     }
   }
 
-  // Serve immediately from persistent disk cache if fresh (survives server restarts & updates!)
-  const isConnectedNow = Boolean(sock && state.status === 'connected');
-  const diskCached = readAvatarFromDisk(cacheKey, !isConnectedNow);
-  if (diskCached) {
-    if (avatarCache.size >= MAX_AVATAR_CACHE_ENTRIES) {
-      const oldestKey = avatarCache.keys().next().value;
-      if (oldestKey) avatarCache.delete(oldestKey);
-    }
-    avatarCache.set(cacheKey, {
-      buffer: diskCached.buffer,
-      contentType: diskCached.contentType,
+  // 2. Serve immediately from persistent disk or PostgreSQL (survives every deploy/restart!)
+  const persisted = await readPersistedAvatar(lookupKeys, true);
+  if (persisted) {
+    setMemoryAvatarCache(primaryKey, {
+      buffer: persisted.buffer,
+      contentType: persisted.contentType,
       fetchedAt: now,
     });
+    // If stale (>24h) and WhatsApp is connected, trigger non-blocking background refresh
+    if (!persisted.isFresh && isConnectedNow && !avatarInFlight.has(primaryKey)) {
+      void fetchLiveContactAvatarFromWhatsApp(primaryKey, cleanJid, normalizedDigits, lookupKeys);
+    }
     return {
-      buffer: diskCached.buffer,
-      contentType: diskCached.contentType,
+      buffer: persisted.buffer,
+      contentType: persisted.contentType,
     };
   }
 
   if (!isConnectedNow || !sock) return null;
 
-  // Deduplicate concurrent requests for the same contact
-  const existingPromise = avatarInFlight.get(cacheKey);
+  return fetchLiveContactAvatarFromWhatsApp(primaryKey, cleanJid, normalizedDigits, lookupKeys);
+}
+
+function fetchLiveContactAvatarFromWhatsApp(
+  primaryKey: string,
+  cleanJid: string,
+  normalizedDigits: string,
+  lookupKeys: string[]
+): Promise<{ buffer: Buffer; contentType: string } | null> {
+  const existingPromise = avatarInFlight.get(primaryKey);
   if (existingPromise) {
     return existingPromise;
   }
@@ -3420,85 +3571,94 @@ async function getContactAvatarBuffer(
     try {
       const activeSock = sock;
       if (!activeSock || state.status !== 'connected') {
-        const staleDisk = readAvatarFromDisk(cacheKey, true);
-        return staleDisk
-          ? { buffer: staleDisk.buffer, contentType: staleDisk.contentType }
-          : null;
+        const stale = await readPersistedAvatar(lookupKeys, true);
+        return stale ? { buffer: stale.buffer, contentType: stale.contentType } : null;
       }
 
-      // Build ordered candidate JIDs (explicit JID, resolved LID -> PN, and Brazilian 12/13-digit variants)
+      // Build ordered candidate JIDs (explicit JID, resolved LID -> PN, contactsStore JID, Brazilian 12/13-digit variants)
       const candidateJids = new Set<string>();
-      if (cleanJid && isValidTargetJid(cleanJid)) {
-        candidateJids.add(cleanJid);
-        if (cleanJid.endsWith('@lid')) {
-          const lidDigits = extractDigits(cleanJid);
+      const normalizedCleanJid = normalizeAvatarJidCandidate(cleanJid);
+      if (normalizedCleanJid) {
+        if (normalizedCleanJid.endsWith('@lid')) {
+          const lidDigits = extractDigits(normalizedCleanJid);
           const mappedPn = lidToPnMap.get(lidDigits);
           if (mappedPn) {
-            candidateJids.add(`${mappedPn}@s.whatsapp.net`);
+            for (const phoneCand of buildBrazilianPhoneCandidates(mappedPn)) {
+              candidateJids.add(`${phoneCand}@s.whatsapp.net`);
+            }
           }
+          candidateJids.add(normalizedCleanJid);
+        } else {
+          candidateJids.add(normalizedCleanJid);
         }
       }
-      if (digits) {
-        const stored = contactsStore.get(digits);
-        if (stored?.jid && isValidTargetJid(stored.jid)) {
-          candidateJids.add(stored.jid);
+
+      for (const k of lookupKeys) {
+        const stored = contactsStore.get(k);
+        if (stored?.jid) {
+          const nj = normalizeAvatarJidCandidate(stored.jid);
+          if (nj) candidateJids.add(nj);
         }
-        for (const phoneCand of buildBrazilianPhoneCandidates(digits)) {
+      }
+
+      if (normalizedDigits) {
+        for (const phoneCand of buildBrazilianPhoneCandidates(normalizedDigits)) {
           candidateJids.add(`${phoneCand}@s.whatsapp.net`);
         }
       }
 
       let ppUrl: string | undefined;
-      let anyTimedOut = false;
+      let anyTransientFailure = false;
+      let definitiveNotFoundCount = 0;
 
       for (const jidCandidate of candidateJids) {
         try {
-          let timedOut = false;
-          const url = await Promise.race<string | undefined>([
+          let outcome: { url?: string; transient?: boolean; notFound?: boolean } = {};
+          outcome = await Promise.race<typeof outcome>([
             activeSock
               .profilePictureUrl(jidCandidate, 'preview')
-              .catch(() => undefined),
-            new Promise<undefined>((resolve) =>
-              setTimeout(() => {
-                timedOut = true;
-                resolve(undefined);
-              }, 6000)
+              .then((url) => ({ url }))
+              .catch((err: unknown) => {
+                if (isDefinitiveAvatarNotFoundError(err)) {
+                  return { notFound: true };
+                }
+                return { transient: true };
+              }),
+            new Promise<typeof outcome>((resolve) =>
+              setTimeout(() => resolve({ transient: true }), 8000)
             ),
           ]);
-          if (timedOut) {
-            anyTimedOut = true;
+          if (outcome.transient) {
+            anyTransientFailure = true;
+          } else if (outcome.notFound) {
+            definitiveNotFoundCount += 1;
           }
-          if (url && /^https:\/\//i.test(url)) {
-            ppUrl = url;
+          if (outcome.url && /^https:\/\//i.test(outcome.url)) {
+            ppUrl = outcome.url;
             break;
           }
         } catch {
-          // Try next candidate JID
+          anyTransientFailure = true;
         }
       }
 
       if (!ppUrl) {
-        // Never poison negative cache if a lookup timed out (common right after reconnect bursts)
-        if (!anyTimedOut) {
-          if (avatarCache.size >= MAX_AVATAR_CACHE_ENTRIES) {
-            const oldestKey = avatarCache.keys().next().value;
-            if (oldestKey) avatarCache.delete(oldestKey);
-          }
-          avatarCache.set(cacheKey, { notFound: true, fetchedAt: Date.now() });
+        // ONLY cache negative result if WhatsApp definitively reported 401/404 with ZERO transient/timeout errors!
+        if (!anyTransientFailure && definitiveNotFoundCount > 0) {
+          setMemoryAvatarCache(primaryKey, { notFound: true, fetchedAt: Date.now() });
         }
-        const staleDisk = readAvatarFromDisk(cacheKey, true);
-        return staleDisk
-          ? { buffer: staleDisk.buffer, contentType: staleDisk.contentType }
-          : null;
+        const stale = await readPersistedAvatar(lookupKeys, true);
+        return stale ? { buffer: stale.buffer, contentType: stale.contentType } : null;
       }
 
       try {
         const resp = await fetch(ppUrl, {
-          signal: AbortSignal.timeout(6000),
+          signal: AbortSignal.timeout(8000),
           headers: { 'User-Agent': 'WhatsApp/2.24' },
         });
         if (!resp.ok) {
-          return null;
+          const stale = await readPersistedAvatar(lookupKeys, true);
+          return stale ? { buffer: stale.buffer, contentType: stale.contentType } : null;
         }
         const contentType = resp.headers.get('content-type') || 'image/jpeg';
         const arrBuf = await resp.arrayBuffer();
@@ -3506,26 +3666,19 @@ async function getContactAvatarBuffer(
         if (buffer.length === 0) {
           return null;
         }
-        if (avatarCache.size >= MAX_AVATAR_CACHE_ENTRIES) {
-          const oldestKey = avatarCache.keys().next().value;
-          if (oldestKey) avatarCache.delete(oldestKey);
-        }
-        avatarCache.set(cacheKey, { buffer, contentType, fetchedAt: Date.now() });
-        writeAvatarToDisk(cacheKey, buffer);
+        persistAvatarEverywhere(primaryKey, buffer, contentType);
         return { buffer, contentType };
       } catch {
-        const staleDisk = readAvatarFromDisk(cacheKey, true);
-        return staleDisk
-          ? { buffer: staleDisk.buffer, contentType: staleDisk.contentType }
-          : null;
+        const stale = await readPersistedAvatar(lookupKeys, true);
+        return stale ? { buffer: stale.buffer, contentType: stale.contentType } : null;
       }
     } finally {
       releaseAvatarFetchSlot();
-      avatarInFlight.delete(cacheKey);
+      avatarInFlight.delete(primaryKey);
     }
   })();
 
-  avatarInFlight.set(cacheKey, fetchPromise);
+  avatarInFlight.set(primaryKey, fetchPromise);
   return fetchPromise;
 }
 

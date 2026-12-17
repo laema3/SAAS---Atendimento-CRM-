@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { User } from 'lucide-react';
 import { getInitials } from '../utils/crmHelpers';
 
@@ -26,6 +26,8 @@ export function getContactAvatarBgColor(name: string): string {
   for (let i = 0; i < key.length; i++) sum += key.charCodeAt(i);
   return CONTACT_AVATAR_COLORS[sum % CONTACT_AVATAR_COLORS.length];
 }
+
+const RETRY_DELAYS_MS = [3000, 6000, 12000, 20000, 35000, 60000];
 
 interface ContactAvatarProps {
   companyId: string;
@@ -55,6 +57,10 @@ export const ContactAvatar: React.FC<ContactAvatarProps> = ({
   const cleanPhone = (phone || '').trim();
   const cleanJid = (jid || '').trim();
   const cleanConnId = (connectionId || '').trim();
+
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const prevConnectedRef = useRef<boolean>(whatsappConnected);
+  const prevBaseUrlRef = useRef<string>('');
 
   const [retryCount, setRetryCount] = useState(0);
   const [useDirectFallback, setUseDirectFallback] = useState(false);
@@ -87,26 +93,49 @@ export const ContactAvatar: React.FC<ContactAvatarProps> = ({
       ? proxyUrlWithRetry
       : directFallbackUrl;
 
-  // Reset state whenever the identity or connection status transitions back to connected
+  // Reset image state ONLY when the contact identity (baseProxyUrl) actually changes.
+  // Never wipe imgLoaded back to false for the same contact/src (browser won't re-fire onLoad!).
   useEffect(() => {
+    if (prevBaseUrlRef.current === baseProxyUrl) return;
+    prevBaseUrlRef.current = baseProxyUrl;
     setRetryCount(0);
     setUseDirectFallback(false);
     setImgLoaded(false);
     setImgFailed(false);
-  }, [baseProxyUrl, directFallbackUrl, whatsappConnected]);
+  }, [baseProxyUrl]);
 
-  // Staggered auto-retry when WhatsApp is reconnecting or right after a deploy/update
+  // If WhatsApp transitions to connected while this avatar hasn't loaded yet, trigger a fresh retry
   useEffect(() => {
-    if (!imgFailed || !baseProxyUrl || retryCount >= 2) return;
-    const delayMs = retryCount === 0 ? 4500 : 12000;
+    const wasConnected = prevConnectedRef.current;
+    prevConnectedRef.current = whatsappConnected;
+    if (!wasConnected && whatsappConnected && !imgLoaded && baseProxyUrl) {
+      setUseDirectFallback(false);
+      setImgFailed(false);
+      setRetryCount((prev) => prev + 1);
+    }
+  }, [whatsappConnected, imgLoaded, baseProxyUrl]);
+
+  // Catch already-cached images where the browser completes loading synchronously
+  useEffect(() => {
+    const el = imgRef.current;
+    if (el && el.complete && el.naturalWidth > 0 && !imgLoaded) {
+      setImgLoaded(true);
+      setImgFailed(false);
+    }
+  }, [candidateSrc, imgLoaded]);
+
+  // Staggered auto-retry while server/WhatsApp is reconnecting after an update or cold start
+  useEffect(() => {
+    if (!imgFailed || imgLoaded || !baseProxyUrl) return;
+    if (retryCount >= RETRY_DELAYS_MS.length) return;
+    const delayMs = RETRY_DELAYS_MS[retryCount] ?? 30000;
     const timer = window.setTimeout(() => {
       setUseDirectFallback(false);
       setImgFailed(false);
-      setImgLoaded(false);
       setRetryCount((prev) => prev + 1);
     }, delayMs);
     return () => window.clearTimeout(timer);
-  }, [imgFailed, baseProxyUrl, retryCount]);
+  }, [imgFailed, imgLoaded, baseProxyUrl, retryCount]);
 
   const handleImageError = () => {
     setImgLoaded(false);
@@ -134,6 +163,7 @@ export const ContactAvatar: React.FC<ContactAvatarProps> = ({
         ))}
       {candidateSrc && !imgFailed && (
         <img
+          ref={imgRef}
           src={candidateSrc}
           alt={name || 'Contato'}
           loading="lazy"
@@ -141,6 +171,7 @@ export const ContactAvatar: React.FC<ContactAvatarProps> = ({
           onLoad={(e) => {
             if (e.currentTarget.naturalWidth > 0) {
               setImgLoaded(true);
+              setImgFailed(false);
             } else {
               handleImageError();
             }

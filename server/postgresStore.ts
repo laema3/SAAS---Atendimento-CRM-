@@ -85,6 +85,14 @@ async function tryConnectWithSsl(
         updated_at BIGINT NOT NULL
       )
     `;
+    await client`
+      CREATE TABLE IF NOT EXISTS laema_contact_avatars (
+        avatar_key TEXT PRIMARY KEY,
+        content_type TEXT NOT NULL,
+        image_b64 TEXT NOT NULL,
+        updated_at BIGINT NOT NULL
+      )
+    `;
     pgSslModeUsed = label;
     return client;
   } catch (err) {
@@ -210,4 +218,57 @@ export async function pgDeleteRecord(key: string): Promise<boolean> {
     return false;
   }
 }
+
+export async function pgGetAvatar(
+  avatarKey: string
+): Promise<{ buffer: Buffer; contentType: string; updatedAt: number } | null> {
+  if (!sqlClient || !pgReady || !avatarKey) return null;
+  try {
+    const rows = await sqlClient<
+      { content_type: string; image_b64: string; updated_at: string | number }[]
+    >`
+      SELECT content_type, image_b64, updated_at
+      FROM laema_contact_avatars
+      WHERE avatar_key = ${avatarKey}
+      LIMIT 1
+    `;
+    if (!rows || rows.length === 0) return null;
+    const row = rows[0];
+    if (!row.image_b64) return null;
+    const buffer = Buffer.from(row.image_b64, 'base64');
+    if (buffer.length === 0) return null;
+    return {
+      buffer,
+      contentType: row.content_type || 'image/jpeg',
+      updatedAt: Number(row.updated_at) || Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function pgSetAvatar(
+  avatarKey: string,
+  buffer: Buffer,
+  contentType: string,
+  updatedAt: number = Date.now()
+): Promise<boolean> {
+  if (!sqlClient || !pgReady || !avatarKey || !buffer.length) return false;
+  try {
+    const imageB64 = buffer.toString('base64');
+    await sqlClient`
+      INSERT INTO laema_contact_avatars (avatar_key, content_type, image_b64, updated_at)
+      VALUES (${avatarKey}, ${contentType || 'image/jpeg'}, ${imageB64}, ${updatedAt})
+      ON CONFLICT (avatar_key)
+      DO UPDATE SET
+        content_type = EXCLUDED.content_type,
+        image_b64 = EXCLUDED.image_b64,
+        updated_at = EXCLUDED.updated_at
+    `;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 
