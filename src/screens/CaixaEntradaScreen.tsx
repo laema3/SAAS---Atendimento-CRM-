@@ -2838,9 +2838,9 @@ export const CaixaEntradaScreen: React.FC = () => {
 
     const greetingPrefix = hasReadableClientName ? `Olá, ${rawFirstName}!` : 'Olá!';
     const sectorPart = currentSector ? ` do setor *${currentSector.name}*` : '';
-    const clientClaimNoticeText = `${greetingPrefix} Meu nome é *${activeUser.name}*${sectorPart} e assumi o seu atendimento. Como posso ajudar?`;
+    const clientClaimNoticeText = `${greetingPrefix} Meu nome é *${activeUser.name}*${sectorPart}`;
 
-    // Prevent sending duplicate "assumi o seu atendimento" notices in the same open attendance cycle
+    // Prevent sending duplicate claim greeting notices in the same open attendance cycle
     // (after the last closure, reopen, or transfer) for the same operator.
     const cycleMessages = sliceMessagesSinceLastClosure(activeConversation.messages);
     let lastTransferIdx = -1;
@@ -2866,7 +2866,8 @@ export const CaixaEntradaScreen: React.FC = () => {
       const cleanTxt = (m.text || '').replace(/\*/g, '').toLowerCase();
       if (
         m.sender === 'agent' &&
-        cleanTxt.includes('assumi o seu atendimento') &&
+        (cleanTxt.includes('assumi o seu atendimento') ||
+          cleanTxt.includes('meu nome é')) &&
         ((m.senderName || '').trim().toLowerCase() === normalizedMyName ||
           (normalizedMyName && cleanTxt.includes(normalizedMyName)))
       ) {
