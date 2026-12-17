@@ -1419,29 +1419,8 @@ export const ChatbotScreen: React.FC = () => {
               </select>
             </div>
             <p className="mt-2.5 text-xs text-slate-500">
-              O encerramento automático só ocorre quando já houve pelo menos uma conversa com um atendente humano e a última mensagem foi enviada por esse atendente, após{' '}
-              <strong className="text-slate-700">
-                {draft.noResponseAction === 'encerrar'
-                  ? Math.max(1, Number(draft.noResponseMinutes) || 10)
-                  : 10}{' '}
-                minutos
-              </strong>{' '}
-              sem resposta do cliente. Atendimentos sem nenhuma interação de atendente (mesmo com resposta automática/IA) ou cuja última mensagem seja do cliente nunca são encerrados automaticamente.
+              O encerramento automático por inatividade está desativado: apenas os operadores podem finalizar conversas manualmente (exceto empresas configuradas com a regra de fechamento no fim do dia).
             </p>
-            {draft.noResponseAction === 'encerrar' && (
-              <div className="mt-3 pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600">
-                <span>
-                  Ao encerrar automaticamente por inatividade, o cliente receberá a mensagem avisando que o atendimento foi finalizado e que ele pode chamar novamente a qualquer momento.
-                </span>
-                <button
-                  type="button"
-                  onClick={() => openConfigTab('motivos')}
-                  className="text-xs font-semibold text-[#6D28D9] hover:text-[#5B21B6] whitespace-nowrap shrink-0"
-                >
-                  Personalizar mensagem →
-                </button>
-              </div>
-            )}
           </div>
         </div>
 

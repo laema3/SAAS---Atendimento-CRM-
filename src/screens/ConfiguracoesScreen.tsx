@@ -3586,7 +3586,7 @@ export const ConfiguracoesScreen: React.FC = () => {
                     <Clock className="w-3.5 h-3.5" />
                     {resolveCompanyAutoClosePolicy(activeCompany) === 'fim_do_dia'
                       ? 'Dia corrente ativo'
-                      : 'Padrão ativo'}
+                      : 'Somente manual'}
                   </span>
                 </div>
 
@@ -3595,8 +3595,8 @@ export const ConfiguracoesScreen: React.FC = () => {
                     [
                       {
                         id: 'padrao' as AutoClosePolicy,
-                        title: 'Padrão (Inatividade + 3 dias)',
-                        desc: 'Fecha automaticamente após o tempo de inatividade depois que um atendente responde, ou após 3 dias sem abertura/resposta.',
+                        title: 'Somente fechamento manual (Padrão)',
+                        desc: 'Nenhum atendimento é fechado automaticamente. As conversas permanecem em aberto até que um operador finalize manualmente (individualmente ou em lote).',
                       },
                       {
                         id: 'fim_do_dia' as AutoClosePolicy,
@@ -3622,7 +3622,7 @@ export const ConfiguracoesScreen: React.FC = () => {
                           showToast(
                             opt.id === 'fim_do_dia'
                               ? 'Regra "Dia corrente" ativada: conversas ficam em TODAS até o fim do dia e passam para FECHADAS automaticamente à 00:00.'
-                              : 'Regra padrão de fechamento automático por inatividade ativada.',
+                              : 'Regra "Somente manual" ativada: apenas os operadores podem finalizar conversas.',
                             'success'
                           );
                         }}
