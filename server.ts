@@ -64,6 +64,8 @@ import {
   getSeedWorkspaceForCompanySummary,
   loadCompanyWorkspaceRecord,
   loadSaasRegistry,
+  markEndOfDaySweptToday,
+  needsEndOfDaySweepToday,
   registerSaasRoutes,
   sanitizeCompanyId,
   sanitizeConnectionId,
@@ -4079,8 +4081,8 @@ async function bootstrap(): Promise<void> {
     }
     const storageEngine = isPostgresReady() ? 'postgres' : 'disk';
 
-    // Fast path: if client already has the latest version in memory, skip DB SELECT & JSON serialization
-    if (sinceParam > 0) {
+    // Fast path: if client already has the latest version in memory AND today's end-of-day sweep already ran, skip DB SELECT & JSON serialization
+    if (sinceParam > 0 && !needsEndOfDaySweepToday(companyId)) {
       const cachedTs = getCachedWorkspaceTimestamps(companyId);
       if (
         cachedTs &&
@@ -4132,6 +4134,7 @@ async function bootstrap(): Promise<void> {
             `[AutoClose Fim do Dia] GET /api/workspace fechou ${swept.closedCount} conversa(s) de dias anteriores em "${String(ws.name || companyId)}".`
           );
         }
+        markEndOfDaySweptToday(companyId);
       }
       res.json({
         companyId,

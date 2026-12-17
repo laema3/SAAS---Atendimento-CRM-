@@ -1438,9 +1438,27 @@ export function sweepEndOfDayAutoCloseForWorkspace(
     closedCount += 1;
     const convId = typeof conv.id === 'string' ? conv.id : `conv-${nowMs}`;
     const sysMsgId = `sys-autoclose-eod-${todayKey}-${convId}`;
+    let maxExistingTs = 0;
+    for (const m of msgs) {
+      if (!m || typeof m !== 'object') continue;
+      if (typeof m.timestampMs === 'number' && m.timestampMs > maxExistingTs) {
+        maxExistingTs = m.timestampMs;
+      }
+      const mid = typeof m.id === 'string' ? m.id : '';
+      const ep = mid.match(/(?:^|[^\d])(\d{13})(?:[^\d]|$)/);
+      if (ep) {
+        const parsed = Number(ep[1]);
+        if (parsed > maxExistingTs && parsed < 4_000_000_000_000) {
+          maxExistingTs = parsed;
+        }
+      }
+    }
+    const safeCloseTs = Math.max(nowMs, maxExistingTs + 1000);
     const hasSysMsg = msgs.some((m) => m && m.id === sysMsgId);
     const nextMessages = hasSysMsg
-      ? msgs
+      ? msgs.map((m) =>
+          m && m.id === sysMsgId ? { ...m, timestampMs: safeCloseTs } : m
+        )
       : [
           ...msgs,
           {
@@ -1449,7 +1467,7 @@ export function sweepEndOfDayAutoCloseForWorkspace(
             type: 'system',
             text: 'Atendimento fechado automaticamente: encerramento do dia corrente.',
             timestamp: closedAtStr,
-            timestampMs: nowMs,
+            timestampMs: safeCloseTs,
           },
         ];
 
@@ -1460,7 +1478,7 @@ export function sweepEndOfDayAutoCloseForWorkspace(
       unreadCount: 0,
       claimedByAssignee: false,
       claimedAt: undefined,
-      claimReleasedAt: nowMs,
+      claimReleasedAt: safeCloseTs,
       aiTriageStatus: undefined,
       aiTriageTurns: 0,
       closingReason: 'Encerrado automaticamente (fim do dia)',
@@ -1486,6 +1504,28 @@ export function sweepEndOfDayAutoCloseForWorkspace(
       conversations: nextConvs,
     },
   };
+}
+
+const lastEndOfDaySweepDayByCompany = new Map<string, string>();
+
+export function needsEndOfDaySweepToday(
+  rawCompanyId: string,
+  nowMs: number = Date.now(),
+  timezone = 'America/Sao_Paulo'
+): boolean {
+  const cid = sanitizeCompanyId(rawCompanyId);
+  const todayKey = getServerDateKeyInTimezone(nowMs, timezone);
+  return lastEndOfDaySweepDayByCompany.get(cid) !== todayKey;
+}
+
+export function markEndOfDaySweptToday(
+  rawCompanyId: string,
+  nowMs: number = Date.now(),
+  timezone = 'America/Sao_Paulo'
+): void {
+  const cid = sanitizeCompanyId(rawCompanyId);
+  const todayKey = getServerDateKeyInTimezone(nowMs, timezone);
+  lastEndOfDaySweepDayByCompany.set(cid, todayKey);
 }
 
 export async function sweepEndOfDayAutoCloseForCompany(
@@ -2852,7 +2892,20 @@ export function registerSaasRoutes(
             continue;
           }
 
-          const effectiveWorkspace = (wsRec.workspace || seedWs) as Record<string, unknown>;
+          let effectiveWorkspace = (wsRec.workspace || seedWs) as Record<string, unknown>;
+          let effectiveUpdatedAt = wsRec.updatedAt;
+          const loginSwept = sweepEndOfDayAutoCloseForWorkspace(effectiveWorkspace);
+          if (loginSwept.changed && loginSwept.workspace) {
+            effectiveWorkspace = loginSwept.workspace;
+            const savedLoginSweep = await saveCompanyWorkspaceRecord(
+              compSummary.id,
+              authBaseDir,
+              dataBaseDir,
+              { workspace: effectiveWorkspace }
+            );
+            effectiveUpdatedAt = savedLoginSweep.updatedAt;
+          }
+          markEndOfDaySweptToday(compSummary.id);
           const effectiveConfig = (wsRec.config || seedWs) as Record<string, unknown>;
           const saasAdminToken = isSuperAdmin
             ? issueSuperAdminToken(matchedUser.id, matchedUser.email)
@@ -2867,7 +2920,7 @@ export function registerSaasRoutes(
             ...(saasAdminToken ? { saasAdminToken } : {}),
             workspace: effectiveWorkspace,
             config: effectiveConfig,
-            updatedAt: wsRec.updatedAt,
+            updatedAt: effectiveUpdatedAt,
             configUpdatedAt: wsRec.configUpdatedAt,
           });
           return;
@@ -3230,7 +3283,20 @@ export function registerSaasRoutes(
           dataBaseDir
         );
         const targetSeed = getSeedWorkspaceForCompanySummary(targetSummary);
-        const effectiveWorkspace = (targetWsRec.workspace || targetSeed) as Record<string, unknown>;
+        let effectiveWorkspace = (targetWsRec.workspace || targetSeed) as Record<string, unknown>;
+        let effectiveUpdatedAt = targetWsRec.updatedAt;
+        const switchSwept = sweepEndOfDayAutoCloseForWorkspace(effectiveWorkspace);
+        if (switchSwept.changed && switchSwept.workspace) {
+          effectiveWorkspace = switchSwept.workspace;
+          const savedSwitchSweep = await saveCompanyWorkspaceRecord(
+            targetCompanyId,
+            authBaseDir,
+            dataBaseDir,
+            { workspace: effectiveWorkspace }
+          );
+          effectiveUpdatedAt = savedSwitchSweep.updatedAt;
+        }
+        markEndOfDaySweptToday(targetCompanyId);
         const effectiveConfig = (targetWsRec.config || targetSeed) as Record<string, unknown>;
 
         res.json({
@@ -3239,7 +3305,7 @@ export function registerSaasRoutes(
           companySummary: targetSummary,
           workspace: effectiveWorkspace,
           config: effectiveConfig,
-          updatedAt: targetWsRec.updatedAt,
+          updatedAt: effectiveUpdatedAt,
           configUpdatedAt: targetWsRec.configUpdatedAt,
           authorizedUser: {
             id: homeUser.id,

@@ -3137,8 +3137,18 @@ export const CaixaEntradaScreen: React.FC = () => {
         ...comp,
         conversations: comp.conversations.map((c) => {
           if (!targetSet.has(c.id) || c.status === 'finalizada') return c;
+          const safeMsgs = Array.isArray(c.messages) ? c.messages : [];
+          let maxExistingTs = 0;
+          for (const m of safeMsgs) {
+            const t =
+              typeof m?.timestampMs === 'number' && m.timestampMs > 946_684_800_000
+                ? m.timestampMs
+                : parseMessageTimestampMs(m?.timestamp, m?.id);
+            if (t > maxExistingTs) maxExistingTs = t;
+          }
+          const safeCloseTs = Math.max(closeNowMs, maxExistingTs + 1000);
           const sysMsgId = `sys-autoclose-eod-${todayKey}-${c.id}`;
-          const hasSys = c.messages.some((m) => m.id === sysMsgId);
+          const hasSys = safeMsgs.some((m) => m?.id === sysMsgId);
           return {
             ...c,
             status: 'finalizada' as const,
@@ -3146,7 +3156,7 @@ export const CaixaEntradaScreen: React.FC = () => {
             unreadCount: 0,
             claimedByAssignee: false,
             claimedAt: undefined,
-            claimReleasedAt: closeNowMs,
+            claimReleasedAt: safeCloseTs,
             aiTriageStatus: undefined,
             aiTriageTurns: 0,
             closingReason: 'Encerrado automaticamente (fim do dia)',
@@ -3157,16 +3167,18 @@ export const CaixaEntradaScreen: React.FC = () => {
             reopenedAt: undefined,
             reopenedBy: undefined,
             messages: hasSys
-              ? c.messages
+              ? safeMsgs.map((m) =>
+                  m?.id === sysMsgId ? { ...m, timestampMs: safeCloseTs } : m
+                )
               : [
-                  ...c.messages,
+                  ...safeMsgs,
                   {
                     id: sysMsgId,
                     sender: 'system' as const,
                     type: 'system' as const,
                     text: 'Atendimento fechado automaticamente: encerramento do dia corrente.',
                     timestamp: closedAtStr,
-                    timestampMs: closeNowMs,
+                    timestampMs: safeCloseTs,
                   },
                 ],
           };
