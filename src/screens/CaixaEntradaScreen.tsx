@@ -69,7 +69,7 @@ import {
   ensureMessageTimestampWithDate,
   formatCurrentTime,
   getConversationActivityDayKeyInTimezone,
-  getConversationLatestTimestampMs,
+  getConversationCardSummary,
   getConversationReopenDetails,
   getDateKeyInTimezone,
   getInitials,
@@ -78,6 +78,7 @@ import {
   interpolateTemplate,
   isConversationVisibleToUser,
   maskPhoneForRole,
+  parseDisplayTimestampSortKey,
   parseMessageTimestampMs,
   sliceMessagesSinceLastClosure,
 } from '../utils/crmHelpers';
@@ -1090,14 +1091,19 @@ export const CaixaEntradaScreen: React.FC = () => {
       return true;
     });
 
-    const tsByConvId = new Map<string, number>();
+    const sortKeyByConvId = new Map<string, number>();
     for (const conv of matched) {
       const ct = resolveContact(conv.contactId);
-      tsByConvId.set(conv.id, getConversationLatestTimestampMs(conv, ct.createdAt));
+      sortKeyByConvId.set(
+        conv.id,
+        getConversationCardSummary(conv, ct.createdAt).sortKey
+      );
     }
-    return matched.sort(
-      (a, b) => (tsByConvId.get(b.id) || 0) - (tsByConvId.get(a.id) || 0)
-    );
+    return matched.sort((a, b) => {
+      const diff = (sortKeyByConvId.get(b.id) || 0) - (sortKeyByConvId.get(a.id) || 0);
+      if (diff !== 0) return diff;
+      return b.id.localeCompare(a.id);
+    });
   }, [
     permittedConversations,
     contactsIndex,
@@ -1164,14 +1170,19 @@ export const CaixaEntradaScreen: React.FC = () => {
     if (!activeConversation) return [];
     const fallbackDate = activeContact?.createdAt;
     return activeConversation.messages
-      .map((msg, originalIdx) => ({
-        msg,
-        originalIdx,
-        ts:
-          typeof msg.timestampMs === 'number' && msg.timestampMs > 946_684_800_000
-            ? msg.timestampMs
-            : parseMessageTimestampMs(msg.timestamp, msg.id, fallbackDate),
-      }))
+      .map((msg, originalIdx) => {
+        const displayTs = ensureMessageTimestampWithDate(
+          msg.timestamp,
+          msg.id,
+          fallbackDate,
+          msg.timestampMs
+        );
+        return {
+          msg,
+          originalIdx,
+          ts: parseDisplayTimestampSortKey(displayTs, msg.timestampMs, msg.id),
+        };
+      })
       .sort((a, b) => {
         if (a.ts !== b.ts) return a.ts - b.ts;
         return a.originalIdx - b.originalIdx;
@@ -3415,13 +3426,12 @@ export const CaixaEntradaScreen: React.FC = () => {
                 activeUser.role,
                 activeCompany.settings.lgpdMaskPhone
               );
-              const newestConvMsg = conv.messages[conv.messages.length - 1];
-              const displayLastTime = ensureMessageTimestampWithDate(
-                newestConvMsg?.timestamp || conv.lastMessageTime,
-                newestConvMsg?.id,
+              const cardSummary = getConversationCardSummary(
+                conv,
                 contact.createdAt
               );
-              const displayLastMessage = newestConvMsg?.text || conv.lastMessage;
+              const displayLastTime = cardSummary.displayTime;
+              const displayLastMessage = cardSummary.displayText;
               const slaAlert = getConversationSlaAlert(
                 conv,
                 contact.createdAt,

@@ -94,7 +94,7 @@ import {
   formatDateTimeNow,
   getBrowserNotificationPermission,
   getConversationActivityDayKeyInTimezone,
-  getConversationLatestTimestampMs,
+  getConversationSortTimestampMs,
   getDateKeyInTimezone,
   getLastClosingLifecycleTimestamp,
   interpolateTemplate,
@@ -2834,8 +2834,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const ca = contactMap.get(a.contactId)?.createdAt;
       const cb = contactMap.get(b.contactId)?.createdAt;
       return (
-        getConversationLatestTimestampMs(b, cb) -
-        getConversationLatestTimestampMs(a, ca)
+        getConversationSortTimestampMs(b, cb) -
+        getConversationSortTimestampMs(a, ca)
       );
     });
 
@@ -3221,8 +3221,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const ca = contactMap.get(a.contactId)?.createdAt;
           const cb = contactMap.get(b.contactId)?.createdAt;
           return (
-            getConversationLatestTimestampMs(b, cb) -
-            getConversationLatestTimestampMs(a, ca)
+            getConversationSortTimestampMs(b, cb) -
+            getConversationSortTimestampMs(a, ca)
           );
         });
 
@@ -4720,7 +4720,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       for (const conv of nextConversations) {
         const ctIdx = contactIdxById.get(conv.contactId);
         const createdAt = ctIdx !== undefined ? nextContacts[ctIdx]?.createdAt : undefined;
-        sortTsMap.set(conv.id, getConversationLatestTimestampMs(conv, createdAt));
+        sortTsMap.set(conv.id, getConversationSortTimestampMs(conv, createdAt));
       }
       nextConversations.sort(
         (a, b) => (sortTsMap.get(b.id) || 0) - (sortTsMap.get(a.id) || 0)
@@ -7881,7 +7881,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       for (const conv of lineConvs) {
         convSortTs.set(
           conv.id,
-          getConversationLatestTimestampMs(conv, contactById.get(conv.contactId)?.createdAt)
+          getConversationSortTimestampMs(conv, contactById.get(conv.contactId)?.createdAt)
         );
       }
       const sortedConvs = [...lineConvs].sort(

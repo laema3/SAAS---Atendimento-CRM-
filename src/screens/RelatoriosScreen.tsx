@@ -12,7 +12,10 @@ import {
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
 import { Conversation } from '../types/crm';
-import { downloadFile } from '../utils/crmHelpers';
+import {
+  downloadFile,
+  getConversationSortTimestampMs,
+} from '../utils/crmHelpers';
 
 export const RelatoriosScreen: React.FC = () => {
   const { activeCompany, showToast } = useCrm();
@@ -23,12 +26,23 @@ export const RelatoriosScreen: React.FC = () => {
   const [inspectConv, setInspectConv] = useState<Conversation | null>(null);
 
   const filteredConversations = useMemo(() => {
-    return activeCompany.conversations.filter((c) => {
-      if (sectorFilter && c.sectorId !== sectorFilter) return false;
-      if (agentFilter && c.assigneeId !== agentFilter) return false;
-      return true;
-    });
-  }, [activeCompany.conversations, sectorFilter, agentFilter]);
+    const contactCreatedById = new Map(
+      activeCompany.contacts.map((ct) => [ct.id, ct.createdAt])
+    );
+    return activeCompany.conversations
+      .filter((c) => {
+        if (sectorFilter && c.sectorId !== sectorFilter) return false;
+        if (agentFilter && c.assigneeId !== agentFilter) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const diff =
+          getConversationSortTimestampMs(b, contactCreatedById.get(b.contactId)) -
+          getConversationSortTimestampMs(a, contactCreatedById.get(a.contactId));
+        if (diff !== 0) return diff;
+        return b.id.localeCompare(a.id);
+      });
+  }, [activeCompany.conversations, activeCompany.contacts, sectorFilter, agentFilter]);
 
   const multiplier =
     period === '7d' ? 1 : period === '30d' ? 4 : period === 'mes' ? 3 : 11;

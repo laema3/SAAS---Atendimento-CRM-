@@ -68,7 +68,8 @@ export function formatCurrentTime(epochMs?: number): string {
 export function ensureMessageTimestampWithDate(
   rawTimestamp?: string,
   msgId?: string,
-  convFallbackDate?: string
+  convFallbackDate?: string,
+  timestampMs?: number
 ): string {
   const trimmed = (rawTimestamp || '').trim();
   // Already has DD/MM/YYYY or DD/MM
@@ -76,13 +77,30 @@ export function ensureMessageTimestampWithDate(
     return trimmed;
   }
 
+  let resolvedEpochMs = 0;
+  if (
+    typeof timestampMs === 'number' &&
+    Number.isFinite(timestampMs) &&
+    timestampMs > 946_684_800_000 &&
+    timestampMs < 4_000_000_000_000
+  ) {
+    resolvedEpochMs = timestampMs;
+  }
+
   // Try to extract epoch ms from message ID (e.g., msg-1765456789123, sys-1765456789123, m-1765456789123)
   let datePart = '';
-  if (msgId) {
+  if (resolvedEpochMs > 0) {
+    datePart = new Date(resolvedEpochMs).toLocaleDateString('pt-BR', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    });
+  } else if (msgId) {
     const epochMatch = msgId.match(/(?:^|-)(\d{13})(?:-|$)/);
     if (epochMatch) {
       const ms = Number(epochMatch[1]);
       if (ms > 1_600_000_000_000 && ms < 4_000_000_000_000) {
+        resolvedEpochMs = ms;
         datePart = new Date(ms).toLocaleDateString('pt-BR', {
           day: '2-digit',
           month: '2-digit',
@@ -105,11 +123,12 @@ export function ensureMessageTimestampWithDate(
   }
 
   if (!trimmed || trimmed.toLowerCase() === 'agora' || trimmed.toLowerCase() === 'hoje') {
-    const nowTime = new Date().toLocaleTimeString('pt-BR', {
+    const timeRef = resolvedEpochMs > 0 ? new Date(resolvedEpochMs) : new Date();
+    const formattedTime = timeRef.toLocaleTimeString('pt-BR', {
       hour: '2-digit',
       minute: '2-digit',
     });
-    return `${datePart} · ${nowTime}`;
+    return `${datePart} · ${formattedTime}`;
   }
 
   // Extract HH:mm if present (e.g. "14:32" or "Hoje, 14:32")
@@ -186,38 +205,263 @@ export function parseMessageTimestampMs(
   return idEpochMs;
 }
 
+/**
+ * Computes a deterministic, timezone-invariant numeric sort key that matches
+ * the exact DD/MM/YYYY · HH:mm date/time displayed on screen.
+ * Sub-minute precision (0..59_999 ms) is added ONLY within the displayed minute
+ * so an older displayed date/time can NEVER sort above a newer displayed date/time.
+ */
+export function parseDisplayTimestampSortKey(
+  displayTimestamp?: string,
+  timestampMs?: number,
+  msgId?: string
+): number {
+  const trimmed = (displayTimestamp || '').trim();
+  const fullMatch = trimmed.match(
+    /(\d{2})\/(\d{2})(?:\/(\d{2,4}))?(?:\D+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/
+  );
+
+  let exactEpochMs = 0;
+  if (
+    typeof timestampMs === 'number' &&
+    Number.isFinite(timestampMs) &&
+    timestampMs > 946_684_800_000 &&
+    timestampMs < 4_000_000_000_000
+  ) {
+    exactEpochMs = timestampMs;
+  } else if (msgId) {
+    const epochMatch = msgId.match(/(?:^|-)(\d{13})(?:-|$)/);
+    if (epochMatch) {
+      const ms = Number(epochMatch[1]);
+      if (ms > 1_600_000_000_000 && ms < 4_000_000_000_000) {
+        exactEpochMs = ms;
+      }
+    }
+  }
+
+  if (fullMatch) {
+    const day = Number(fullMatch[1]);
+    const month = Number(fullMatch[2]) - 1;
+    const rawYear = fullMatch[3];
+    const year = rawYear
+      ? rawYear.length === 2
+        ? 2000 + Number(rawYear)
+        : Number(rawYear)
+      : new Date().getFullYear();
+    const hour = fullMatch[4] ? Number(fullMatch[4]) : 0;
+    const minute = fullMatch[5] ? Number(fullMatch[5]) : 0;
+    const second = fullMatch[6] ? Number(fullMatch[6]) : 0;
+    const baseUtc = Date.UTC(year, month, day, hour, minute, second, 0);
+    if (Number.isFinite(baseUtc)) {
+      if (!fullMatch[6] && exactEpochMs > 0) {
+        const subMinuteMs = ((exactEpochMs % 60_000) + 60_000) % 60_000;
+        return baseUtc + subMinuteMs;
+      }
+      return baseUtc;
+    }
+  }
+
+  if (exactEpochMs > 0) {
+    const formatted = formatCurrentTime(exactEpochMs);
+    const fmtMatch = formatted.match(
+      /(\d{2})\/(\d{2})\/(\d{4})\D+(\d{1,2}):(\d{2})/
+    );
+    if (fmtMatch) {
+      const baseUtc = Date.UTC(
+        Number(fmtMatch[3]),
+        Number(fmtMatch[2]) - 1,
+        Number(fmtMatch[1]),
+        Number(fmtMatch[4]),
+        Number(fmtMatch[5]),
+        0,
+        0
+      );
+      const subMinuteMs = ((exactEpochMs % 60_000) + 60_000) % 60_000;
+      return baseUtc + subMinuteMs;
+    }
+    return exactEpochMs;
+  }
+
+  return parseMessageTimestampMs(trimmed, msgId);
+}
+
+function isClosingSystemMessageForSort(msg?: {
+  id?: string;
+  sender?: string;
+  text?: string;
+}): boolean {
+  if (!msg) return false;
+  const id = (msg.id || '').toLowerCase();
+  const txt = (msg.text || '').toLowerCase();
+  if (
+    id.startsWith('sys-autoclose-') ||
+    id.startsWith('sys-close-') ||
+    id.startsWith('sys-inactivity-close-')
+  ) {
+    return true;
+  }
+  if (msg.sender === 'system') {
+    if (
+      txt.includes('atendimento fechado') ||
+      txt.includes('conversa fechada') ||
+      txt.includes('atendimento finalizado') ||
+      txt.includes('conversa finalizada') ||
+      txt.includes('encerrada automaticamente') ||
+      txt.includes('encerrado automaticamente')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface ConversationCardMessageLike {
+  id?: string;
+  sender?: string;
+  text?: string;
+  fileName?: string;
+  timestamp?: string;
+  timestampMs?: number;
+}
+
+export interface ConversationCardSummary<
+  TMsg extends ConversationCardMessageLike = ConversationCardMessageLike
+> {
+  newestMessage?: TMsg;
+  displayTime: string;
+  displayText: string;
+  sortKey: number;
+}
+
+/**
+ * Single source of truth for BOTH the timestamp/preview displayed on a conversation card
+ * AND the descending newest-to-oldest sort order across every inbox tab.
+ */
+export function getConversationCardSummary<
+  TMsg extends ConversationCardMessageLike = ConversationCardMessageLike
+>(
+  conv: {
+    lastMessage?: string;
+    lastMessageTime?: string;
+    startedAt?: string;
+    messages?: TMsg[];
+  },
+  contactCreatedAt?: string
+): ConversationCardSummary<TMsg> {
+  const allMessages = Array.isArray(conv.messages) ? conv.messages : [];
+  const nonClosingMessages = allMessages.filter(
+    (m) => m && !isClosingSystemMessageForSort(m)
+  );
+  const candidates =
+    nonClosingMessages.length > 0 ? nonClosingMessages : allMessages;
+
+  let bestMsg: TMsg | undefined;
+  let bestDisplayTime = '';
+  let bestSortKey = -1;
+  let bestIdx = -1;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const m = candidates[i];
+    if (!m) continue;
+    const displayTime = ensureMessageTimestampWithDate(
+      m.timestamp,
+      m.id,
+      contactCreatedAt,
+      m.timestampMs
+    );
+    const sortKey = parseDisplayTimestampSortKey(
+      displayTime,
+      m.timestampMs,
+      m.id
+    );
+    if (sortKey > bestSortKey || (sortKey === bestSortKey && i > bestIdx)) {
+      bestMsg = m;
+      bestDisplayTime = displayTime;
+      bestSortKey = sortKey;
+      bestIdx = i;
+    }
+  }
+
+  if (bestMsg) {
+    return {
+      newestMessage: bestMsg,
+      displayTime: bestDisplayTime,
+      displayText: bestMsg.text || bestMsg.fileName || conv.lastMessage || '',
+      sortKey: Math.max(0, bestSortKey),
+    };
+  }
+
+  const fallbackRaw = conv.lastMessageTime || conv.startedAt || '';
+  const displayTime = fallbackRaw
+    ? ensureMessageTimestampWithDate(fallbackRaw, undefined, contactCreatedAt)
+    : contactCreatedAt
+    ? ensureMessageTimestampWithDate(contactCreatedAt)
+    : '';
+  const sortKey = displayTime ? parseDisplayTimestampSortKey(displayTime) : 0;
+
+  return {
+    newestMessage: undefined,
+    displayTime,
+    displayText: conv.lastMessage || '',
+    sortKey: Math.max(0, sortKey),
+  };
+}
+
+export function getConversationSortTimestampMs(
+  conv: {
+    lastMessage?: string;
+    lastMessageTime?: string;
+    startedAt?: string;
+    messages?: ConversationCardMessageLike[];
+  },
+  contactCreatedAt?: string
+): number {
+  return getConversationCardSummary(conv, contactCreatedAt).sortKey;
+}
+
 export function getConversationLatestTimestampMs(
   conv: {
     lastMessageTime?: string;
-    messages?: Array<{ id?: string; timestamp?: string; timestampMs?: number }>;
+    messages?: Array<{
+      id?: string;
+      sender?: string;
+      text?: string;
+      timestamp?: string;
+      timestampMs?: number;
+    }>;
   },
   contactCreatedAt?: string
 ): number {
   let latest = 0;
-  if (conv.lastMessageTime) {
-    const lastMsg =
-      conv.messages && conv.messages.length > 0
-        ? conv.messages[conv.messages.length - 1]
-        : undefined;
+  const allMessages = Array.isArray(conv.messages) ? conv.messages : [];
+  const nonClosing = allMessages.filter(
+    (m) => m && !isClosingSystemMessageForSort(m)
+  );
+  const candidates = nonClosing.length > 0 ? nonClosing : allMessages;
+
+  for (const m of candidates) {
+    if (!m) continue;
     const ts =
-      typeof lastMsg?.timestampMs === 'number' && lastMsg.timestampMs > 946_684_800_000
-        ? lastMsg.timestampMs
-        : parseMessageTimestampMs(
-            conv.lastMessageTime,
-            lastMsg?.id,
-            contactCreatedAt
-          );
+      typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
+        ? m.timestampMs
+        : parseMessageTimestampMs(m.timestamp, m.id, contactCreatedAt);
     if (ts > latest) latest = ts;
   }
-  if (Array.isArray(conv.messages)) {
-    for (const m of conv.messages) {
-      const ts =
-        typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
-          ? m.timestampMs
-          : parseMessageTimestampMs(m.timestamp, m.id, contactCreatedAt);
-      if (ts > latest) latest = ts;
-    }
+
+  // Only consult conv.lastMessageTime when there are no messages OR it has an explicit date,
+  // preventing undated strings like "08:56" from defaulting to today and poisoning sort/SLA.
+  if (
+    conv.lastMessageTime &&
+    (candidates.length === 0 || /\d{2}\/\d{2}(\/\d{2,4})?/.test(conv.lastMessageTime))
+  ) {
+    const ts = parseMessageTimestampMs(
+      conv.lastMessageTime,
+      undefined,
+      contactCreatedAt
+    );
+    if (ts > latest) latest = ts;
   }
+
   return latest;
 }
 
