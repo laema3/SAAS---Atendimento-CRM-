@@ -29,6 +29,7 @@ export function getContactAvatarBgColor(name: string): string {
 
 interface ContactAvatarProps {
   companyId: string;
+  connectionId?: string;
   name: string;
   phone?: string;
   jid?: string;
@@ -41,6 +42,7 @@ interface ContactAvatarProps {
 
 export const ContactAvatar: React.FC<ContactAvatarProps> = ({
   companyId,
+  connectionId,
   name,
   phone,
   jid,
@@ -52,25 +54,68 @@ export const ContactAvatar: React.FC<ContactAvatarProps> = ({
 }) => {
   const cleanPhone = (phone || '').trim();
   const cleanJid = (jid || '').trim();
-  const proxyUrl =
-    whatsappConnected && (cleanPhone || cleanJid)
-      ? `/api/whatsapp/avatar?companyId=${encodeURIComponent(
-          companyId || 'laema'
-        )}&phone=${encodeURIComponent(cleanPhone)}&jid=${encodeURIComponent(cleanJid)}`
-      : '';
+  const cleanConnId = (connectionId || '').trim();
 
-  const candidateSrc =
-    proxyUrl ||
-    (avatarUrl && avatarUrl.startsWith('data:image/') ? avatarUrl : '') ||
-    (avatarUrl && /^https?:\/\//i.test(avatarUrl) ? avatarUrl : '');
-
+  const [retryCount, setRetryCount] = useState(0);
+  const [useDirectFallback, setUseDirectFallback] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
 
+  const baseProxyUrl =
+    cleanPhone || cleanJid
+      ? `/api/whatsapp/avatar?companyId=${encodeURIComponent(
+          companyId || 'laema'
+        )}${
+          cleanConnId && cleanConnId !== 'default'
+            ? `&connectionId=${encodeURIComponent(cleanConnId)}`
+            : ''
+        }&phone=${encodeURIComponent(cleanPhone)}&jid=${encodeURIComponent(cleanJid)}`
+      : '';
+
+  const directFallbackUrl =
+    (avatarUrl && avatarUrl.startsWith('data:image/') ? avatarUrl : '') ||
+    (avatarUrl && /^https?:\/\//i.test(avatarUrl) ? avatarUrl : '');
+
+  const proxyUrlWithRetry = baseProxyUrl
+    ? retryCount > 0
+      ? `${baseProxyUrl}&_r=${retryCount}`
+      : baseProxyUrl
+    : '';
+
+  const candidateSrc =
+    !useDirectFallback && proxyUrlWithRetry
+      ? proxyUrlWithRetry
+      : directFallbackUrl;
+
+  // Reset state whenever the identity or connection status transitions back to connected
   useEffect(() => {
+    setRetryCount(0);
+    setUseDirectFallback(false);
     setImgLoaded(false);
     setImgFailed(false);
-  }, [candidateSrc]);
+  }, [baseProxyUrl, directFallbackUrl, whatsappConnected]);
+
+  // Staggered auto-retry when WhatsApp is reconnecting or right after a deploy/update
+  useEffect(() => {
+    if (!imgFailed || !baseProxyUrl || retryCount >= 2) return;
+    const delayMs = retryCount === 0 ? 4500 : 12000;
+    const timer = window.setTimeout(() => {
+      setUseDirectFallback(false);
+      setImgFailed(false);
+      setImgLoaded(false);
+      setRetryCount((prev) => prev + 1);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [imgFailed, baseProxyUrl, retryCount]);
+
+  const handleImageError = () => {
+    setImgLoaded(false);
+    if (!useDirectFallback && directFallbackUrl) {
+      setUseDirectFallback(true);
+      return;
+    }
+    setImgFailed(true);
+  };
 
   const hasReadableName = Boolean(name && name.trim());
 
@@ -97,13 +142,10 @@ export const ContactAvatar: React.FC<ContactAvatarProps> = ({
             if (e.currentTarget.naturalWidth > 0) {
               setImgLoaded(true);
             } else {
-              setImgFailed(true);
+              handleImageError();
             }
           }}
-          onError={() => {
-            setImgLoaded(false);
-            setImgFailed(true);
-          }}
+          onError={handleImageError}
           className={`absolute inset-0 w-full h-full object-cover rounded-full transition-opacity duration-200 ${
             imgLoaded ? 'opacity-100' : 'opacity-0'
           }`}

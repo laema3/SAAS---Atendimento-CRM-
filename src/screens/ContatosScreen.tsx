@@ -348,6 +348,7 @@ export const ContatosScreen: React.FC = () => {
                         <div className="flex items-center gap-3">
                           <ContactAvatar
                             companyId={activeCompany.id || 'laema'}
+                            connectionId={ct.connectionId}
                             name={ct.name}
                             phone={ct.phone}
                             jid={ct.whatsappJid}

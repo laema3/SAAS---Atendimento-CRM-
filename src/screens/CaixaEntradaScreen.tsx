@@ -3981,6 +3981,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                   )}
                   <ContactAvatar
                     companyId={activeCompany.id || 'laema'}
+                    connectionId={conv.connectionId || contact.connectionId}
                     name={contact.name}
                     phone={contact.phone}
                     jid={contact.whatsappJid}
@@ -4156,6 +4157,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                   </button>
                   <ContactAvatar
                     companyId={activeCompany.id || 'laema'}
+                    connectionId={activeConversation.connectionId || activeContact.connectionId}
                     name={activeContact.name}
                     phone={activeContact.phone}
                     jid={activeContact.whatsappJid}
@@ -5970,11 +5972,15 @@ export const CaixaEntradaScreen: React.FC = () => {
           <div className="flex items-center gap-3 pb-2 border-b border-slate-100">
             <ContactAvatar
               companyId={activeCompany.id || 'laema'}
+              connectionId={activeConversation.connectionId || activeContact.connectionId}
               name={activeContact.name}
               phone={activeContact.phone}
               jid={activeContact.whatsappJid}
               avatarUrl={activeContact.avatarUrl}
-              whatsappConnected={activeCompany.whatsapp.status === 'conectado'}
+              whatsappConnected={isWhatsAppLineConnected(
+                activeCompany,
+                activeConversation.connectionId
+              )}
               sizeClass="w-12 h-12"
               textSizeClass="text-sm"
             />
