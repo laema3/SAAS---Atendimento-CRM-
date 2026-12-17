@@ -1368,6 +1368,131 @@ export function getDateKeyInTimezone(
   return `${y}-${m}-${d}`;
 }
 
+export function extractExplicitDayKeyFromTimestamp(
+  rawTimestamp?: string,
+  msgId?: string,
+  timestampMs?: number,
+  timezone = 'America/Sao_Paulo',
+  nowMs: number = Date.now()
+): string | null {
+  if (typeof timestampMs === 'number' && Number.isFinite(timestampMs) && timestampMs > 946_684_800_000) {
+    return getDateKeyInTimezone(timestampMs, timezone);
+  }
+
+  const trimmed = (rawTimestamp || '').trim();
+  if (trimmed) {
+    // Explicit DD/MM/YYYY or DD/MM/YY already represents local calendar date in pt-BR
+    const dmyMatch = trimmed.match(/(\d{2})\/(\d{2})\/(\d{2,4})/);
+    if (dmyMatch) {
+      const dd = dmyMatch[1];
+      const mm = dmyMatch[2];
+      const rawYear = dmyMatch[3];
+      const yyyy = rawYear.length === 2 ? `20${rawYear}` : rawYear;
+      return `${yyyy}-${mm}-${dd}`;
+    }
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith('ontem')) {
+      return getDateKeyInTimezone(nowMs - 24 * 60 * 60 * 1000, timezone);
+    }
+  }
+
+  if (msgId) {
+    const epochMatch = msgId.match(/(?:^|[^\d])(\d{13})(?:[^\d]|$)/);
+    if (epochMatch) {
+      const ms = Number(epochMatch[1]);
+      if (ms > 1_600_000_000_000 && ms < 4_000_000_000_000) {
+        return getDateKeyInTimezone(ms, timezone);
+      }
+    }
+  }
+
+  return null;
+}
+
+export function getConversationActivityDayKeyInTimezone(
+  conv: {
+    lastMessageTime?: string;
+    startedAt?: string;
+    reopenedAt?: string;
+    messages?: Array<{
+      id?: string;
+      sender?: string;
+      text?: string;
+      timestamp?: string;
+      timestampMs?: number;
+    }>;
+  },
+  contactCreatedAt?: string,
+  timezone = 'America/Sao_Paulo',
+  nowMs: number = Date.now()
+): string | null {
+  let latestDayKey = '';
+
+  const consider = (key: string | null) => {
+    if (key && /^\d{4}-\d{2}-\d{2}$/.test(key) && key > latestDayKey) {
+      latestDayKey = key;
+    }
+  };
+
+  if (Array.isArray(conv.messages)) {
+    for (const m of conv.messages) {
+      if (!m) continue;
+      if (isClosingLifecycleMessage(m)) continue;
+      consider(
+        extractExplicitDayKeyFromTimestamp(
+          m.timestamp,
+          m.id,
+          m.timestampMs,
+          timezone,
+          nowMs
+        )
+      );
+    }
+  }
+
+  consider(
+    extractExplicitDayKeyFromTimestamp(
+      conv.lastMessageTime,
+      undefined,
+      undefined,
+      timezone,
+      nowMs
+    )
+  );
+  consider(
+    extractExplicitDayKeyFromTimestamp(
+      conv.reopenedAt,
+      undefined,
+      undefined,
+      timezone,
+      nowMs
+    )
+  );
+  consider(
+    extractExplicitDayKeyFromTimestamp(
+      conv.startedAt,
+      undefined,
+      undefined,
+      timezone,
+      nowMs
+    )
+  );
+
+  if (!latestDayKey && contactCreatedAt) {
+    consider(
+      extractExplicitDayKeyFromTimestamp(
+        contactCreatedAt,
+        undefined,
+        undefined,
+        timezone,
+        nowMs
+      )
+    );
+  }
+
+  return latestDayKey || null;
+}
+
 export function evaluateConversationAutoClose(
   conv: {
     id: string;
@@ -1377,6 +1502,7 @@ export function evaluateConversationAutoClose(
     unreadCount?: number;
     lastMessageTime?: string;
     startedAt?: string;
+    reopenedAt?: string;
     messages: Array<{
       id: string;
       sender: string;
@@ -1419,30 +1545,31 @@ export function evaluateConversationAutoClose(
   // (never short-close for inactivity). Once the current day finishes (next calendar day
   // in the company's timezone), move automatically and silently to FECHADAS.
   if (options?.policy === 'fim_do_dia') {
-    const latestFromMessages = getConversationLatestTimestampMs(
-      { lastMessageTime: conv.lastMessageTime, messages: conv.messages },
-      contact.createdAt
+    const tz = options.timezone || 'America/Sao_Paulo';
+    const todayKey = getDateKeyInTimezone(nowMs, tz);
+    const activityDayKey = getConversationActivityDayKeyInTimezone(
+      conv,
+      contact?.createdAt,
+      tz,
+      nowMs
     );
-    const fallbackStartedMs = conv.startedAt
-      ? parseMessageTimestampMs(conv.startedAt, undefined, contact.createdAt)
-      : 0;
-    const latestActivityMs = latestFromMessages || fallbackStartedMs;
 
-    if (latestActivityMs > 946_684_800_000) {
-      const tz = options.timezone || 'America/Sao_Paulo';
-      const activityDayKey = getDateKeyInTimezone(latestActivityMs, tz);
-      const todayKey = getDateKeyInTimezone(nowMs, tz);
-
-      if (activityDayKey < todayKey) {
-        const elapsedMs = Math.max(0, nowMs - latestActivityMs);
-        const newestMsg = conv.messages[conv.messages.length - 1];
-        return {
-          shouldClose: true,
-          waitMinsUsed: Math.floor(elapsedMs / 60_000),
-          lastMsgId: newestMsg?.id || conv.id,
-          closeMode: 'end_of_day',
-        };
-      }
+    if (activityDayKey && activityDayKey < todayKey) {
+      const latestFromMessages = getConversationLatestTimestampMs(
+        { lastMessageTime: conv.lastMessageTime, messages: conv.messages },
+        contact?.createdAt
+      );
+      const elapsedMs =
+        latestFromMessages > 946_684_800_000
+          ? Math.max(0, nowMs - latestFromMessages)
+          : 24 * 60 * 60 * 1000;
+      const newestMsg = conv.messages[conv.messages.length - 1];
+      return {
+        shouldClose: true,
+        waitMinsUsed: Math.floor(elapsedMs / 60_000),
+        lastMsgId: newestMsg?.id || conv.id,
+        closeMode: 'end_of_day',
+      };
     }
 
     return { shouldClose: false, waitMinsUsed: 0 };

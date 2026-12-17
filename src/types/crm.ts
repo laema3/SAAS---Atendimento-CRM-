@@ -781,25 +781,50 @@ export function isWhatsAppLineConnected(
 
 export type AutoClosePolicy = 'padrao' | 'fim_do_dia';
 
-export function isDefaultEndOfDayAutoCloseCompany(companyName?: string): boolean {
+export function isDefaultEndOfDayAutoCloseCompany(
+  companyName?: string,
+  company?: { id?: string; sectors?: Array<{ name?: string }> }
+): boolean {
   const normalized = (companyName || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[^a-z0-9]+/gi, ' ')
     .trim()
     .toLowerCase();
-  return normalized.includes('guarato') && normalized.includes('fiscal');
+  if (!normalized.includes('guarato')) return false;
+  // Strictly exclude Guarato Ecommerce from automatic end-of-day policy
+  if (normalized.includes('ecommerce') || normalized.includes('e commerce')) {
+    return false;
+  }
+  if (normalized.includes('fiscal')) return true;
+  // Legacy LS Guarato Fiscal tenant may be named "LS Guarato LTDA" with sector FISCAL
+  if (company?.id === 'ls_guarato') return true;
+  if (
+    Array.isArray(company?.sectors) &&
+    company.sectors.some((s) => {
+      const sn = (s?.name || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+      return sn.includes('fiscal');
+    })
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function resolveCompanyAutoClosePolicy(company?: {
+  id?: string;
   name?: string;
+  sectors?: Array<{ name?: string }>;
   settings?: { autoClosePolicy?: AutoClosePolicy };
 }): AutoClosePolicy {
   const explicit = company?.settings?.autoClosePolicy;
   if (explicit === 'padrao' || explicit === 'fim_do_dia') {
     return explicit;
   }
-  return isDefaultEndOfDayAutoCloseCompany(company?.name)
+  return isDefaultEndOfDayAutoCloseCompany(company?.name, company)
     ? 'fim_do_dia'
     : 'padrao';
 }

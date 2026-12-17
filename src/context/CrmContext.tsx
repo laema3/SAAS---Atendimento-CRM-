@@ -94,6 +94,7 @@ import {
   formatDateTimeNow,
   getBrowserNotificationPermission,
   getConversationLatestTimestampMs,
+  getDateKeyInTimezone,
   getLastClosingLifecycleTimestamp,
   interpolateTemplate,
   isAppMinimizedOrBackground,
@@ -6029,8 +6030,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           continue;
         }
 
-        const contact = comp.contacts.find((ct) => ct.id === conv.contactId);
-        if (!contact) continue;
+        const contact = comp.contacts.find((ct) => ct.id === conv.contactId) || {
+          id: conv.contactId,
+          name: 'Contato',
+          phone: '',
+          whatsappJid: undefined,
+          externalRecipientId: undefined,
+          channel: conv.channel,
+          connectionId: conv.connectionId,
+          createdAt: '',
+        };
 
         const evaluation = evaluateConversationAutoClose(
           conv,
@@ -6045,13 +6054,15 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!evaluation.shouldClose || !evaluation.lastMsgId) continue;
 
         const closeMode = evaluation.closeMode || 'inactivity_short';
-        const dedupeKey = `${conv.id}:${closeMode}:${evaluation.lastMsgId}`;
-        if (autoCloseTriggeredRef.current.has(dedupeKey)) continue;
-
-        autoCloseTriggeredRef.current.add(dedupeKey);
-
         const isStale3d = closeMode === 'stale_3d';
         const isEndOfDay = closeMode === 'end_of_day';
+        // Only dedupe short-inactivity / stale closures in memory; end_of_day is silent and must always retry if a stale sync restores an old open conversation
+        if (!isEndOfDay) {
+          const dedupeKey = `${conv.id}:${closeMode}:${evaluation.lastMsgId}`;
+          if (autoCloseTriggeredRef.current.has(dedupeKey)) continue;
+          autoCloseTriggeredRef.current.add(dedupeKey);
+        }
+
         const sendExternal = !isStale3d && !isEndOfDay && shouldNotifyClient;
 
         const closingText = sendExternal
@@ -6087,6 +6098,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (toClose.length === 0 && alreadyClosedHealIds.size === 0) return;
 
       const closedAtTime = formatCurrentTime(nowMs);
+      const todayKeyForSweep = getDateKeyInTimezone(nowMs, companyTimezone);
       const closeMap = new Map(toClose.map((item) => [item.convId, item]));
       const allClosedIds = new Set<string>([
         ...closeMap.keys(),
@@ -6094,6 +6106,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ]);
 
       hasPendingLocalWorkspaceEditRef.current = true;
+      immediatePushRequestedRef.current = true;
       isApplyingRemoteRef.current = false;
       setActiveCompany((prev) => {
         if (prev.id !== targetCid) return prev;
@@ -6142,8 +6155,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (!item || c.status === 'finalizada') return c;
             const isStale3d = item.closeMode === 'stale_3d';
             const isEndOfDay = item.closeMode === 'end_of_day';
+            const sysMsgId = isEndOfDay
+              ? `sys-autoclose-eod-${todayKeyForSweep}-${c.id}`
+              : `sys-autoclose-${nowMs}-${c.id}`;
             const sysMsg = {
-              id: `sys-autoclose-${nowMs}-${c.id}`,
+              id: sysMsgId,
               sender: 'system' as const,
               type: 'system' as const,
               text: isEndOfDay
@@ -6235,16 +6251,19 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     };
 
-    const initialSweepId = window.setTimeout(checkAutoCloseInactive, 4_000);
+    const initialSweepId = window.setTimeout(checkAutoCloseInactive, 1_500);
+    const secondSweepId = window.setTimeout(checkAutoCloseInactive, 5_000);
     const timerId = window.setInterval(checkAutoCloseInactive, 20_000);
     return () => {
       active = false;
       window.clearTimeout(initialSweepId);
+      window.clearTimeout(secondSweepId);
       window.clearInterval(timerId);
     };
   }, [
     activeCompany.id,
     activeCompany.name,
+    activeCompany.conversations.length,
     activeCompany.settings?.autoClosePolicy,
     isAuthenticated,
   ]);

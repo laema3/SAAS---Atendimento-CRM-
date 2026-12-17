@@ -26,6 +26,7 @@ import {
   LAEMA_MASTER_PASS_REV,
   SCHEDULING_DEFAULT_NICHES,
   WHATSAPP_ORDERS_DEFAULT_NICHES,
+  resolveCompanyAutoClosePolicy,
   resolveCompanyFeatures,
 } from '../src/types/crm.ts';
 import {
@@ -1246,6 +1247,294 @@ export async function saveCompanyWorkspaceRecord(
   }
 
   return { ok: true, pgSaved, updatedAt };
+}
+
+function getServerDateKeyInTimezone(
+  ms: number,
+  timezone = 'America/Sao_Paulo'
+): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone || 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date(ms));
+    const y = parts.find((p) => p.type === 'year')?.value;
+    const m = parts.find((p) => p.type === 'month')?.value;
+    const d = parts.find((p) => p.type === 'day')?.value;
+    if (y && m && d) return `${y}-${m}-${d}`;
+  } catch {
+    // Fallback below
+  }
+  const dt = new Date(ms);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(
+    dt.getDate()
+  ).padStart(2, '0')}`;
+}
+
+function formatServerTimeInTimezone(
+  ms: number,
+  timezone = 'America/Sao_Paulo'
+): string {
+  const dt = new Date(ms);
+  try {
+    const d = dt.toLocaleDateString('pt-BR', {
+      timeZone: timezone || 'America/Sao_Paulo',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    });
+    const t = dt.toLocaleTimeString('pt-BR', {
+      timeZone: timezone || 'America/Sao_Paulo',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    return `${d} · ${t}`;
+  } catch {
+    const d = dt.toLocaleDateString('pt-BR');
+    const t = dt.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    return `${d} · ${t}`;
+  }
+}
+
+function extractServerExplicitDayKey(
+  rawTimestamp?: unknown,
+  msgId?: unknown,
+  timestampMs?: unknown,
+  timezone = 'America/Sao_Paulo',
+  nowMs: number = Date.now()
+): string | null {
+  if (typeof timestampMs === 'number' && Number.isFinite(timestampMs) && timestampMs > 946_684_800_000) {
+    return getServerDateKeyInTimezone(timestampMs, timezone);
+  }
+  if (typeof rawTimestamp === 'string' && rawTimestamp.trim()) {
+    const trimmed = rawTimestamp.trim();
+    const dmy = trimmed.match(/(\d{2})\/(\d{2})\/(\d{2,4})/);
+    if (dmy) {
+      const yyyy = dmy[3].length === 2 ? `20${dmy[3]}` : dmy[3];
+      return `${yyyy}-${dmy[2]}-${dmy[1]}`;
+    }
+    if (trimmed.toLowerCase().startsWith('ontem')) {
+      return getServerDateKeyInTimezone(nowMs - 24 * 60 * 60 * 1000, timezone);
+    }
+  }
+  if (typeof msgId === 'string' && msgId) {
+    const epochMatch = msgId.match(/(?:^|[^\d])(\d{13})(?:[^\d]|$)/);
+    if (epochMatch) {
+      const parsed = Number(epochMatch[1]);
+      if (parsed > 1_600_000_000_000 && parsed < 4_000_000_000_000) {
+        return getServerDateKeyInTimezone(parsed, timezone);
+      }
+    }
+  }
+  return null;
+}
+
+export function sweepEndOfDayAutoCloseForWorkspace(
+  workspace: Record<string, unknown> | null,
+  nowMs: number = Date.now(),
+  options?: { forceEvenIfStandard?: boolean }
+): {
+  changed: boolean;
+  closedCount: number;
+  workspace: Record<string, unknown> | null;
+} {
+  if (!workspace || typeof workspace !== 'object') {
+    return { changed: false, closedCount: 0, workspace };
+  }
+
+  const policy = resolveCompanyAutoClosePolicy({
+    id: typeof workspace.id === 'string' ? workspace.id : undefined,
+    name: typeof workspace.name === 'string' ? workspace.name : undefined,
+    sectors: Array.isArray(workspace.sectors)
+      ? (workspace.sectors as Array<{ name?: string }>)
+      : undefined,
+    settings:
+      workspace.settings && typeof workspace.settings === 'object'
+        ? (workspace.settings as { autoClosePolicy?: 'padrao' | 'fim_do_dia' })
+        : undefined,
+  });
+
+  if (policy !== 'fim_do_dia' && !options?.forceEvenIfStandard) {
+    return { changed: false, closedCount: 0, workspace };
+  }
+
+  const rawConvs = Array.isArray(workspace.conversations)
+    ? (workspace.conversations as Array<Record<string, unknown>>)
+    : [];
+  if (rawConvs.length === 0) {
+    return { changed: false, closedCount: 0, workspace };
+  }
+
+  const rawContacts = Array.isArray(workspace.contacts)
+    ? (workspace.contacts as Array<Record<string, unknown>>)
+    : [];
+  const contactById = new Map<string, Record<string, unknown>>();
+  for (const ct of rawContacts) {
+    if (ct && typeof ct.id === 'string' && ct.id) {
+      contactById.set(ct.id, ct);
+    }
+  }
+
+  const bh =
+    workspace.businessHours && typeof workspace.businessHours === 'object'
+      ? (workspace.businessHours as { timezone?: string })
+      : undefined;
+  const tz = bh?.timezone || 'America/Sao_Paulo';
+  const todayKey = getServerDateKeyInTimezone(nowMs, tz);
+  const closedAtStr = formatServerTimeInTimezone(nowMs, tz);
+
+  let closedCount = 0;
+  const nextConvs = rawConvs.map((conv) => {
+    if (!conv || typeof conv !== 'object' || conv.status === 'finalizada') {
+      return conv;
+    }
+
+    const msgs = Array.isArray(conv.messages)
+      ? (conv.messages as Array<Record<string, unknown>>)
+      : [];
+    const contact =
+      typeof conv.contactId === 'string' ? contactById.get(conv.contactId) : undefined;
+
+    let latestDayKey = '';
+    const consider = (key: string | null) => {
+      if (key && /^\d{4}-\d{2}-\d{2}$/.test(key) && key > latestDayKey) {
+        latestDayKey = key;
+      }
+    };
+
+    for (const m of msgs) {
+      if (!m || typeof m !== 'object') continue;
+      const mid = typeof m.id === 'string' ? m.id : '';
+      const mtxt = typeof m.text === 'string' ? m.text : '';
+      if (
+        mid.startsWith('sys-autoclose-') ||
+        mid.startsWith('msg-autoclose-') ||
+        mid.startsWith('msg-close-') ||
+        mid.startsWith('sys-close-') ||
+        (m.sender === 'system' &&
+          (mtxt.startsWith('Atendimento finalizado') || mtxt.startsWith('Atendimento fechado')))
+      ) {
+        continue;
+      }
+      consider(
+        extractServerExplicitDayKey(m.timestamp, m.id, m.timestampMs, tz, nowMs)
+      );
+    }
+
+    consider(extractServerExplicitDayKey(conv.lastMessageTime, undefined, undefined, tz, nowMs));
+    consider(extractServerExplicitDayKey(conv.reopenedAt, undefined, undefined, tz, nowMs));
+    consider(extractServerExplicitDayKey(conv.startedAt, undefined, undefined, tz, nowMs));
+
+    if (!latestDayKey && contact?.createdAt) {
+      consider(extractServerExplicitDayKey(contact.createdAt, undefined, undefined, tz, nowMs));
+    }
+
+    if (!latestDayKey || latestDayKey >= todayKey) {
+      return conv;
+    }
+
+    closedCount += 1;
+    const convId = typeof conv.id === 'string' ? conv.id : `conv-${nowMs}`;
+    const sysMsgId = `sys-autoclose-eod-${todayKey}-${convId}`;
+    const hasSysMsg = msgs.some((m) => m && m.id === sysMsgId);
+    const nextMessages = hasSysMsg
+      ? msgs
+      : [
+          ...msgs,
+          {
+            id: sysMsgId,
+            sender: 'system',
+            type: 'system',
+            text: 'Atendimento fechado automaticamente: encerramento do dia corrente.',
+            timestamp: closedAtStr,
+            timestampMs: nowMs,
+          },
+        ];
+
+    return {
+      ...conv,
+      status: 'finalizada',
+      unanswered: false,
+      unreadCount: 0,
+      claimedByAssignee: false,
+      claimedAt: undefined,
+      claimReleasedAt: nowMs,
+      aiTriageStatus: undefined,
+      aiTriageTurns: 0,
+      closingReason: 'Encerrado automaticamente (fim do dia)',
+      closedAt: closedAtStr,
+      closedBy: 'Sistema (Automático - Fim do dia)',
+      lastClosedAt: closedAtStr,
+      lastClosedBy: 'Sistema (Automático - Fim do dia)',
+      reopenedAt: undefined,
+      reopenedBy: undefined,
+      messages: nextMessages,
+    };
+  });
+
+  if (closedCount === 0) {
+    return { changed: false, closedCount: 0, workspace };
+  }
+
+  return {
+    changed: true,
+    closedCount,
+    workspace: {
+      ...workspace,
+      conversations: nextConvs,
+    },
+  };
+}
+
+export async function sweepEndOfDayAutoCloseForCompany(
+  rawCompanyId: string,
+  authBaseDir: string,
+  dataBaseDir: string,
+  options?: { forceEvenIfStandard?: boolean }
+): Promise<{ closedCount: number; updatedAt: number }> {
+  const companyId = sanitizeCompanyId(rawCompanyId);
+  const rec = await loadCompanyWorkspaceRecord(companyId, authBaseDir, dataBaseDir);
+  if (!rec.workspace) {
+    return { closedCount: 0, updatedAt: rec.updatedAt };
+  }
+  const result = sweepEndOfDayAutoCloseForWorkspace(rec.workspace, Date.now(), options);
+  if (!result.changed || !result.workspace) {
+    return { closedCount: 0, updatedAt: rec.updatedAt };
+  }
+  const saved = await saveCompanyWorkspaceRecord(companyId, authBaseDir, dataBaseDir, {
+    workspace: result.workspace,
+  });
+  console.log(
+    `[AutoClose Fim do Dia] Empresa "${String(result.workspace.name || companyId)}": ${result.closedCount} conversa(s) de dias anteriores fechada(s) automaticamente.`
+  );
+  return { closedCount: result.closedCount, updatedAt: saved.updatedAt };
+}
+
+export async function sweepEndOfDayAutoCloseForAllCompanies(
+  authBaseDir: string,
+  dataBaseDir: string
+): Promise<number> {
+  let totalClosed = 0;
+  try {
+    const registry = await loadSaasRegistry(dataBaseDir);
+    for (const comp of registry) {
+      try {
+        const res = await sweepEndOfDayAutoCloseForCompany(
+          comp.id,
+          authBaseDir,
+          dataBaseDir
+        );
+        totalClosed += res.closedCount;
+      } catch (err) {
+        console.warn(`[AutoClose Fim do Dia] Falha ao verificar empresa ${comp.id}:`, err);
+      }
+    }
+  } catch (err) {
+    console.warn('[AutoClose Fim do Dia] Falha ao listar empresas:', err);
+  }
+  return totalClosed;
 }
 
 function getDefaultPrimarySummary(): SaasCompanySummary {

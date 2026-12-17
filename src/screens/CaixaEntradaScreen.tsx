@@ -57,6 +57,7 @@ import {
   getCompanyWhatsAppLines,
   getMenuSectionLabel,
   isWhatsAppLineConnected,
+  resolveCompanyAutoClosePolicy,
   resolveCompanyFeatures,
   resolvePixKeyType,
 } from '../types/crm';
@@ -67,8 +68,10 @@ import {
   downloadFile,
   ensureMessageTimestampWithDate,
   formatCurrentTime,
+  getConversationActivityDayKeyInTimezone,
   getConversationLatestTimestampMs,
   getConversationReopenDetails,
+  getDateKeyInTimezone,
   getInitials,
   getLocalIsoDate,
   getTimeWithOffset,
@@ -3090,6 +3093,116 @@ export const CaixaEntradaScreen: React.FC = () => {
     u.sectorIds.includes(transferSectorId)
   );
 
+  const isEndOfDayPolicyCompany =
+    resolveCompanyAutoClosePolicy(activeCompany) === 'fim_do_dia';
+
+  const previousDaysOpenIds = useMemo(() => {
+    if (!isEndOfDayPolicyCompany) return [] as string[];
+    const tz = activeCompany.businessHours?.timezone || 'America/Sao_Paulo';
+    const todayKey = getDateKeyInTimezone(nowMs, tz);
+    const ids: string[] = [];
+    for (const conv of activeCompany.conversations) {
+      if (conv.status === 'finalizada') continue;
+      const contact = resolveContact(conv.contactId);
+      const actKey = getConversationActivityDayKeyInTimezone(
+        conv,
+        contact?.createdAt,
+        tz,
+        nowMs
+      );
+      if (actKey && actKey < todayKey) {
+        ids.push(conv.id);
+      }
+    }
+    return ids;
+  }, [
+    isEndOfDayPolicyCompany,
+    activeCompany.businessHours?.timezone,
+    activeCompany.conversations,
+    activeCompany.contacts,
+    nowMs,
+  ]);
+
+  const handleClosePreviousDaysNow = async () => {
+    if (previousDaysOpenIds.length === 0) return;
+    const targetSet = new Set(previousDaysOpenIds);
+    const closeNowMs = Date.now();
+    const tz = activeCompany.businessHours?.timezone || 'America/Sao_Paulo';
+    const todayKey = getDateKeyInTimezone(closeNowMs, tz);
+    const closedAtStr = formatCurrentTime(closeNowMs);
+    const closedCount = previousDaysOpenIds.length;
+
+    updateActiveCompany(
+      (comp) => ({
+        ...comp,
+        conversations: comp.conversations.map((c) => {
+          if (!targetSet.has(c.id) || c.status === 'finalizada') return c;
+          const sysMsgId = `sys-autoclose-eod-${todayKey}-${c.id}`;
+          const hasSys = c.messages.some((m) => m.id === sysMsgId);
+          return {
+            ...c,
+            status: 'finalizada' as const,
+            unanswered: false,
+            unreadCount: 0,
+            claimedByAssignee: false,
+            claimedAt: undefined,
+            claimReleasedAt: closeNowMs,
+            aiTriageStatus: undefined,
+            aiTriageTurns: 0,
+            closingReason: 'Encerrado automaticamente (fim do dia)',
+            closedAt: closedAtStr,
+            closedBy: 'Sistema (Automático - Fim do dia)',
+            lastClosedAt: closedAtStr,
+            lastClosedBy: 'Sistema (Automático - Fim do dia)',
+            reopenedAt: undefined,
+            reopenedBy: undefined,
+            messages: hasSys
+              ? c.messages
+              : [
+                  ...c.messages,
+                  {
+                    id: sysMsgId,
+                    sender: 'system' as const,
+                    type: 'system' as const,
+                    text: 'Atendimento fechado automaticamente: encerramento do dia corrente.',
+                    timestamp: closedAtStr,
+                    timestampMs: closeNowMs,
+                  },
+                ],
+          };
+        }),
+      }),
+      { immediate: true }
+    );
+
+    if (selectedConversationId && targetSet.has(selectedConversationId)) {
+      setSelectedConversationId(null);
+      setMobileView('list');
+    }
+
+    try {
+      await fetch('/api/workspace/close-previous-days', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-company-id': activeCompany.id || 'laema',
+        },
+        body: JSON.stringify({ companyId: activeCompany.id || 'laema' }),
+      });
+    } catch {
+      // Immediate workspace push above already persists changes
+    }
+
+    logAudit(
+      'Fechou conversas de dias anteriores',
+      `${closedCount} conversa(s) encerrada(s)`
+    );
+    showToast(
+      `${closedCount} conversa(s) de dias anteriores movida(s) para FECHADAS.`,
+      'success'
+    );
+  };
+
   return (
     <div className="flex gap-5 h-[calc(100vh-140px)] min-h-[620px]">
       {/* COLUMN 1: Conversation List */}
@@ -3209,6 +3322,21 @@ export const CaixaEntradaScreen: React.FC = () => {
               <span className="hidden sm:inline">Criar chamada</span>
             </button>
           </div>
+
+          {isEndOfDayPolicyCompany && previousDaysOpenIds.length > 0 && (
+            <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-amber-50 border border-amber-200/90 text-amber-900">
+              <span className="text-[11px] font-semibold leading-tight">
+                {previousDaysOpenIds.length} conversa(s) de dias anteriores em aberto
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleClosePreviousDaysNow()}
+                className="px-2 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold whitespace-nowrap transition-colors shrink-0 cursor-pointer"
+              >
+                Fechar agora
+              </button>
+            </div>
+          )}
 
           {/* Inbox Filter Tabs */}
           <div className="flex flex-wrap items-center gap-1 pt-1 pb-0.5 text-[11px]">

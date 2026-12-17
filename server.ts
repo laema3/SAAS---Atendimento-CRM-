@@ -70,6 +70,9 @@ import {
   sanitizeWorkspacePayloadCompanyLinks,
   saveCompanyWorkspaceRecord,
   saveSaasRegistry,
+  sweepEndOfDayAutoCloseForAllCompanies,
+  sweepEndOfDayAutoCloseForCompany,
+  sweepEndOfDayAutoCloseForWorkspace,
 } from './server/saasMultiTenant.ts';
 import {
   LAEMA_PRIMARY_COMPANY,
@@ -4101,6 +4104,7 @@ async function bootstrap(): Promise<void> {
       const rec = await loadCompanyWorkspaceRecord(companyId, BASE_AUTH_DIR, DATA_DIR);
       let ws = rec.workspace;
       let cfg = rec.config;
+      let effectiveUpdatedAt = rec.updatedAt;
       if (!ws && !cfg) {
         const registry = await loadSaasRegistry(DATA_DIR);
         const foundSummary = registry.find((c) => c.id === companyId);
@@ -4113,11 +4117,27 @@ async function bootstrap(): Promise<void> {
           cfg = seedWs;
         }
       }
+      if (ws) {
+        const swept = sweepEndOfDayAutoCloseForWorkspace(ws);
+        if (swept.changed && swept.workspace) {
+          ws = swept.workspace;
+          const savedSweep = await saveCompanyWorkspaceRecord(
+            companyId,
+            BASE_AUTH_DIR,
+            DATA_DIR,
+            { workspace: ws }
+          );
+          effectiveUpdatedAt = savedSweep.updatedAt;
+          console.log(
+            `[AutoClose Fim do Dia] GET /api/workspace fechou ${swept.closedCount} conversa(s) de dias anteriores em "${String(ws.name || companyId)}".`
+          );
+        }
+      }
       res.json({
         companyId,
         workspace: ws,
         config: cfg,
-        updatedAt: rec.updatedAt,
+        updatedAt: effectiveUpdatedAt,
         configUpdatedAt: rec.configUpdatedAt,
         storageEngine,
         diagnostics: pgDiag,
@@ -4182,6 +4202,33 @@ async function bootstrap(): Promise<void> {
       });
     } catch {
       res.status(500).json({ error: 'Falha ao salvar workspace no servidor.' });
+    }
+  });
+
+  app.post('/api/workspace/close-previous-days', async (req: Request, res: Response) => {
+    const companyId = extractCompanyIdFromReq(req);
+    if (hasPostgresConfig() && !isPostgresReady()) {
+      await initPostgresStore();
+    }
+    try {
+      const result = await sweepEndOfDayAutoCloseForCompany(
+        companyId,
+        BASE_AUTH_DIR,
+        DATA_DIR,
+        { forceEvenIfStandard: true }
+      );
+      res.json({
+        ok: true,
+        companyId,
+        closedCount: result.closedCount,
+        updatedAt: result.updatedAt,
+      });
+    } catch (err) {
+      console.error('[AutoClose Fim do Dia] Erro no fechamento manual de dias anteriores:', err);
+      res.status(500).json({
+        ok: false,
+        error: 'Falha ao encerrar conversas de dias anteriores no servidor.',
+      });
     }
   });
 
@@ -6056,10 +6103,18 @@ async function bootstrap(): Promise<void> {
             void tenant.startBaileysSession(false);
           }
         }
+
+        // Run immediate end-of-day sweep on startup for fim_do_dia companies (e.g. LS Guarato Fiscal)
+        void sweepEndOfDayAutoCloseForAllCompanies(BASE_AUTH_DIR, DATA_DIR);
       } catch (err) {
         console.error('[Baileys Multi-Tenant] Startup auto-resume warning:', err);
       }
     })();
+
+    // Periodic server-side sweep every 5 minutes so fim_do_dia companies close at 00:00 even with zero browsers open
+    setInterval(() => {
+      void sweepEndOfDayAutoCloseForAllCompanies(BASE_AUTH_DIR, DATA_DIR);
+    }, 5 * 60 * 1000);
   });
 }
 
