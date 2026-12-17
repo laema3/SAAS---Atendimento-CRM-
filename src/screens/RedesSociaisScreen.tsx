@@ -8,6 +8,8 @@ import {
   Calendar,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
   Crown,
@@ -162,6 +164,31 @@ export const RedesSociaisScreen: React.FC = () => {
   const [masterLinkedCompanyIds, setMasterLinkedCompanyIds] = useState<string[]>([]);
   const [showMasterPassword, setShowMasterPassword] = useState(false);
   const [savingCompany, setSavingCompany] = useState(false);
+  const companyModalScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (companyModalOpen) {
+      requestAnimationFrame(() => {
+        if (companyModalScrollRef.current) {
+          companyModalScrollRef.current.scrollTop = 0;
+        }
+      });
+    }
+  }, [companyModalOpen, editingCompanyId]);
+
+  const scrollCompanyModalBy = (delta: number) => {
+    companyModalScrollRef.current?.scrollBy({
+      top: delta,
+      behavior: 'smooth',
+    });
+  };
+
+  const scrollCompanyModalToTop = () => {
+    companyModalScrollRef.current?.scrollTo({
+      top: 0,
+      behavior: 'smooth',
+    });
+  };
 
   // Delete Confirmation Modal state
   const [companyToDelete, setCompanyToDelete] = useState<SaasCompanySummary | null>(null);
@@ -1651,38 +1678,66 @@ export const RedesSociaisScreen: React.FC = () => {
 
       {/* Modal: Cadastrar / Editar Empresa Cliente SaaS */}
       {companyModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl max-h-[92dvh] overflow-y-auto p-5 sm:p-6 space-y-5 animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-purple-100 text-[#6D28D9] flex items-center justify-center">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl h-[min(92vh,880px)] max-h-[92vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="shrink-0 flex items-center justify-between gap-2 border-b border-slate-200 px-4 sm:px-6 py-3.5 bg-white">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-purple-100 text-[#6D28D9] flex items-center justify-center shrink-0">
                   <Building2 className="w-5 h-5" />
                 </div>
-                <div>
-                  <h3 className="font-display font-bold text-base text-slate-900">
+                <div className="min-w-0">
+                  <h3 className="font-display font-bold text-sm sm:text-base text-slate-900 truncate">
                     {editingCompanyId === 'laema'
                       ? 'Editar Conta Principal (Matriz) e Senha Master'
                       : editingCompanyId
                       ? 'Editar Empresa Cliente e Usuário Master'
                       : 'Cadastrar Nova Empresa Cliente (Multi-Tenant)'}
                   </h3>
-                  <p className="text-xs text-slate-500">
+                  <p className="text-[11px] sm:text-xs text-slate-500 truncate">
                     {editingCompanyId
                       ? `ID do ambiente isolado: ${editingCompanyId}`
                       : 'Cria banco de dados isolado, QR Code do WhatsApp independente e login Master.'}
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setCompanyModalOpen(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => scrollCompanyModalBy(-260)}
+                  title="Rolar para cima"
+                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold"
+                >
+                  <ChevronUp className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Subir</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => scrollCompanyModalBy(260)}
+                  title="Rolar para baixo"
+                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold"
+                >
+                  <ChevronDown className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Descer</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCompanyModalOpen(false)}
+                  title="Fechar"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 ml-0.5"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
-            <form onSubmit={(e) => void handleSaveCompanySubmit(e)} className="space-y-5">
+            <form
+              onSubmit={(e) => void handleSaveCompanySubmit(e)}
+              className="flex flex-col flex-1 min-h-0"
+            >
+              <div
+                ref={companyModalScrollRef}
+                className="flex-1 min-h-0 overflow-y-scroll modal-scrollbar overscroll-contain px-4 sm:px-6 py-4 sm:py-5 space-y-5"
+              >
               {/* Section 1: Dados da Empresa */}
               <div className="space-y-3">
                 <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
@@ -2292,22 +2347,34 @@ export const RedesSociaisScreen: React.FC = () => {
                 </div>
               </div>
 
-              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100">
+              </div>
+
+              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2.5 px-4 sm:px-6 py-3.5 border-t border-slate-200 bg-white">
                 <button
                   type="button"
-                  onClick={() => setCompanyModalOpen(false)}
-                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold"
+                  onClick={scrollCompanyModalToTop}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold"
                 >
-                  Cancelar
+                  <ChevronUp className="w-3.5 h-3.5" />
+                  Ir ao topo
                 </button>
-                <button
-                  type="submit"
-                  disabled={savingCompany}
-                  className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 text-white text-xs sm:text-sm font-semibold shadow-sm"
-                >
-                  {savingCompany && <Loader2 className="w-4 h-4 animate-spin" />}
-                  {editingCompanyId ? 'Salvar Alterações' : 'Criar Empresa e Usuário Master'}
-                </button>
+                <div className="flex items-center gap-2.5 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setCompanyModalOpen(false)}
+                    className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingCompany}
+                    className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 text-white text-xs sm:text-sm font-semibold shadow-sm"
+                  >
+                    {savingCompany && <Loader2 className="w-4 h-4 animate-spin" />}
+                    {editingCompanyId ? 'Salvar Alterações' : 'Criar Empresa e Usuário Master'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>
@@ -2447,7 +2514,7 @@ export const RedesSociaisScreen: React.FC = () => {
               </div>
             </form>
 
-            <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl">
+            <div className="max-h-72 overflow-y-scroll modal-scrollbar divide-y divide-slate-100 border border-slate-200 rounded-xl">
               {segments.map((seg) => {
                 const isProtected = seg.id === 'outro';
                 const isEditingSeg = editingSegmentId === seg.id;

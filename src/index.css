@@ -147,6 +147,43 @@ html.dark .segment-scrollbar::-webkit-scrollbar-thumb:hover {
   background: #a78bfa;
 }
 
+/* Prominent always-visible vertical scrollbar for tall modals (Editar Empresa, etc.) */
+.modal-scrollbar {
+  scrollbar-width: auto;
+  scrollbar-color: #7c3aed #e2e8f0;
+  scrollbar-gutter: stable;
+}
+.modal-scrollbar::-webkit-scrollbar {
+  width: 12px;
+}
+.modal-scrollbar::-webkit-scrollbar-track {
+  background: #e2e8f0;
+  border-radius: 999px;
+}
+.modal-scrollbar::-webkit-scrollbar-thumb {
+  background: #7c3aed;
+  border-radius: 999px;
+  border: 2px solid #e2e8f0;
+  min-height: 44px;
+}
+.modal-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #6d28d9;
+}
+
+html.dark .modal-scrollbar {
+  scrollbar-color: #8b5cf6 #1e293b;
+}
+html.dark .modal-scrollbar::-webkit-scrollbar-track {
+  background: #1e293b;
+}
+html.dark .modal-scrollbar::-webkit-scrollbar-thumb {
+  background: #8b5cf6;
+  border-color: #1e293b;
+}
+html.dark .modal-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #a78bfa;
+}
+
 /* SLA waiting pulse alerts for today's unattended inbox conversations */
 @keyframes slaPulseGreen {
   0%, 100% {
