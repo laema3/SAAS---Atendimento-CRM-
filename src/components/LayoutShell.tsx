@@ -26,6 +26,8 @@ import {
   MessageSquareText,
   Moon,
   Palette,
+  PanelLeftClose,
+  PanelLeftOpen,
   RefreshCw,
   RotateCcw,
   Search,
@@ -240,6 +242,22 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('laema_sidebar_collapsed_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleSidebarCollapsed = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('laema_sidebar_collapsed_v1', next ? '1' : '0');
+      } catch {}
+      return next;
+    });
+  };
   const [notifOpen, setNotifOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [companyMenuOpen, setCompanyMenuOpen] = useState(false);
@@ -635,28 +653,50 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     void testAttentionAlert();
   };
 
-  const renderSidebarContent = () => (
+  const renderSidebarContent = (isCollapsed = false) => (
     <div className="flex flex-col h-full bg-white">
       {/* Brand Header */}
-      <div className="px-5 pt-5 pb-2">
-        <div className="flex items-center justify-between gap-2">
+      <div className={isCollapsed ? 'px-2 pt-4 pb-2' : 'px-5 pt-5 pb-2'}>
+        <div
+          className={`flex items-center ${
+            isCollapsed ? 'flex-col gap-2' : 'justify-between gap-2'
+          }`}
+        >
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-[#6D28D9] text-white font-display font-bold text-lg flex items-center justify-center shrink-0 shadow-xs overflow-hidden">
+            <div
+              className="w-9 h-9 rounded-xl bg-[#6D28D9] text-white font-display font-bold text-lg flex items-center justify-center shrink-0 shadow-xs overflow-hidden"
+              title={`${activeCompany.name} · v${APP_VERSION}`}
+            >
               {activeCompany.logoUrl ? (
                 <img src={activeCompany.logoUrl} alt={activeCompany.name} className="w-full h-full object-cover" />
               ) : (
                 <span>{activeCompany.name ? activeCompany.name.charAt(0).toUpperCase() : 'L'}</span>
               )}
             </div>
-            <div className="min-w-0">
-              <div className="font-display font-bold text-base text-slate-900 leading-tight truncate">
-                Laema
+            {!isCollapsed && (
+              <div className="min-w-0">
+                <div className="font-display font-bold text-base text-slate-900 leading-tight truncate">
+                  Laema
+                </div>
+                <div className="text-[11px] text-slate-400 font-normal truncate mt-0.5">
+                  Produtos e Serviços Digitais
+                </div>
               </div>
-              <div className="text-[11px] text-slate-400 font-normal truncate mt-0.5">
-                Produtos e Serviços Digitais
-              </div>
-            </div>
+            )}
           </div>
+          <button
+            type="button"
+            onClick={toggleSidebarCollapsed}
+            className="hidden lg:inline-flex items-center justify-center w-8 h-8 rounded-lg border border-slate-200 bg-slate-50 hover:bg-purple-50 hover:border-purple-300 text-slate-500 hover:text-[#6D28D9] transition-colors shrink-0 cursor-pointer"
+            title={isCollapsed ? 'Expandir menu lateral' : 'Encolher menu lateral'}
+            aria-label={isCollapsed ? 'Expandir menu lateral' : 'Encolher menu lateral'}
+          >
+            {isCollapsed ? (
+              <PanelLeftOpen className="w-4 h-4" />
+            ) : (
+              <PanelLeftClose className="w-4 h-4" />
+            )}
+          </button>
           <button
             type="button"
             onClick={() => setMobileMenuOpen(false)}
@@ -667,7 +707,8 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
           </button>
         </div>
 
-        {/* Company & User Selector Box */}
+        {/* Company & User Selector Box (hidden in collapsed icon-rail mode to maximize space) */}
+        {!isCollapsed && (
         <div className="mt-4 p-3 rounded-2xl bg-[#F5F6F9] border border-slate-100/80">
           <div className="flex items-center justify-between gap-1 mb-1">
             <span className="text-[10px] font-medium text-slate-400 leading-none">
@@ -913,16 +954,71 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             </div>
           )}
         </div>
+        )}
       </div>
 
       {/* Navigation Links (Filtered by User Permissions) */}
-      <nav className="flex-1 overflow-y-auto overscroll-contain px-3 py-1.5 space-y-1 lg:space-y-0.5">
+      <nav
+        className={`flex-1 overflow-y-auto overscroll-contain py-1.5 space-y-1 lg:space-y-0.5 ${
+          isCollapsed ? 'px-2' : 'px-3'
+        }`}
+      >
         {visibleNavItems.length > 0 ? (
           visibleNavItems.map((item) => {
             const isActive = activeSection === item.id;
             const badge = getBadgeCount(item.id);
             const Icon = item.icon;
             const locked = isMenuSectionLocked(item.id);
+            const labelText = getMenuSectionLabel(
+              item.id,
+              activeCompany.customMenuLabels
+            );
+
+            if (isCollapsed) {
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleSelectSection(item.id)}
+                  title={
+                    badge > 0
+                      ? `${labelText} (${badge})`
+                      : locked
+                      ? `${labelText} (Protegido por senha)`
+                      : labelText
+                  }
+                  aria-label={labelText}
+                  className={`relative w-11 h-11 mx-auto flex items-center justify-center rounded-xl transition-colors cursor-pointer ${
+                    isActive
+                      ? 'bg-[#DCFCE7] text-[#065F46] shadow-2xs ring-1 ring-emerald-300/70'
+                      : 'text-slate-700 hover:bg-slate-100/80 hover:text-slate-900'
+                  }`}
+                >
+                  <Icon
+                    className="w-[18px] h-[18px] shrink-0"
+                    style={{ color: item.dotColor }}
+                  />
+                  {locked && (
+                    <span className="absolute bottom-1 right-1 w-3.5 h-3.5 rounded-full bg-amber-100 text-amber-700 border border-amber-300 flex items-center justify-center">
+                      <Lock className="w-2 h-2" />
+                    </span>
+                  )}
+                  {badge > 0 && (
+                    <span
+                      className={`absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 tabular-nums text-[10px] font-bold rounded-full text-white flex items-center justify-center leading-none ${
+                        item.id === 'setores' || item.id === 'caixa'
+                          ? 'bg-red-600 animate-pulse shadow-xs ring-2 ring-red-300'
+                          : isActive
+                          ? 'bg-[#15803D]'
+                          : item.badgeBg || 'bg-slate-500'
+                      }`}
+                    >
+                      {badge > 99 ? '99+' : badge}
+                    </span>
+                  )}
+                </button>
+              );
+            }
 
             return (
               <button
@@ -940,7 +1036,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                   style={{ color: item.dotColor }}
                 />
                 <span className="truncate flex-1 text-left">
-                  {getMenuSectionLabel(item.id, activeCompany.customMenuLabels)}
+                  {labelText}
                 </span>
                 {locked && (
                   <span
@@ -968,26 +1064,39 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
           })
         ) : (
           <div className="p-3 text-center text-xs text-slate-400">
-            Nenhum menu liberado para este perfil.
+            {isCollapsed ? '—' : 'Nenhum menu liberado para este perfil.'}
           </div>
         )}
       </nav>
 
       {/* Cloud Sync & Minimal WhatsApp connection footer */}
-      <div className="p-3 border-t border-slate-100 space-y-2">
+      <div
+        className={`border-t border-slate-100 space-y-2 ${
+          isCollapsed ? 'p-2' : 'p-3'
+        }`}
+      >
         <button
           type="button"
           onClick={syncActiveCompanyToCloud}
           disabled={cloudSyncStatus === 'syncing'}
-          className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-semibold transition-colors shadow-2xs"
+          className={`flex items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-semibold transition-colors shadow-2xs cursor-pointer ${
+            isCollapsed ? 'w-11 h-10 mx-auto px-0' : 'w-full px-3 py-2'
+          }`}
           title="Salvar e sincronizar usuários e dados em todos os computadores"
+          aria-label="Sincronizar em nuvem"
         >
-          <Cloud className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">
-            {cloudSyncStatus === 'syncing'
-              ? 'Sincronizando na nuvem...'
-              : 'Sincronizar em nuvem'}
-          </span>
+          <Cloud
+            className={`w-4 h-4 shrink-0 ${
+              cloudSyncStatus === 'syncing' ? 'animate-pulse' : ''
+            }`}
+          />
+          {!isCollapsed && (
+            <span className="truncate">
+              {cloudSyncStatus === 'syncing'
+                ? 'Sincronizando na nuvem...'
+                : 'Sincronizar em nuvem'}
+            </span>
+          )}
         </button>
 
         <button
@@ -999,25 +1108,38 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               handleSelectSection(visibleNavItems[0].id);
             }
           }}
-          className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#F8F9FB] hover:bg-slate-100 transition-colors"
+          title={`WhatsApp ${
+            activeCompany.whatsapp.status === 'conectado'
+              ? 'conectado'
+              : 'desconectado'
+          }`}
+          className={`flex items-center rounded-xl bg-[#F8F9FB] hover:bg-slate-100 transition-colors cursor-pointer ${
+            isCollapsed
+              ? 'w-11 h-10 mx-auto justify-center'
+              : 'w-full justify-between gap-2 px-3 py-2'
+          }`}
         >
           <div className="flex items-center gap-2 min-w-0">
             <span
-              className={`w-2 h-2 rounded-full shrink-0 ${
+              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
                 activeCompany.whatsapp.status === 'conectado'
                   ? 'bg-emerald-500'
                   : 'bg-red-500'
               }`}
             />
-            <span className="text-xs font-medium text-slate-700 truncate">
-              WhatsApp {activeCompany.whatsapp.status === 'conectado' ? 'conectado' : 'desconectado'}
-            </span>
+            {!isCollapsed && (
+              <span className="text-xs font-medium text-slate-700 truncate">
+                WhatsApp {activeCompany.whatsapp.status === 'conectado' ? 'conectado' : 'desconectado'}
+              </span>
+            )}
           </div>
-          <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
-            {activeCompany.whatsapp.provider === 'meta_cloud'
-              ? 'Meta Oficial'
-              : activeCompany.whatsapp.number.slice(-4)}
-          </span>
+          {!isCollapsed && (
+            <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
+              {activeCompany.whatsapp.provider === 'meta_cloud'
+                ? 'Meta Oficial'
+                : activeCompany.whatsapp.number.slice(-4)}
+            </span>
+          )}
         </button>
       </div>
     </div>
@@ -1025,9 +1147,13 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
 
   return (
     <div className="min-h-screen flex bg-[#F8F9FB] text-slate-900">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:block w-[260px] shrink-0 border-r border-slate-200/70 bg-white sticky top-0 h-screen">
-        {renderSidebarContent()}
+      {/* Desktop Sidebar (Expandable / Collapsible Rail) */}
+      <aside
+        className={`hidden lg:block shrink-0 border-r border-slate-200/70 bg-white sticky top-0 h-screen transition-[width] duration-200 ease-out ${
+          sidebarCollapsed ? 'w-[72px]' : 'w-[260px]'
+        }`}
+      >
+        {renderSidebarContent(sidebarCollapsed)}
       </aside>
 
       {/* Mobile Drawer Overlay */}
@@ -1038,7 +1164,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             onClick={() => setMobileMenuOpen(false)}
           />
           <aside className="relative w-[300px] max-w-[88vw] h-dvh shadow-2xl z-10 pb-[env(safe-area-inset-bottom)]">
-            {renderSidebarContent()}
+            {renderSidebarContent(false)}
           </aside>
         </div>
       )}
@@ -1074,7 +1200,23 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               </div>
             </div>
 
-            {/* Desktop Horizontal Green Accent Bar */}
+            {/* Desktop Sidebar Collapse / Expand Toggle + Green Accent Bar */}
+            <button
+              type="button"
+              onClick={toggleSidebarCollapsed}
+              className="hidden lg:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-purple-50 hover:border-purple-300 text-slate-600 hover:text-[#6D28D9] text-xs font-semibold shadow-2xs transition-colors shrink-0 cursor-pointer"
+              title={sidebarCollapsed ? 'Expandir menu lateral' : 'Encolher menu lateral'}
+              aria-label={sidebarCollapsed ? 'Expandir menu lateral' : 'Encolher menu lateral'}
+            >
+              {sidebarCollapsed ? (
+                <>
+                  <PanelLeftOpen className="w-4 h-4" />
+                  <span>Menu</span>
+                </>
+              ) : (
+                <PanelLeftClose className="w-4 h-4" />
+              )}
+            </button>
             <div className="hidden lg:block flex-1 h-2 bg-[#22C55E] rounded-full max-w-full" />
           </div>
 
