@@ -1999,6 +1999,155 @@ export async function finalizeConversationAuthoritativelyOnServer(
   return { finalizedCount, updatedAt: saved.updatedAt };
 }
 
+export async function finalizeConversationsBulkAuthoritativelyOnServer(
+  rawCompanyId: string,
+  authBaseDir: string,
+  dataBaseDir: string,
+  params: {
+    items?: Array<{
+      conversationId?: string;
+      contactId?: string;
+      phone?: string;
+    }>;
+    closedBy?: string;
+    closedAt?: string;
+    closedAtMs?: number;
+  }
+): Promise<{ finalizedCount: number; updatedAt: number }> {
+  const companyId = sanitizeCompanyId(rawCompanyId);
+  const rawItems = Array.isArray(params.items) ? params.items : [];
+  if (rawItems.length === 0) {
+    return { finalizedCount: 0, updatedAt: Date.now() };
+  }
+
+  const rec = await loadCompanyWorkspaceRecord(companyId, authBaseDir, dataBaseDir);
+  if (!rec.workspace || !Array.isArray(rec.workspace.conversations)) {
+    return { finalizedCount: 0, updatedAt: rec.updatedAt };
+  }
+
+  const normPhone = (raw: unknown): string => {
+    const digits = typeof raw === 'string' ? raw.replace(/\D/g, '') : '';
+    if (!digits) return '';
+    const noBr = digits.startsWith('55') && digits.length >= 12 ? digits.slice(2) : digits;
+    if (noBr.length === 11 && noBr[2] === '9') return noBr.slice(0, 2) + noBr.slice(3);
+    return noBr.length >= 8 ? noBr.slice(-10) : noBr;
+  };
+
+  const targetConvIds = new Set<string>();
+  const targetContactIds = new Set<string>();
+  const targetPhoneKeys = new Set<string>();
+  for (const item of rawItems) {
+    if (!item || typeof item !== 'object') continue;
+    if (typeof item.conversationId === 'string' && item.conversationId.trim()) {
+      targetConvIds.add(item.conversationId.trim());
+    }
+    if (typeof item.contactId === 'string' && item.contactId.trim()) {
+      targetContactIds.add(item.contactId.trim());
+    }
+    const pk = normPhone(item.phone || item.contactId);
+    if (pk.length >= 8) targetPhoneKeys.add(pk);
+  }
+
+  const nowMs = Math.max(Date.now(), Number(params.closedAtMs) || 0);
+  const closedAtStr =
+    (params.closedAt || '').trim() || formatServerTimeInTimezone(nowMs, 'America/Sao_Paulo');
+  const closedByStr = (params.closedBy || '').trim() || 'Atendente';
+
+  const contacts = Array.isArray(rec.workspace.contacts)
+    ? (rec.workspace.contacts as Record<string, unknown>[])
+    : [];
+  const contactById = new Map<string, Record<string, unknown>>();
+  for (const c of contacts) {
+    if (c && typeof c.id === 'string') contactById.set(c.id, c);
+  }
+
+  let finalizedCount = 0;
+  const nextConvs = (rec.workspace.conversations as Record<string, unknown>[]).map((conv) => {
+    if (!conv || typeof conv !== 'object') return conv;
+    if (conv.status === 'finalizada') return conv;
+
+    const cid = typeof conv.id === 'string' ? conv.id : '';
+    const cContactId = typeof conv.contactId === 'string' ? conv.contactId : '';
+    const ct = contactById.get(cContactId);
+    const cPhoneKey = normPhone(ct?.phone || ct?.whatsappJid || cContactId);
+
+    const matches =
+      (cid && targetConvIds.has(cid)) ||
+      (cContactId && targetContactIds.has(cContactId)) ||
+      (cPhoneKey.length >= 8 && targetPhoneKeys.has(cPhoneKey));
+
+    if (!matches) return conv;
+
+    finalizedCount += 1;
+    const msgs = Array.isArray(conv.messages)
+      ? (conv.messages as Record<string, unknown>[])
+      : [];
+    let maxExistingTs = 0;
+    for (const m of msgs) {
+      if (!m || typeof m !== 'object') continue;
+      if (typeof m.timestampMs === 'number' && m.timestampMs > maxExistingTs) {
+        maxExistingTs = m.timestampMs;
+      }
+      const mid = typeof m.id === 'string' ? m.id : '';
+      const ep = mid.match(/(?:^|[^\d])(\d{13})(?:[^\d]|$)/);
+      if (ep) {
+        const parsed = Number(ep[1]);
+        if (parsed > maxExistingTs && parsed < 4_000_000_000_000) {
+          maxExistingTs = parsed;
+        }
+      }
+    }
+    const safeCloseTs = Math.max(nowMs, maxExistingTs + 1000);
+    const sysId = `sys-close-bulk-${safeCloseTs}-${cid}`;
+    const sysMsgObj: Record<string, unknown> = {
+      id: sysId,
+      sender: 'system',
+      type: 'system',
+      text: `Atendimento finalizado em lote por ${closedByStr} (sem motivo).`,
+      timestamp: closedAtStr,
+      timestampMs: safeCloseTs,
+    };
+
+    const nextMsgs = msgs.some((m) => m && m.id === sysId)
+      ? msgs.map((m) => (m && m.id === sysId ? { ...m, timestampMs: safeCloseTs } : m))
+      : [...msgs, sysMsgObj];
+
+    return {
+      ...conv,
+      status: 'finalizada',
+      unanswered: false,
+      unreadCount: 0,
+      claimedByAssignee: false,
+      claimedAt: undefined,
+      claimReleasedAt: safeCloseTs,
+      aiTriageStatus: undefined,
+      aiTriageTurns: 0,
+      closingReason: undefined,
+      closingNote: undefined,
+      closedAt: closedAtStr,
+      closedAtMs: safeCloseTs,
+      closedBy: closedByStr,
+      lastClosedAt: closedAtStr,
+      lastClosedBy: closedByStr,
+      reopenedAt: undefined,
+      reopenedBy: undefined,
+      messages: nextMsgs.slice(-120),
+    };
+  });
+
+  if (finalizedCount === 0) {
+    return { finalizedCount: 0, updatedAt: rec.updatedAt };
+  }
+
+  const saved = await saveCompanyWorkspaceRecord(companyId, authBaseDir, dataBaseDir, {
+    workspace: {
+      ...rec.workspace,
+      conversations: nextConvs,
+    },
+  });
+  return { finalizedCount, updatedAt: saved.updatedAt };
+}
+
 function getDefaultPrimarySummary(): SaasCompanySummary {
   return {
     id: DEFAULT_COMPANY_ID,

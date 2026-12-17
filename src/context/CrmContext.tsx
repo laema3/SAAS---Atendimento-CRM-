@@ -2259,6 +2259,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     clearPersistedAuthSession();
     try {
       localStorage.removeItem('laema_saas_companies_cache_v1');
+      sessionStorage.setItem('laema_post_logout_login', '1');
     } catch {}
     setIsAuthenticated(false);
     setIsSuperAdmin(false);

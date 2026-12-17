@@ -60,6 +60,7 @@ import {
   extractConnectionIdFromReq,
   extractWhatsAppSessionKeyFromReq,
   finalizeConversationAuthoritativelyOnServer,
+  finalizeConversationsBulkAuthoritativelyOnServer,
   getCachedWorkspaceTimestamps,
   getCompanyStoragePaths,
   getSeedWorkspaceForCompanySummary,
@@ -4271,6 +4272,43 @@ async function bootstrap(): Promise<void> {
       res.status(500).json({
         ok: false,
         error: 'Falha ao finalizar conversa no servidor.',
+      });
+    }
+  });
+
+  app.post('/api/workspace/finalize-conversations-bulk', async (req: Request, res: Response) => {
+    const companyId = extractCompanyIdFromReq(req);
+    if (hasPostgresConfig() && !isPostgresReady()) {
+      await initPostgresStore();
+    }
+    try {
+      const body = (req.body || {}) as {
+        items?: Array<{
+          conversationId?: string;
+          contactId?: string;
+          phone?: string;
+        }>;
+        closedBy?: string;
+        closedAt?: string;
+        closedAtMs?: number;
+      };
+      const result = await finalizeConversationsBulkAuthoritativelyOnServer(
+        companyId,
+        BASE_AUTH_DIR,
+        DATA_DIR,
+        body
+      );
+      res.json({
+        ok: true,
+        companyId,
+        finalizedCount: result.finalizedCount,
+        updatedAt: result.updatedAt,
+      });
+    } catch (err) {
+      console.error('[Workspace] Erro ao finalizar conversas em lote no servidor:', err);
+      res.status(500).json({
+        ok: false,
+        error: 'Falha ao finalizar conversas em lote no servidor.',
       });
     }
   });

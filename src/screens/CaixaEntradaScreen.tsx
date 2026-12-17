@@ -6,6 +6,7 @@ import {
   Check,
   CheckCheck,
   CheckCircle2,
+  CheckSquare,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -3366,6 +3367,262 @@ export const CaixaEntradaScreen: React.FC = () => {
     );
   };
 
+  // --- Bulk multi-select & finalize without closing reason ---
+  const [bulkSelectMode, setBulkSelectMode] = useState(false);
+  const [bulkSelectedIds, setBulkSelectedIds] = useState<string[]>([]);
+  const [bulkClosing, setBulkClosing] = useState(false);
+
+  const selectableOpenConversations = useMemo(
+    () =>
+      filterTab === 'fechadas'
+        ? []
+        : filteredConversations.filter((c) => c.status !== 'finalizada'),
+    [filterTab, filteredConversations]
+  );
+
+  const selectableOpenIds = useMemo(
+    () => selectableOpenConversations.map((c) => c.id),
+    [selectableOpenConversations]
+  );
+
+  const selectablePreviousDayIds = useMemo(() => {
+    const tz = activeCompany.businessHours?.timezone || 'America/Sao_Paulo';
+    const todayKey = getDateKeyInTimezone(nowMs, tz);
+    const ids: string[] = [];
+    for (const conv of selectableOpenConversations) {
+      const contact = resolveContact(conv.contactId);
+      const actKey = getConversationActivityDayKeyInTimezone(
+        conv,
+        contact?.createdAt,
+        tz,
+        nowMs
+      );
+      if (actKey && actKey < todayKey) {
+        ids.push(conv.id);
+      }
+    }
+    return ids;
+  }, [
+    selectableOpenConversations,
+    activeCompany.businessHours?.timezone,
+    activeCompany.contacts,
+    nowMs,
+  ]);
+
+  const selectableAnsweredOldIds = useMemo(() => {
+    const prevSet = new Set(selectablePreviousDayIds);
+    return selectableOpenConversations
+      .filter((c) => prevSet.has(c.id) && !c.unanswered)
+      .map((c) => c.id);
+  }, [selectableOpenConversations, selectablePreviousDayIds]);
+
+  const bulkSelectedSet = useMemo(
+    () => new Set(bulkSelectedIds),
+    [bulkSelectedIds]
+  );
+
+  const allSelectableChecked =
+    selectableOpenIds.length > 0 &&
+    selectableOpenIds.every((id) => bulkSelectedSet.has(id));
+
+  useEffect(() => {
+    if (filterTab === 'fechadas') {
+      setBulkSelectMode(false);
+      setBulkSelectedIds([]);
+    }
+  }, [filterTab]);
+
+  useEffect(() => {
+    if (bulkSelectedIds.length === 0) return;
+    const openIdSet = new Set(
+      activeCompany.conversations
+        .filter((c) => c.status !== 'finalizada')
+        .map((c) => c.id)
+    );
+    setBulkSelectedIds((prev) => {
+      const pruned = prev.filter((id) => openIdSet.has(id));
+      return pruned.length === prev.length ? prev : pruned;
+    });
+  }, [activeCompany.conversations]);
+
+  const toggleBulkSelectId = (convId: string) => {
+    setBulkSelectedIds((prev) =>
+      prev.includes(convId)
+        ? prev.filter((id) => id !== convId)
+        : [...prev, convId]
+    );
+  };
+
+  const handleToggleSelectAllVisible = () => {
+    if (allSelectableChecked) {
+      setBulkSelectedIds([]);
+    } else {
+      setBulkSelectedIds(selectableOpenIds);
+    }
+  };
+
+  const handleBulkFinalizeSelected = async () => {
+    if (bulkSelectedIds.length === 0 || bulkClosing) return;
+    setBulkClosing(true);
+
+    const normPhone = (raw?: string): string => {
+      const digits = (raw || '').replace(/\D/g, '');
+      if (!digits) return '';
+      const noBr =
+        digits.startsWith('55') && digits.length >= 12 ? digits.slice(2) : digits;
+      if (noBr.length === 11 && noBr[2] === '9') {
+        return noBr.slice(0, 2) + noBr.slice(3);
+      }
+      return noBr.length >= 8 ? noBr.slice(-10) : noBr;
+    };
+
+    const selectedIdSet = new Set(bulkSelectedIds);
+    const targetContactIds = new Set<string>();
+    const targetPhoneKeys = new Set<string>();
+    const payloadItems: Array<{
+      conversationId: string;
+      contactId: string;
+      phone: string;
+    }> = [];
+
+    for (const conv of activeCompany.conversations) {
+      if (!selectedIdSet.has(conv.id) || conv.status === 'finalizada') continue;
+      const ct = resolveContact(conv.contactId);
+      if (conv.contactId) targetContactIds.add(conv.contactId);
+      const pk = normPhone(ct?.phone || ct?.whatsappJid || conv.contactId);
+      if (pk.length >= 8) targetPhoneKeys.add(pk);
+      payloadItems.push({
+        conversationId: conv.id,
+        contactId: conv.contactId,
+        phone: ct?.phone || ct?.whatsappJid || '',
+      });
+    }
+
+    if (payloadItems.length === 0) {
+      setBulkClosing(false);
+      setBulkSelectedIds([]);
+      setBulkSelectMode(false);
+      return;
+    }
+
+    const closeNowMs = Date.now();
+    const closedAtStr = formatCurrentTime(closeNowMs);
+    const closedByName = activeUser.name || 'Atendente';
+    let locallyClosedCount = 0;
+
+    updateActiveCompany(
+      (comp) => {
+        const compContactById = new Map(comp.contacts.map((ct) => [ct.id, ct]));
+        return {
+          ...comp,
+          conversations: comp.conversations.map((c) => {
+            if (c.status === 'finalizada') return c;
+            const ct = compContactById.get(c.contactId);
+            const cPhoneKey = normPhone(ct?.phone || ct?.whatsappJid || c.contactId);
+            const matches =
+              selectedIdSet.has(c.id) ||
+              targetContactIds.has(c.contactId) ||
+              (cPhoneKey.length >= 8 && targetPhoneKeys.has(cPhoneKey));
+            if (!matches) return c;
+
+            locallyClosedCount += 1;
+            const safeMsgs = Array.isArray(c.messages) ? c.messages : [];
+            let maxExistingTs = 0;
+            for (const m of safeMsgs) {
+              const t =
+                typeof m?.timestampMs === 'number' && m.timestampMs > 946_684_800_000
+                  ? m.timestampMs
+                  : parseMessageTimestampMs(m?.timestamp, m?.id, ct?.createdAt);
+              if (t > maxExistingTs) maxExistingTs = t;
+            }
+            const safeCloseTs = Math.max(closeNowMs, maxExistingTs + 1000);
+            const sysMsgId = `sys-close-bulk-${safeCloseTs}-${c.id}`;
+            const hasSys = safeMsgs.some((m) => m?.id === sysMsgId);
+            return {
+              ...c,
+              status: 'finalizada' as const,
+              unanswered: false,
+              unreadCount: 0,
+              claimedByAssignee: false,
+              claimedAt: undefined,
+              claimReleasedAt: safeCloseTs,
+              aiTriageStatus: undefined,
+              aiTriageTurns: 0,
+              closingReason: undefined,
+              closingNote: undefined,
+              closedAt: closedAtStr,
+              closedAtMs: safeCloseTs,
+              closedBy: closedByName,
+              lastClosedAt: closedAtStr,
+              lastClosedBy: closedByName,
+              reopenedAt: undefined,
+              reopenedBy: undefined,
+              messages: hasSys
+                ? safeMsgs.map((m) =>
+                    m?.id === sysMsgId ? { ...m, timestampMs: safeCloseTs } : m
+                  )
+                : [
+                    ...safeMsgs,
+                    {
+                      id: sysMsgId,
+                      sender: 'system' as const,
+                      type: 'system' as const,
+                      text: `Atendimento finalizado em lote por ${closedByName} (sem motivo).`,
+                      timestamp: closedAtStr,
+                      timestampMs: safeCloseTs,
+                    },
+                  ],
+            };
+          }),
+        };
+      },
+      { immediate: true }
+    );
+
+    if (selectedConversationId && selectedIdSet.has(selectedConversationId)) {
+      setSelectedConversationId(null);
+      setMobileView('list');
+    }
+
+    try {
+      await fetch(
+        `/api/workspace/finalize-conversations-bulk?companyId=${encodeURIComponent(
+          activeCompany.id || 'laema'
+        )}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Company-Id': activeCompany.id || 'laema',
+          },
+          body: JSON.stringify({
+            companyId: activeCompany.id || 'laema',
+            items: payloadItems,
+            closedBy: closedByName,
+            closedAt: closedAtStr,
+            closedAtMs: closeNowMs,
+          }),
+        }
+      );
+    } catch {
+      // Immediate workspace sync above already persists changes
+    } finally {
+      setBulkClosing(false);
+    }
+
+    const totalClosed = Math.max(locallyClosedCount, payloadItems.length);
+    setBulkSelectedIds([]);
+    setBulkSelectMode(false);
+    logAudit(
+      'Finalizou conversas em lote (sem motivo)',
+      `${totalClosed} conversa(s) encerrada(s)`
+    );
+    showToast(
+      `${totalClosed} conversa(s) finalizada(s) sem motivo e movida(s) para FECHADAS.`,
+      'success'
+    );
+  };
+
   return (
     <div className="flex gap-3 lg:gap-5 h-[calc(100dvh-132px)] lg:h-[calc(100vh-140px)] min-h-[420px] lg:min-h-[620px]">
       {/* COLUMN 1: Conversation List */}
@@ -3545,6 +3802,94 @@ export const CaixaEntradaScreen: React.FC = () => {
               );
             })}
           </div>
+
+          {/* Bulk Select & Close Without Reason Controls */}
+          {filterTab !== 'fechadas' && selectableOpenConversations.length > 0 && (
+            !bulkSelectMode ? (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBulkSelectMode(true);
+                    setBulkSelectedIds([]);
+                  }}
+                  className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-purple-50 hover:border-purple-300 text-slate-700 hover:text-[#6D28D9] text-[11px] font-bold transition-colors cursor-pointer"
+                >
+                  <CheckSquare className="w-3.5 h-3.5" />
+                  Selecionar várias para finalizar
+                </button>
+              </div>
+            ) : (
+              <div className="mt-1 p-2.5 rounded-xl bg-purple-50/90 border border-purple-200 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 text-[11px] font-bold text-slate-800 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={allSelectableChecked}
+                      onChange={handleToggleSelectAllVisible}
+                      className="w-4 h-4 rounded border-slate-300 text-[#6D28D9] accent-[#6D28D9] cursor-pointer"
+                    />
+                    <span>
+                      {allSelectableChecked
+                        ? 'Desmarcar todas'
+                        : `Marcar todas (${selectableOpenIds.length})`}
+                    </span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBulkSelectMode(false);
+                      setBulkSelectedIds([]);
+                    }}
+                    className="p-1 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-white/70 transition-colors cursor-pointer"
+                    title="Cancelar seleção"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {(selectablePreviousDayIds.length > 0 ||
+                  selectableAnsweredOldIds.length > 0) && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {selectablePreviousDayIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setBulkSelectedIds(selectablePreviousDayIds)}
+                        className="px-2 py-1 rounded-lg bg-white hover:bg-amber-50 border border-amber-300 text-amber-800 text-[10px] font-bold transition-colors cursor-pointer"
+                      >
+                        Dias anteriores ({selectablePreviousDayIds.length})
+                      </button>
+                    )}
+                    {selectableAnsweredOldIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setBulkSelectedIds(selectableAnsweredOldIds)}
+                        className="px-2 py-1 rounded-lg bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-800 text-[10px] font-bold transition-colors cursor-pointer"
+                      >
+                        Antigas respondidas ({selectableAnsweredOldIds.length})
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={bulkSelectedIds.length === 0 || bulkClosing}
+                  onClick={() => void handleBulkFinalizeSelected()}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 disabled:cursor-not-allowed text-white text-[11px] font-bold shadow-2xs transition-colors cursor-pointer"
+                >
+                  {bulkClosing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  {bulkSelectedIds.length > 0
+                    ? `Finalizar ${bulkSelectedIds.length} sem motivo`
+                    : 'Marque as conversas abaixo'}
+                </button>
+              </div>
+            )
+          )}
         </div>
 
         <div className="flex-1 overflow-y-auto py-2 space-y-1">
@@ -3593,13 +3938,44 @@ export const CaixaEntradaScreen: React.FC = () => {
                   ? 'bg-[#DCFCE7] shadow-2xs border border-transparent'
                   : 'bg-transparent hover:bg-slate-50 border border-transparent';
 
+              const isBulkChecked = bulkSelectMode && bulkSelectedSet.has(conv.id);
+              const canBulkCheck = bulkSelectMode && conv.status !== 'finalizada';
+
               return (
                 <button
                   key={conv.id}
                   type="button"
-                  onClick={() => handleSelectConversation(conv.id)}
-                  className={`w-[calc(100%-16px)] mx-2 my-1 text-left p-3 rounded-xl transition-all flex items-start gap-3 ${slaCardClass}`}
+                  onClick={() => {
+                    if (canBulkCheck) {
+                      toggleBulkSelectId(conv.id);
+                    } else {
+                      handleSelectConversation(conv.id);
+                    }
+                  }}
+                  className={`w-[calc(100%-16px)] mx-2 my-1 text-left p-3 rounded-xl transition-all flex items-start gap-2.5 ${
+                    isBulkChecked
+                      ? 'bg-purple-50/90 ring-2 ring-[#6D28D9] border border-transparent shadow-2xs'
+                      : slaCardClass
+                  }`}
                 >
+                  {canBulkCheck && (
+                    <span
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleBulkSelectId(conv.id);
+                      }}
+                      className="mt-1 shrink-0 flex items-center justify-center"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isBulkChecked}
+                        onChange={() => {}}
+                        tabIndex={-1}
+                        aria-label={`Selecionar conversa com ${contact.name}`}
+                        className="w-4 h-4 rounded border-slate-300 text-[#6D28D9] accent-[#6D28D9] cursor-pointer pointer-events-none"
+                      />
+                    </span>
+                  )}
                   <ContactAvatar
                     companyId={activeCompany.id || 'laema'}
                     name={contact.name}

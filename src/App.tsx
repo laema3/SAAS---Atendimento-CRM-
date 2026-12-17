@@ -97,7 +97,20 @@ const ActiveScreenRouter: React.FC = () => {
 
 const MainApp: React.FC = () => {
   const { isAuthenticated, activeCompany } = useCrm();
-  const [showLogin, setShowLogin] = React.useState(false);
+  const [showLogin, setShowLogin] = React.useState(() => {
+    if (isAuthenticated) return true;
+    try {
+      return sessionStorage.getItem('laema_post_logout_login') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  React.useEffect(() => {
+    if (isAuthenticated) {
+      setShowLogin(true);
+    }
+  }, [isAuthenticated]);
 
   React.useEffect(() => {
     if (activeCompany.id !== 'laema') return;
@@ -119,7 +132,16 @@ const MainApp: React.FC = () => {
 
   if (!isAuthenticated) {
     if (showLogin) {
-      return <LoginScreen onBackToHome={() => setShowLogin(false)} />;
+      return (
+        <LoginScreen
+          onBackToHome={() => {
+            try {
+              sessionStorage.removeItem('laema_post_logout_login');
+            } catch {}
+            setShowLogin(false);
+          }}
+        />
+      );
     }
     return <LandingPageScreen onOpenLogin={() => setShowLogin(true)} />;
   }
