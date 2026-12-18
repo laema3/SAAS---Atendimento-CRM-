@@ -3318,7 +3318,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const rcTransfers = rc.transfersCount || 0;
             let baseConv: Conversation;
             let preservedLocalClaim = false;
-            if (rcTransfers > lcTransfers) {
+            if (lc.status === 'finalizada') {
+              baseConv = lc;
+            } else if (rcTransfers > lcTransfers) {
               baseConv = rc;
             } else if (lcTransfers > rcTransfers) {
               baseConv = lc;
