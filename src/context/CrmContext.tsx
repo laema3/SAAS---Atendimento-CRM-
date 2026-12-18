@@ -63,6 +63,7 @@ import {
   getCompanyWhatsAppLines,
   isSectionAllowedForUser,
   isWhatsAppLineConnected,
+  resolveCompanyAutoClosePolicy,
   resolveCompanyFeatures,
 } from '../types/crm';
 import {
@@ -92,7 +93,9 @@ import {
   formatCurrentTime,
   formatDateTimeNow,
   getBrowserNotificationPermission,
+  getConversationActivityDayKeyInTimezone,
   getConversationSortTimestampMs,
+  getDateKeyInTimezone,
   getLastClosingLifecycleTimestamp,
   interpolateTemplate,
   isAppMinimizedOrBackground,
@@ -1203,13 +1206,6 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
           : {
               ...secondary,
               ...primary,
-              status:
-                primary.status === 'finalizada' ? 'aberta' : primary.status,
-              closedAt: undefined,
-              closedAtMs: undefined,
-              closedBy: undefined,
-              closingReason: undefined,
-              closingNote: undefined,
               assigneeId: primary.assigneeId || secondary.assigneeId || '',
               claimedByAssignee:
                 primary.claimedByAssignee ?? secondary.claimedByAssignee,
@@ -3015,13 +3011,6 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : {
               ...lc,
               ...baseConv,
-              status:
-                baseConv.status === 'finalizada' ? 'aberta' : baseConv.status,
-              closedAt: undefined,
-              closedAtMs: undefined,
-              closedBy: undefined,
-              closingReason: undefined,
-              closingNote: undefined,
               lastClosedAt:
                 baseConv.lastClosedAt ||
                 rc.lastClosedAt ||
@@ -3341,33 +3330,23 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               const remoteClaimTs = getConvClaimTs(rc);
               const localReleaseTs = getConvReleaseTs(lc);
               const remoteReleaseTs = getConvReleaseTs(rc);
-              const localClaimIsFresh =
-                localClaimed &&
-                localClaimTs > 0 &&
-                Date.now() - localClaimTs < 30_000;
-              if (localClaimed && !remoteClaimed) {
-                if (
-                  !localClaimIsFresh &&
-                  remoteReleaseTs > localClaimTs &&
-                  remoteReleaseTs > 0
-                ) {
+              if (localClaimed) {
+                if (remoteClaimed && remoteClaimTs > localClaimTs) {
                   baseConv = rc;
                 } else {
                   baseConv = lc;
                   preservedLocalClaim = true;
                 }
-              } else if (remoteClaimed && !localClaimed) {
+              } else if (remoteClaimed) {
                 if (localReleaseTs > remoteClaimTs && localReleaseTs > 0) {
                   baseConv = lc;
                   preservedLocalClaim = true;
                 } else {
                   baseConv = rc;
                 }
-              } else if (localClaimed && remoteClaimed) {
-                baseConv = localClaimTs >= remoteClaimTs ? lc : rc;
-                if (baseConv === lc && lc.assigneeId !== rc.assigneeId) {
-                  preservedLocalClaim = true;
-                }
+              } else if (lc.status === 'aberta' && rc.status === 'finalizada') {
+                baseConv = lc;
+                preservedLocalClaim = true;
               } else {
                 baseConv = rc;
               }
@@ -3386,15 +3365,15 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 if (ts <= maxClosedAtMs + 2000) return false;
                 return m.sender === 'client' || isReopenLifecycleMessage(m);
               });
+            const localClaimed = Boolean(lc.claimedByAssignee && lc.assigneeId);
             const closedByLifecycle =
-              isConversationLatestLifecycleClosed(mergedMsgs) ||
-              ((lc.status === 'finalizada' || rc.status === 'finalizada') &&
-                maxClosedAtMs > 0 &&
-                !hasClientOrReopenAfterClose);
-            if (
-              (closedByLifecycle && rc.status !== 'finalizada') ||
-              (!closedByLifecycle && rc.status === 'finalizada')
-            ) {
+              !localClaimed &&
+              lc.status !== 'aberta' &&
+              (isConversationLatestLifecycleClosed(mergedMsgs) ||
+                ((lc.status === 'finalizada' || rc.status === 'finalizada') &&
+                  maxClosedAtMs > 0 &&
+                  !hasClientOrReopenAfterClose));
+            if (closedByLifecycle && rc.status !== 'finalizada') {
               anyLocalOperationalPreserved = true;
               hasPendingLocalWorkspaceEditRef.current = true;
               immediatePushRequestedRef.current = true;
@@ -3451,11 +3430,6 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       baseConv.status === 'finalizada' && !closedByLifecycle
                         ? 'aberta'
                         : baseConv.status,
-                    closedAt: undefined,
-                    closedAtMs: undefined,
-                    closedBy: undefined,
-                    closingReason: undefined,
-                    closingNote: undefined,
                     lastClosedAt:
                       baseConv.lastClosedAt ||
                       rc.lastClosedAt ||
@@ -3484,6 +3458,88 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             getConversationSortTimestampMs(a, ca)
           );
         });
+
+        // For fim_do_dia companies (e.g. LS Guarato Fiscal), immediately close any past-day open conversations during merge
+        if (
+          resolveCompanyAutoClosePolicy({
+            id: remoteCompany.id || prev.id,
+            name: remoteCompany.name || prev.name,
+            sectors: remoteCompany.sectors || prev.sectors,
+            settings: remoteCompany.settings || prev.settings,
+          }) === 'fim_do_dia'
+        ) {
+          const sweepNowMs = Date.now();
+          const sweepTz =
+            remoteCompany.businessHours?.timezone ||
+            prev.businessHours?.timezone ||
+            'America/Sao_Paulo';
+          const sweepTodayKey = getDateKeyInTimezone(sweepNowMs, sweepTz);
+          const sweepClosedAt = formatCurrentTime(sweepNowMs);
+          let sweptDuringMerge = 0;
+          finalConversations = finalConversations.map((c) => {
+            if (!c || c.status === 'finalizada') return c;
+            const ct = contactMap.get(c.contactId);
+            const actKey = getConversationActivityDayKeyInTimezone(
+              c,
+              ct?.createdAt,
+              sweepTz,
+              sweepNowMs
+            );
+            if (!actKey || actKey >= sweepTodayKey) return c;
+            sweptDuringMerge += 1;
+            const msgs = Array.isArray(c.messages) ? c.messages : [];
+            let maxTs = 0;
+            for (const m of msgs) {
+              const t =
+                typeof m?.timestampMs === 'number' && m.timestampMs > 946_684_800_000
+                  ? m.timestampMs
+                  : parseMessageTimestampMs(m?.timestamp, m?.id, ct?.createdAt);
+              if (t > maxTs) maxTs = t;
+            }
+            const safeCloseTs = Math.max(sweepNowMs, maxTs + 1000);
+            const sysMsgId = `sys-autoclose-eod-${sweepTodayKey}-${c.id}`;
+            const hasSys = msgs.some((m) => m?.id === sysMsgId);
+            const nextMsgs = hasSys
+              ? msgs.map((m) =>
+                  m?.id === sysMsgId ? { ...m, timestampMs: safeCloseTs } : m
+                )
+              : [
+                  ...msgs,
+                  {
+                    id: sysMsgId,
+                    sender: 'system' as const,
+                    type: 'system' as const,
+                    text: 'Atendimento fechado automaticamente: encerramento do dia corrente.',
+                    timestamp: sweepClosedAt,
+                    timestampMs: safeCloseTs,
+                  },
+                ];
+            return {
+              ...c,
+              status: 'finalizada' as const,
+              unanswered: false,
+              unreadCount: 0,
+              claimedByAssignee: false,
+              claimedAt: undefined,
+              claimReleasedAt: safeCloseTs,
+              aiTriageStatus: undefined,
+              aiTriageTurns: 0,
+              closingReason: 'Encerrado automaticamente (fim do dia)',
+              closedAt: sweepClosedAt,
+              closedBy: 'Sistema (Automático - Fim do dia)',
+              lastClosedAt: sweepClosedAt,
+              lastClosedBy: 'Sistema (Automático - Fim do dia)',
+              reopenedAt: undefined,
+              reopenedBy: undefined,
+              messages: nextMsgs,
+            };
+          });
+          if (sweptDuringMerge > 0) {
+            anyLocalOperationalPreserved = true;
+            hasPendingLocalWorkspaceEditRef.current = true;
+            immediatePushRequestedRef.current = true;
+          }
+        }
 
         // Detect newly synced incoming client messages (e.g. received on backend or another PC)
         // so minimized browsers ALWAYS alert even if workspace sync arrived before Baileys poll.
@@ -4820,7 +4876,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             conv.closingReason = undefined;
             conv.closingNote = undefined;
             conv.closedAt = undefined;
-            conv.closedAtMs = undefined;
+             conv.closedAtMs = undefined;
             conv.closedBy = undefined;
             conv.startedAt = timeStr;
           }

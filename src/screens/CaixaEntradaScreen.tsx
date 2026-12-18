@@ -2485,24 +2485,8 @@ export const CaixaEntradaScreen: React.FC = () => {
       return;
     }
 
-    const baseNowMs = Date.now();
-    let maxExistingTs = activeConversation.closedAtMs || 0;
-    for (const m of activeConversation.messages || []) {
-      if (!m) continue;
-      if (typeof m.timestampMs === 'number' && m.timestampMs > maxExistingTs) {
-        maxExistingTs = m.timestampMs;
-      }
-      const parsedTs = parseMessageTimestampMs(
-        m.timestamp,
-        m.id,
-        activeContact?.createdAt
-      );
-      if (parsedTs > maxExistingTs && parsedTs < 4_000_000_000_000) {
-        maxExistingTs = parsedTs;
-      }
-    }
-    const reopenNowMs = Math.max(baseNowMs, maxExistingTs + 3000);
-    const reopenedAtStr = formatCurrentTime(baseNowMs);
+    const reopenNowMs = Date.now();
+    const reopenedAtStr = formatCurrentTime(reopenNowMs);
     const reopenPatch = buildReopenFieldsForConversation(
       activeConversation,
       reopenedAtStr,
@@ -2521,35 +2505,32 @@ export const CaixaEntradaScreen: React.FC = () => {
       timestamp: reopenedAtStr,
       timestampMs: reopenNowMs,
     };
-    updateActiveCompany(
-      (comp) => ({
-        ...comp,
-        deals: activeContact
-          ? syncDealForConversationEvent(comp, {
-              conversationId: activeConversation.id,
-              contactId: activeContact.id,
-              contactName: activeContact.name,
-              sectorId: activeConversation.sectorId,
-              event: 'reopen',
-            })
-          : comp.deals,
-        conversations: comp.conversations.map((c) =>
-          c.id === activeConversation.id
-            ? {
-                ...c,
-                status: 'aberta',
-                unanswered: false,
-                claimedByAssignee: false,
-                claimedAt: undefined,
-                claimReleasedAt: reopenNowMs,
-                ...reopenPatch,
-                messages: [...c.messages, sysMsg],
-              }
-            : c
-        ),
-      }),
-      { immediate: true }
-    );
+    updateActiveCompany((comp) => ({
+      ...comp,
+      deals: activeContact
+        ? syncDealForConversationEvent(comp, {
+            conversationId: activeConversation.id,
+            contactId: activeContact.id,
+            contactName: activeContact.name,
+            sectorId: activeConversation.sectorId,
+            event: 'reopen',
+          })
+        : comp.deals,
+      conversations: comp.conversations.map((c) =>
+        c.id === activeConversation.id
+          ? {
+              ...c,
+              status: 'aberta',
+              unanswered: false,
+              claimedByAssignee: false,
+              claimedAt: undefined,
+              claimReleasedAt: reopenNowMs,
+              ...reopenPatch,
+              messages: [...c.messages, sysMsg],
+            }
+          : c
+      ),
+    }));
     if (activeContact) {
       logAudit('Reabriu atendimento', activeContact.name);
     }
