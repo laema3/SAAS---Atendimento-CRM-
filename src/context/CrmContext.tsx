@@ -4640,11 +4640,22 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const expectedMsgId = `wa-in-${msg.id}`;
-      const isLiveRealtimeMsg =
+      let isLiveRealtimeMsg =
         !silentHistory &&
         !isFromMeMsg &&
         liveCutoffTs > 0 &&
         msg.timestamp >= liveCutoffTs;
+
+      if (convIdx !== undefined) {
+        const conv = nextConversations[convIdx];
+        if (
+          conv.status === 'finalizada' &&
+          conv.closedAtMs &&
+          msg.timestamp <= conv.closedAtMs + 2000
+        ) {
+          isLiveRealtimeMsg = false;
+        }
+      }
 
       const chatMsg = {
         id: expectedMsgId,
