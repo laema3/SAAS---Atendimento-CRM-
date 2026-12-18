@@ -5745,26 +5745,6 @@ async function bootstrap(): Promise<void> {
         return;
       }
 
-      if (dedupeKey) {
-        const scopedDedupeKey = `${tenant.companyId}:${dedupeKey}`;
-        const now = Date.now();
-        const recentMap: Map<string, number> =
-          (globalThis as unknown as { __laemaSendDedupe?: Map<string, number> })
-            .__laemaSendDedupe || new Map<string, number>();
-        (globalThis as unknown as { __laemaSendDedupe?: Map<string, number> }).__laemaSendDedupe =
-          recentMap;
-
-        for (const [k, ts] of recentMap.entries()) {
-          const ttlMs = k.includes(':claim-') ? 15 * 60_000 : 120_000;
-          if (now - ts > ttlMs) recentMap.delete(k);
-        }
-        if (recentMap.has(scopedDedupeKey)) {
-          res.json({ ok: true, deduplicated: true, sentAt: now });
-          return;
-        }
-        recentMap.set(scopedDedupeKey, now);
-      }
-
       if (rawJid && !tenant.isValidTargetJid(rawJid)) {
         res.status(400).json({ error: 'Identificador JID inválido.' });
         return;

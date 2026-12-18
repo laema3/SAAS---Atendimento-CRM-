@@ -1772,41 +1772,11 @@ export function getConversationActivityDayKeyInTimezone(
 }
 
 export function evaluateConversationAutoClose(
-  conv: {
-    id: string;
-    status: string;
-    claimedByAssignee?: boolean;
-    unanswered?: boolean;
-    unreadCount?: number;
-    lastMessageTime?: string;
-    startedAt?: string;
-    reopenedAt?: string;
-    messages: Array<{
-      id: string;
-      sender: string;
-      senderName?: string;
-      text?: string;
-      timestamp: string;
-      timestampMs?: number;
-    }>;
-  },
-  contact: {
-    phone?: string;
-    whatsappJid?: string;
-    createdAt?: string;
-  },
-  chatbot: {
-    noResponseAction?: string;
-    noResponseMinutes?: number;
-    aiAgent?: {
-      agentName?: string;
-    };
-  },
-  nowMs: number,
-  options?: {
-    policy?: 'padrao' | 'fim_do_dia';
-    timezone?: string;
-  }
+  _conv: any,
+  _contact: any,
+  _chatbot: any,
+  _nowMs: number,
+  _options?: any
 ): {
   shouldClose: boolean;
   waitMinsUsed: number;
@@ -1814,47 +1784,6 @@ export function evaluateConversationAutoClose(
   closeMode?: 'inactivity_short' | 'stale_3d' | 'end_of_day';
   staleDays?: number;
 } {
-  if (conv.status === 'finalizada') {
-    return { shouldClose: false, waitMinsUsed: 0 };
-  }
-
-  // End-of-day policy (e.g. LS GUARATO FISCAL):
-  // Keep every incoming/open conversation in TODAS for the entire current calendar day
-  // (never short-close for inactivity). Once the current day finishes (next calendar day
-  // in the company's timezone), move automatically and silently to FECHADAS.
-  if (options?.policy === 'fim_do_dia') {
-    const tz = options.timezone || 'America/Sao_Paulo';
-    const todayKey = getDateKeyInTimezone(nowMs, tz);
-    const activityDayKey = getConversationActivityDayKeyInTimezone(
-      conv,
-      contact?.createdAt,
-      tz,
-      nowMs
-    );
-
-    if (activityDayKey && activityDayKey < todayKey) {
-      const latestFromMessages = getConversationLatestTimestampMs(
-        { lastMessageTime: conv.lastMessageTime, messages: conv.messages },
-        contact?.createdAt
-      );
-      const elapsedMs =
-        latestFromMessages > 946_684_800_000
-          ? Math.max(0, nowMs - latestFromMessages)
-          : 24 * 60 * 60 * 1000;
-      const newestMsg = conv.messages[conv.messages.length - 1];
-      return {
-        shouldClose: true,
-        waitMinsUsed: Math.floor(elapsedMs / 60_000),
-        lastMsgId: newestMsg?.id || conv.id,
-        closeMode: 'end_of_day',
-      };
-    }
-
-    return { shouldClose: false, waitMinsUsed: 0 };
-  }
-
-  // For all other companies (outside 'fim_do_dia' such as LS Guarato Fiscal),
-  // automatic conversation closing is disabled — only operators may close conversations manually.
   return { shouldClose: false, waitMinsUsed: 0 };
 }
 
