@@ -271,4 +271,240 @@ export async function pgSetAvatar(
   }
 }
 
+export interface StoragePurgeResult {
+  ran: boolean;
+  deletedVideos: number;
+  deletedOldMedia: number;
+  prunedBudgetMedia: number;
+  strippedWorkspaces: number;
+  beforeTableBytes: number;
+  afterTableBytes: number;
+  vacuumFullRan: boolean;
+}
+
+let isStoragePurgeRunning = false;
+
+export async function pgPurgeVideosAndPruneOldMedia(options?: {
+  maxMediaAgeDays?: number;
+  maxLiveMediaBudgetBytes?: number;
+  runVacuumFull?: boolean;
+}): Promise<StoragePurgeResult> {
+  const emptyResult: StoragePurgeResult = {
+    ran: false,
+    deletedVideos: 0,
+    deletedOldMedia: 0,
+    prunedBudgetMedia: 0,
+    strippedWorkspaces: 0,
+    beforeTableBytes: 0,
+    afterTableBytes: 0,
+    vacuumFullRan: false,
+  };
+  if (!sqlClient || !pgReady || isStoragePurgeRunning) return emptyResult;
+  isStoragePurgeRunning = true;
+
+  const maxMediaAgeDays = Math.max(1, options?.maxMediaAgeDays ?? 30);
+  const maxLiveMediaBudgetBytes = Math.max(
+    50 * 1024 * 1024,
+    options?.maxLiveMediaBudgetBytes ?? 150 * 1024 * 1024
+  );
+  const allowVacuumFull = options?.runVacuumFull !== false;
+
+  try {
+    const [beforeStats] = await sqlClient<{ physical_table_bytes: string | number }[]>`
+      SELECT pg_total_relation_size('public.laema_crm_storage')::bigint AS physical_table_bytes
+    `;
+    const beforeTableBytes = Number(beforeStats?.physical_table_bytes || 0);
+
+    // 1. Delete ALL cached video payloads (wa_media:*) and raw video descriptors (wa_rawmsg:*)
+    const delVideoMedia = await sqlClient`
+      DELETE FROM laema_crm_storage
+      WHERE store_key LIKE 'wa_media:%'
+        AND (
+          payload->>'type' = 'video'
+          OR LEFT(COALESCE(payload->>'mediaUrl', ''), 11) = 'data:video/'
+        )
+    `;
+    const delVideoRaw = await sqlClient`
+      DELETE FROM laema_crm_storage
+      WHERE store_key LIKE 'wa_rawmsg:%'
+        AND (
+          payload->>'crmType' = 'video'
+          OR payload->>'mediaType' IN ('video', 'ptv')
+        )
+    `;
+    const deletedVideos = (delVideoMedia.count || 0) + (delVideoRaw.count || 0);
+
+    // 2. Delete heavy media cache & raw descriptors older than maxMediaAgeDays (keep all text chats & contacts!)
+    const cutoffMs = Date.now() - maxMediaAgeDays * 24 * 60 * 60 * 1000;
+    const delOldMedia = await sqlClient`
+      DELETE FROM laema_crm_storage
+      WHERE (store_key LIKE 'wa_media:%' OR store_key LIKE 'wa_rawmsg:%')
+        AND updated_at < ${cutoffMs}
+    `;
+    const deletedOldMedia = delOldMedia.count || 0;
+
+    // 3. Strip inline data:video/ URLs embedded directly inside company_workspace* and wa_contacts* rows
+    let strippedWorkspaces = 0;
+    try {
+      const wsRows = await sqlClient<
+        { store_key: string; payload: unknown }[]
+      >`
+        SELECT store_key, payload
+        FROM laema_crm_storage
+        WHERE store_key = 'company_workspace'
+           OR store_key LIKE 'company_workspace:%'
+           OR store_key = 'wa_contacts'
+           OR store_key LIKE 'wa_contacts:%'
+      `;
+
+      for (const row of wsRows) {
+        const parsed =
+          typeof row.payload === 'string'
+            ? (JSON.parse(row.payload) as Record<string, unknown>)
+            : (row.payload as Record<string, unknown>);
+        if (!parsed || typeof parsed !== 'object') continue;
+        let changed = false;
+
+        if (
+          row.store_key.startsWith('company_workspace') &&
+          Array.isArray(parsed.conversations)
+        ) {
+          for (const conv of parsed.conversations as Array<Record<string, unknown>>) {
+            if (!conv || !Array.isArray(conv.messages)) continue;
+            for (const msg of conv.messages as Array<Record<string, unknown>>) {
+              if (
+                msg &&
+                typeof msg.mediaUrl === 'string' &&
+                msg.mediaUrl.startsWith('data:video/')
+              ) {
+                delete msg.mediaUrl;
+                changed = true;
+              }
+            }
+          }
+        }
+
+        if (row.store_key.startsWith('wa_contacts') && Array.isArray(parsed.recentMessages)) {
+          for (const msg of parsed.recentMessages as Array<Record<string, unknown>>) {
+            if (
+              msg &&
+              typeof msg.mediaUrl === 'string' &&
+              (msg.mediaUrl.startsWith('data:video/') ||
+                msg.type === 'video' ||
+                (msg.mediaUrl.startsWith('data:') && msg.mediaUrl.length > 500_000))
+            ) {
+              delete msg.mediaUrl;
+              changed = true;
+            }
+          }
+        }
+
+        if (changed) {
+          await sqlClient`
+            UPDATE laema_crm_storage
+            SET payload = ${sqlClient.json(parsed as any)}
+            WHERE store_key = ${row.store_key}
+          `;
+          strippedWorkspaces += 1;
+        }
+      }
+    } catch (stripErr) {
+      console.warn('[PostgreSQL Retention] Aviso ao limpar vídeos de workspaces:', stripErr);
+    }
+
+    // 4. Ensure remaining live wa_media:* fits safely under budget before VACUUM FULL
+    let prunedBudgetMedia = 0;
+    try {
+      const [mediaStats] = await sqlClient<{ media_bytes: string | number }[]>`
+        SELECT COALESCE(SUM(pg_column_size(payload)), 0)::bigint AS media_bytes
+        FROM laema_crm_storage
+        WHERE store_key LIKE 'wa_media:%'
+      `;
+      if (Number(mediaStats?.media_bytes || 0) > maxLiveMediaBudgetBytes) {
+        const delBudget = await sqlClient`
+          WITH ranked AS (
+            SELECT
+              store_key,
+              SUM(pg_column_size(payload)) OVER (ORDER BY updated_at DESC, store_key) AS running_bytes
+            FROM laema_crm_storage
+            WHERE store_key LIKE 'wa_media:%'
+          )
+          DELETE FROM laema_crm_storage
+          WHERE store_key IN (
+            SELECT store_key FROM ranked WHERE running_bytes > ${maxLiveMediaBudgetBytes}
+          )
+        `;
+        prunedBudgetMedia = delBudget.count || 0;
+      }
+    } catch (budgetErr) {
+      console.warn('[PostgreSQL Retention] Aviso ao aplicar orçamento de mídia:', budgetErr);
+    }
+
+    // 5. Reclaim dead tuples without extra disk overhead first
+    await sqlClient.unsafe('VACUUM (ANALYZE) public.laema_crm_storage').catch(() => {});
+
+    // 6. Compact physical table & return GBs to OS only when bloat is significant and live rows fit safely
+    const [liveStats] = await sqlClient<
+      {
+        approx_live_bytes: string | number;
+        physical_table_bytes: string | number;
+      }[]
+    >`
+      SELECT
+        COALESCE(SUM(pg_column_size(payload)), 0)::bigint AS approx_live_bytes,
+        pg_total_relation_size('public.laema_crm_storage')::bigint AS physical_table_bytes
+      FROM laema_crm_storage
+    `;
+    const approxLiveBytes = Number(liveStats?.approx_live_bytes || 0);
+    const currentPhysicalBytes = Number(liveStats?.physical_table_bytes || 0);
+
+    let vacuumFullRan = false;
+    const hasSignificantBloat =
+      currentPhysicalBytes > 120 * 1024 * 1024 &&
+      (deletedVideos > 0 ||
+        deletedOldMedia > 0 ||
+        strippedWorkspaces > 0 ||
+        prunedBudgetMedia > 0 ||
+        currentPhysicalBytes > approxLiveBytes * 1.4);
+
+    if (allowVacuumFull && hasSignificantBloat && approxLiveBytes < 350 * 1024 * 1024) {
+      try {
+        await sqlClient.unsafe('VACUUM (FULL, ANALYZE) public.laema_crm_storage');
+        vacuumFullRan = true;
+        await sqlClient.unsafe('CHECKPOINT').catch(() => {});
+      } catch (vacErr) {
+        console.warn('[PostgreSQL Retention] VACUUM FULL não pôde executar:', vacErr);
+      }
+    }
+
+    const [afterStats] = await sqlClient<{ physical_table_bytes: string | number }[]>`
+      SELECT pg_total_relation_size('public.laema_crm_storage')::bigint AS physical_table_bytes
+    `;
+    const afterTableBytes = Number(afterStats?.physical_table_bytes || currentPhysicalBytes);
+
+    console.log(
+      `[PostgreSQL Retention] Limpeza concluída: vídeos=${deletedVideos}, mídias>30d=${deletedOldMedia}, orçamento=${prunedBudgetMedia}, workspaces=${strippedWorkspaces}, antes=${Math.round(
+        beforeTableBytes / (1024 * 1024)
+      )}MB, depois=${Math.round(afterTableBytes / (1024 * 1024))}MB, vacuumFull=${vacuumFullRan}`
+    );
+
+    return {
+      ran: true,
+      deletedVideos,
+      deletedOldMedia,
+      prunedBudgetMedia,
+      strippedWorkspaces,
+      beforeTableBytes,
+      afterTableBytes,
+      vacuumFullRan,
+    };
+  } catch (err) {
+    console.error('[PostgreSQL Retention] Erro na limpeza automática:', err);
+    return emptyResult;
+  } finally {
+    isStoragePurgeRunning = false;
+  }
+}
+
+
 

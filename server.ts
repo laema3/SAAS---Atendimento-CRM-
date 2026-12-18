@@ -51,6 +51,7 @@ import {
   pgDeleteRecord,
   pgGetAvatar,
   pgGetRecord,
+  pgPurgeVideosAndPruneOldMedia,
   pgSetAvatar,
   pgSetRecord,
 } from './server/postgresStore.ts';
@@ -1105,7 +1106,9 @@ function schedulePersistContacts(): void {
       const recentMessages = incomingQueue.slice(-1500).map((m) => ({
         ...m,
         mediaUrl:
-          m.mediaUrl && m.mediaUrl.startsWith('data:') && m.mediaUrl.length > 2_500_000
+          m.mediaUrl &&
+          ((m.mediaUrl.startsWith('data:video/') || m.type === 'video') ||
+            (m.mediaUrl.startsWith('data:') && m.mediaUrl.length > 350_000))
             ? undefined
             : m.mediaUrl,
       }));
@@ -1961,7 +1964,7 @@ async function saveRawMediaDescriptor(
     else break;
   }
 
-  if (memoryOnly) {
+  if (memoryOnly || info.crmType === 'video' || info.mediaType === 'video' || info.mediaType === 'ptv') {
     return descriptor;
   }
 
@@ -2074,6 +2077,22 @@ async function saveMessageMedia(
   const cleanId = rawMsgId.replace(/^wa-in-/, '').trim();
   if (!cleanId) return;
 
+  const isVideoMedia = type === 'video' || mediaUrl.startsWith('data:video/');
+  // Never persist videos to disk or PostgreSQL (prevents database storage bloat)
+  if (isVideoMedia) {
+    if (mediaUrl.length <= 5_000_000) {
+      const memEntry = { mediaUrl, fileName, type };
+      mediaDataUrlStore.set(cleanId, memEntry);
+      if (rawMsgId !== cleanId) mediaDataUrlStore.set(rawMsgId, memEntry);
+      while (mediaDataUrlStore.size > 400) {
+        const oldestKey = mediaDataUrlStore.keys().next().value;
+        if (oldestKey) mediaDataUrlStore.delete(oldestKey);
+        else break;
+      }
+    }
+    return;
+  }
+
   const entry = {
     mediaUrl,
     fileName,
@@ -2101,11 +2120,11 @@ async function saveMessageMedia(
     console.error('[Baileys] Failed to persist media to disk:', err);
   }
 
-  // Persist to PostgreSQL in the background so large PDFs/photos NEVER block incoming message delivery
+  // Persist non-video media (up to 6 MB encoded) to PostgreSQL in the background
   void (async () => {
     try {
       await ensurePostgresReadyIfConfigured();
-      if (isPostgresReady() && mediaUrl.length <= 22_000_000) {
+      if (isPostgresReady() && mediaUrl.length <= 6_000_000) {
         await pgSetRecord(
           `wa_media:${paths.companyId}:${cleanId}`,
           {
@@ -6524,6 +6543,83 @@ async function bootstrap(): Promise<void> {
     setInterval(() => {
       void sweepEndOfDayAutoCloseForAllCompanies(BASE_AUTH_DIR, DATA_DIR);
     }, 5 * 60 * 1000);
+
+    // Automatic storage maintenance: purge all cached video files & old >30d media and reclaim DB space safely
+    const runMediaStorageMaintenance = async () => {
+      try {
+        const cutoffMs = Date.now() - 30 * 24 * 60 * 60 * 1000;
+        for (const folder of ['media', 'media_meta']) {
+          const baseDir = path.join(DATA_DIR, folder);
+          if (!fs.existsSync(baseDir)) continue;
+          for (const compDir of fs.readdirSync(baseDir)) {
+            const fullCompDir = path.join(baseDir, compDir);
+            let st: fs.Stats;
+            try {
+              st = fs.statSync(fullCompDir);
+            } catch {
+              continue;
+            }
+            if (!st.isDirectory()) continue;
+            for (const fileName of fs.readdirSync(fullCompDir)) {
+              const filePath = path.join(fullCompDir, fileName);
+              try {
+                const fStat = fs.statSync(filePath);
+                if (fStat.mtimeMs < cutoffMs || fStat.size > 6_500_000) {
+                  fs.rmSync(filePath, { force: true });
+                  continue;
+                }
+                if (folder === 'media_meta' && fStat.size < 32_768) {
+                  const raw = fs.readFileSync(filePath, 'utf8');
+                  if (raw.includes('"crmType":"video"') || raw.includes('"mediaType":"video"') || raw.includes('"mediaType":"ptv"')) {
+                    fs.rmSync(filePath, { force: true });
+                  }
+                } else if (folder === 'media' && fileName.endsWith('.json')) {
+                  // Inspect tail/head without loading huge buffers for video tag
+                  const fd = fs.openSync(filePath, 'r');
+                  try {
+                    const headBuf = Buffer.alloc(Math.min(512, fStat.size));
+                    fs.readSync(fd, headBuf, 0, headBuf.length, 0);
+                    const headStr = headBuf.toString('utf8');
+                    const tailStart = Math.max(0, fStat.size - 512);
+                    const tailBuf = Buffer.alloc(fStat.size - tailStart);
+                    fs.readSync(fd, tailBuf, 0, tailBuf.length, tailStart);
+                    const tailStr = tailBuf.toString('utf8');
+                    if (
+                      headStr.includes('data:video/') ||
+                      tailStr.includes('"type":"video"')
+                    ) {
+                      fs.rmSync(filePath, { force: true });
+                    }
+                  } finally {
+                    fs.closeSync(fd);
+                  }
+                }
+              } catch {
+                // Ignore individual file errors
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore disk cleanup warnings
+      }
+
+      if (isPostgresReady()) {
+        await pgPurgeVideosAndPruneOldMedia({
+          maxMediaAgeDays: 30,
+          maxLiveMediaBudgetBytes: 150 * 1024 * 1024,
+          runVacuumFull: true,
+        });
+      }
+    };
+
+    setTimeout(() => {
+      void runMediaStorageMaintenance();
+    }, 3000);
+
+    setInterval(() => {
+      void runMediaStorageMaintenance();
+    }, 12 * 60 * 60 * 1000);
   });
 }
 

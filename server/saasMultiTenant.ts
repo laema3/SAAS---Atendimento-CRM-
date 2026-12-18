@@ -1448,6 +1448,29 @@ export async function saveCompanyWorkspaceRecord(
     };
   };
 
+  const stripInlineVideosFromWorkspace = (
+    ws: Record<string, unknown>
+  ): Record<string, unknown> => {
+    if (!Array.isArray(ws.conversations)) return ws;
+    let changed = false;
+    const cleanedConvs = (ws.conversations as Array<Record<string, unknown>>).map((conv) => {
+      if (!conv || !Array.isArray(conv.messages)) return conv;
+      let convChanged = false;
+      const cleanedMsgs = (conv.messages as Array<Record<string, unknown>>).map((m) => {
+        if (m && typeof m.mediaUrl === 'string' && m.mediaUrl.startsWith('data:video/')) {
+          convChanged = true;
+          changed = true;
+          const rest = { ...m };
+          delete rest.mediaUrl;
+          return rest;
+        }
+        return m;
+      });
+      return convChanged ? { ...conv, messages: cleanedMsgs } : conv;
+    });
+    return changed ? { ...ws, conversations: cleanedConvs } : ws;
+  };
+
   const normalizedConfig =
     body.config && typeof body.config === 'object'
       ? protectUserPasswords({ ...body.config })
@@ -1457,8 +1480,10 @@ export async function saveCompanyWorkspaceRecord(
       ? protectUserPasswords({ ...body.workspace, id: paths.companyId })
       : undefined;
   const normalizedWorkspace = normalizedWorkspaceRaw
-    ? mergeServerContactsAndConversations(
-        mergeServerInternalMessages(normalizedWorkspaceRaw)
+    ? stripInlineVideosFromWorkspace(
+        mergeServerContactsAndConversations(
+          mergeServerInternalMessages(normalizedWorkspaceRaw)
+        )
       )
     : undefined;
 

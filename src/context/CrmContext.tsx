@@ -2484,10 +2484,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   };
 
-  // Replace excessively huge base64 data URLs with permanent server media-raw URLs and omit logoUrl (already stored in config doc)
+  // Strip inline videos completely, replace large base64 data URLs with media-raw URLs, and omit logoUrl (stored in config doc)
   const sanitizeWorkspaceForCloud = (
     comp: CompanyWorkspace,
-    maxMediaLen = 6_000_000
+    maxMediaLen = 400_000
   ): CompanyWorkspace => {
     const cid = encodeURIComponent(comp.id || 'laema');
     return {
@@ -2497,6 +2497,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       conversations: (comp.conversations || []).map((conv) => ({
         ...conv,
         messages: (conv.messages || []).slice(-80).map((m) => {
+          if (m.mediaUrl && m.mediaUrl.startsWith('data:video/')) {
+            return {
+              ...m,
+              mediaUrl: undefined,
+            };
+          }
           if (
             m.mediaUrl &&
             m.mediaUrl.startsWith('data:') &&
