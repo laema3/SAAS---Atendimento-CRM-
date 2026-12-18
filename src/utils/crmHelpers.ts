@@ -1441,6 +1441,7 @@ export function buildReopenFieldsForConversation(
     closingReason: undefined,
     closingNote: undefined,
     closedAt: undefined,
+    closedAtMs: undefined,
     closedBy: undefined,
   };
 }

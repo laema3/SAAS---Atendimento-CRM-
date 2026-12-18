@@ -4883,6 +4883,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             conv.closingReason = undefined;
             conv.closingNote = undefined;
             conv.closedAt = undefined;
+             conv.closedAtMs = undefined;
             conv.closedBy = undefined;
             conv.startedAt = timeStr;
           }
