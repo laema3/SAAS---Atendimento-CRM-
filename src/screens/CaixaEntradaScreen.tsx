@@ -41,6 +41,8 @@ import {
   UserCheck,
   X,
   ZoomIn,
+  Pencil,
+  Trash2,
 } from 'lucide-react';
 import { useCrm } from '../context/CrmContext';
 import { ContactAvatar } from '../components/ContactAvatar';
@@ -350,6 +352,38 @@ export const CaixaEntradaScreen: React.FC = () => {
   const [sendWithoutTitleToggle, setSendWithoutTitleToggle] = useState(false);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [replyingToMessage, setReplyingToMessage] = useState<QuotedReplyRef | null>(null);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+
+  const handleStartEditMessage = (msg: ChatMessage) => {
+    setEditingMessageId(msg.id);
+    setMessageInput(msg.text || '');
+    setOpenMessageMenuId(null);
+    window.setTimeout(() => {
+      messageInputRef.current?.focus();
+    }, 30);
+  };
+
+  const handleCancelEdit = () => {
+    setEditingMessageId(null);
+    setMessageInput('');
+  };
+
+  const handleDeleteMessage = (msgId: string) => {
+    if (!activeConversation) return;
+    updateActiveCompany((comp) => ({
+      ...comp,
+      conversations: comp.conversations.map((c) =>
+        c.id === activeConversation.id
+          ? {
+              ...c,
+              messages: c.messages.filter((m) => m.id !== msgId),
+            }
+          : c
+      ),
+    }));
+    setOpenMessageMenuId(null);
+    showToast('Mensagem excluída', 'info');
+  };
   const [openMessageMenuId, setOpenMessageMenuId] = useState<string | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const messageInputRef = useRef<HTMLInputElement>(null);
@@ -1971,6 +2005,38 @@ export const CaixaEntradaScreen: React.FC = () => {
     e.preventDefault();
     const text = messageInput.trim();
     if (!text || !activeConversation) return;
+    if (editingMessageId) {
+      updateActiveCompany((comp) => ({
+        ...comp,
+        conversations: comp.conversations.map((c) =>
+          c.id === activeConversation.id
+            ? {
+                ...c,
+                messages: c.messages.map((m) =>
+                  m.id === editingMessageId
+                    ? {
+                        ...m,
+                        text,
+                        edited: true,
+                      }
+                    : m
+                ),
+                lastMessage:
+                  c.messages[c.messages.length - 1]?.id === editingMessageId
+                    ? text
+                    : c.lastMessage,
+              }
+            : c
+        ),
+      }));
+      setEditingMessageId(null);
+      setMessageInput('');
+      setSelectedQuickReply(null);
+      setSendWithoutTitleToggle(false);
+      showToast('Mensagem editada com sucesso', 'success');
+      return;
+    }
+
     if (!isConversationClaimedByMe) {
       showToast('Clique em "Assumir conversa" para habilitar o envio de mensagens.', 'warning');
       return;
@@ -5076,6 +5142,26 @@ export const CaixaEntradaScreen: React.FC = () => {
                                   <Copy className="w-3.5 h-3.5 shrink-0" />
                                   Copiar
                                 </button>
+                                {isAgent && msg.sender === 'agent' && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleStartEditMessage(msg)}
+                                      className="w-full px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-slate-50 flex items-center gap-2.5 transition-colors cursor-pointer"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                                      Editar
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteMessage(msg.id)}
+                                      className="w-full px-3 py-2 text-left text-xs font-medium text-rose-600 hover:bg-rose-50 flex items-center gap-2.5 transition-colors cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                                      Excluir
+                                    </button>
+                                  </>
+                                )}
                               </div>
                             )}
                           </div>
