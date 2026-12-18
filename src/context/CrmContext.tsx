@@ -3359,17 +3359,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               immediatePushRequestedRef.current = true;
             }
             const maxClosedAtMs = Math.max(lc.closedAtMs || 0, rc.closedAtMs || 0);
-            const hasClientOrReopenAfterClose =
+            const hasNewClientMsgAfterClose =
               maxClosedAtMs > 0 &&
               mergedMsgs.some((m) => {
-                if (!m) return false;
+                if (!m || m.sender !== 'client') return false;
                 const ts = getSafeRemoteMergeMsgTs(m);
-                if (ts <= maxClosedAtMs + 2000) return false;
-                return m.sender === 'client' || isReopenLifecycleMessage(m) || isClaimLifecycleMessage(m);
+                return ts > maxClosedAtMs;
               });
             const isManuallyClosed =
               (lc.status === 'finalizada' || rc.status === 'finalizada') &&
-              !hasClientOrReopenAfterClose;
+              !hasNewClientMsgAfterClose;
 
             const closedSource =
               lc.status === 'finalizada'
