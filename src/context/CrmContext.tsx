@@ -1126,21 +1126,19 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
 
       const maxClosedAtMs = Math.max(existing.closedAtMs || 0, conv.closedAtMs || 0);
       const closedByLifecycle = isConversationLatestLifecycleClosed(combinedMessages);
-      const hasClientOrReopenAfterClose =
+      const hasNewClientMsgAfterClose =
         maxClosedAtMs > 0 &&
         combinedMessages.some((m) => {
-          if (!m) return false;
+          if (!m || m.sender !== 'client') return false;
           const ts =
             typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
               ? m.timestampMs
               : 0;
-          if (ts <= maxClosedAtMs + 2000) return false;
-          return m.sender === 'client' || isReopenLifecycleMessage(m);
+          return ts > maxClosedAtMs;
         });
       const shouldStayClosed =
         (existing.status === 'finalizada' || conv.status === 'finalizada') &&
-        maxClosedAtMs > 0 &&
-        !hasClientOrReopenAfterClose;
+        !hasNewClientMsgAfterClose;
       const closedSrc =
         conv.status === 'finalizada' &&
         (conv.closedAtMs || 0) >= (existing.closedAtMs || 0)
