@@ -322,6 +322,7 @@ export interface ConversationCardMessageLike {
   fileName?: string;
   timestamp?: string;
   timestampMs?: number;
+  isInternalNote?: boolean;
 }
 
 export interface ConversationCardSummary<
@@ -350,7 +351,7 @@ export function getConversationCardSummary<
 ): ConversationCardSummary<TMsg> {
   const allMessages = Array.isArray(conv.messages) ? conv.messages : [];
   const nonClosingMessages = allMessages.filter(
-    (m) => m && !isClosingSystemMessageForSort(m)
+    (m) => m && !m.isInternalNote && !isClosingSystemMessageForSort(m)
   );
   const candidates =
     nonClosingMessages.length > 0 ? nonClosingMessages : allMessages;

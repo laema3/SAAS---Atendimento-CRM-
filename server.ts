@@ -90,6 +90,33 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
+function resolveRuntimeBuildInfo(): { version: string; releaseDate: string } {
+  if (IS_PROD) {
+    try {
+      const metaPath = path.resolve(__dirname, 'dist', 'build-meta.json');
+      if (fs.existsSync(metaPath)) {
+        const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as {
+          version?: string;
+          releaseDate?: string;
+        };
+        if (parsed?.version && parsed.version.trim()) {
+          return {
+            version: parsed.version.trim(),
+            releaseDate: parsed.releaseDate?.trim() || APP_RELEASE_DATE,
+          };
+        }
+      }
+    } catch {
+      // fall back to static APP_VERSION
+    }
+  }
+  return { version: APP_VERSION, releaseDate: APP_RELEASE_DATE };
+}
+
+const RUNTIME_BUILD_INFO = resolveRuntimeBuildInfo();
+const RUNTIME_APP_VERSION = RUNTIME_BUILD_INFO.version;
+const RUNTIME_APP_RELEASE_DATE = RUNTIME_BUILD_INFO.releaseDate;
+
 // Fixed server-side base directories (supports persistent volume via env vars)
 const BASE_AUTH_DIR = process.env.WA_AUTH_DIR
   ? path.resolve(process.env.WA_AUTH_DIR)
@@ -4429,8 +4456,8 @@ async function bootstrap(): Promise<void> {
           updatedAt: cachedTs.updatedAt,
           configUpdatedAt: cachedTs.configUpdatedAt,
           storageEngine,
-          appVersion: APP_VERSION,
-          appReleaseDate: APP_RELEASE_DATE,
+          appVersion: RUNTIME_APP_VERSION,
+          appReleaseDate: RUNTIME_APP_RELEASE_DATE,
         });
         return;
       }
@@ -4463,8 +4490,8 @@ async function bootstrap(): Promise<void> {
         configUpdatedAt: rec.configUpdatedAt,
         storageEngine,
         diagnostics: pgDiag,
-        appVersion: APP_VERSION,
-        appReleaseDate: APP_RELEASE_DATE,
+        appVersion: RUNTIME_APP_VERSION,
+        appReleaseDate: RUNTIME_APP_RELEASE_DATE,
       });
     } catch {
       res.json({
@@ -4475,8 +4502,8 @@ async function bootstrap(): Promise<void> {
         configUpdatedAt: 0,
         storageEngine,
         diagnostics: pgDiag,
-        appVersion: APP_VERSION,
-        appReleaseDate: APP_RELEASE_DATE,
+        appVersion: RUNTIME_APP_VERSION,
+        appReleaseDate: RUNTIME_APP_RELEASE_DATE,
       });
     }
   });
@@ -4889,8 +4916,8 @@ async function bootstrap(): Promise<void> {
       lines,
       incomingByLine,
       workspace: wsTs || { updatedAt: 0, configUpdatedAt: 0 },
-      appVersion: APP_VERSION,
-      appReleaseDate: APP_RELEASE_DATE,
+      appVersion: RUNTIME_APP_VERSION,
+      appReleaseDate: RUNTIME_APP_RELEASE_DATE,
     });
   });
 
@@ -6537,8 +6564,8 @@ async function bootstrap(): Promise<void> {
     res.setHeader('Expires', '0');
     res.json({
       ok: true,
-      version: APP_VERSION,
-      releaseDate: APP_RELEASE_DATE,
+      version: RUNTIME_APP_VERSION,
+      releaseDate: RUNTIME_APP_RELEASE_DATE,
       bootAt: SERVER_BOOT_AT,
     });
   });

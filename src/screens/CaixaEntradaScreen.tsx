@@ -324,6 +324,7 @@ export const CaixaEntradaScreen: React.FC = () => {
     draftInboxMessage,
     setDraftInboxMessage,
     updateActiveCompany,
+    sendInternalMessage,
     addNotification,
     scheduleFollowUpOnServer,
     logAudit,
@@ -711,6 +712,166 @@ export const CaixaEntradaScreen: React.FC = () => {
   const [openMessageMenuId, setOpenMessageMenuId] = useState<string | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const messageInputRef = useRef<HTMLInputElement>(null);
+
+  // Internal team conversation / note shortcut (always available below client composer)
+  const [internalNoteInput, setInternalNoteInput] = useState('');
+  const [internalMentionQuery, setInternalMentionQuery] = useState<string | null>(null);
+  const [internalMentionStart, setInternalMentionStart] = useState<number>(-1);
+  const [internalMentionIdx, setInternalMentionIdx] = useState(0);
+  const internalNoteTextareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const internalMentionCandidates = useMemo(() => {
+    if (internalMentionQuery === null) return [] as Array<{ id: string; name: string; subtitle: string }>;
+    const q = internalMentionQuery.trim().toLowerCase();
+    const list: Array<{ id: string; name: string; subtitle: string }> = [
+      { id: 'all', name: 'Todos', subtitle: 'Notificar toda a equipe' },
+      ...activeCompany.users
+        .filter((u) => u.id !== activeUser.id)
+        .map((u) => ({
+          id: u.id,
+          name: u.name,
+          subtitle:
+            u.role === 'master'
+              ? 'Master'
+              : u.role === 'administrativo'
+              ? 'Administrativo'
+              : 'Atendente',
+        })),
+    ];
+    if (!q) return list.slice(0, 8);
+    return list
+      .filter((item) => item.name.toLowerCase().includes(q))
+      .slice(0, 8);
+  }, [internalMentionQuery, activeCompany.users, activeUser.id]);
+
+  const handleInternalNoteChange = (val: string, cursorPos?: number) => {
+    setInternalNoteInput(val);
+    const caret = typeof cursorPos === 'number' ? cursorPos : val.length;
+    const beforeCaret = val.slice(0, caret);
+    const mentionMatch = beforeCaret.match(/(?:^|\s)@([^\s@]*)$/);
+    if (mentionMatch) {
+      const atIdx = beforeCaret.lastIndexOf('@');
+      setInternalMentionStart(atIdx);
+      setInternalMentionQuery(mentionMatch[1] || '');
+      setInternalMentionIdx(0);
+    } else {
+      setInternalMentionQuery(null);
+      setInternalMentionStart(-1);
+    }
+  };
+
+  const handleInsertInternalMention = (candidate: { id: string; name: string }) => {
+    const el = internalNoteTextareaRef.current;
+    const caret = el ? el.selectionStart ?? internalNoteInput.length : internalNoteInput.length;
+    const start = internalMentionStart >= 0 ? internalMentionStart : internalNoteInput.lastIndexOf('@', caret);
+    const before = start >= 0 ? internalNoteInput.slice(0, start) : internalNoteInput;
+    const after = internalNoteInput.slice(caret);
+    const inserted = `@${candidate.name} `;
+    const nextVal = `${before}${inserted}${after}`;
+    setInternalNoteInput(nextVal);
+    setInternalMentionQuery(null);
+    setInternalMentionStart(-1);
+    setInternalMentionIdx(0);
+    window.setTimeout(() => {
+      if (el) {
+        const pos = before.length + inserted.length;
+        el.focus();
+        el.setSelectionRange(pos, pos);
+      }
+    }, 10);
+  };
+
+  const handleTriggerAtMentionButton = () => {
+    const el = internalNoteTextareaRef.current;
+    const caret = el ? el.selectionStart ?? internalNoteInput.length : internalNoteInput.length;
+    const needsSpace = caret > 0 && !/\s$/.test(internalNoteInput.slice(0, caret));
+    const prefix = needsSpace ? ' @' : '@';
+    const nextVal = `${internalNoteInput.slice(0, caret)}${prefix}${internalNoteInput.slice(caret)}`;
+    const nextCaret = caret + prefix.length;
+    handleInternalNoteChange(nextVal, nextCaret);
+    window.setTimeout(() => {
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    }, 10);
+  };
+
+  const handleSendInternalNote = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const trimmed = internalNoteInput.trim();
+    if (!trimmed || !activeConversation) return;
+
+    const nowMs = Date.now();
+    const nowTime = formatCurrentTime(nowMs);
+    const lowerText = trimmed.toLowerCase();
+    const mentionedAll = /(?:^|\s)@todos(?:\b|$)/i.test(trimmed);
+    const mentionedUsers = activeCompany.users.filter(
+      (u) =>
+        u.id !== activeUser.id &&
+        lowerText.includes(`@${u.name.trim().toLowerCase()}`)
+    );
+
+    const noteMsg: ChatMessage = {
+      id: `note-int-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
+      sender: 'system',
+      senderName: activeUser.name,
+      type: 'text',
+      text: trimmed,
+      timestamp: nowTime,
+      timestampMs: nowMs,
+      read: true,
+      isInternalNote: true,
+      mentionedUserIds: mentionedAll
+        ? ['all']
+        : mentionedUsers.map((u) => u.id),
+      mentionedUserNames: mentionedAll
+        ? ['Todos']
+        : mentionedUsers.map((u) => u.name),
+    };
+
+    const targetConvId = activeConversation.id;
+    updateActiveCompany(
+      (comp) => ({
+        ...comp,
+        conversations: comp.conversations.map((c) =>
+          c.id === targetConvId
+            ? {
+                ...c,
+                messages: [...c.messages, noteMsg],
+              }
+            : c
+        ),
+      }),
+      { immediate: true }
+    );
+
+    // Bridge to real-time internal team chat so tagged colleagues (or team) receive immediate alert
+    const contextPrefix = activeContact?.name
+      ? `[Conversa: ${activeContact.name}] `
+      : '';
+    if (mentionedUsers.length > 0 && !mentionedAll) {
+      for (const u of mentionedUsers) {
+        sendInternalMessage(`${contextPrefix}${trimmed}`, u.id, u.name);
+      }
+    } else {
+      sendInternalMessage(`${contextPrefix}${trimmed}`, 'all', 'Equipe');
+    }
+
+    setInternalNoteInput('');
+    setInternalMentionQuery(null);
+    setInternalMentionStart(-1);
+    setInternalMentionIdx(0);
+    showToast(
+      mentionedUsers.length > 0 && !mentionedAll
+        ? `Nota interna enviada para ${mentionedUsers.map((u) => u.name).join(', ')}.`
+        : 'Nota interna salva e enviada para a equipe.',
+      'success'
+    );
+    window.setTimeout(() => {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }, 50);
+  };
   const [transferOpen, setTransferOpen] = useState(false);
   const [transferSectorId, setTransferSectorId] = useState('');
   const [transferAssigneeId, setTransferAssigneeId] = useState('');
@@ -2227,6 +2388,8 @@ export const CaixaEntradaScreen: React.FC = () => {
     setReplyingToMessage(null);
     setEditingMessageId(null);
     setOpenMessageMenuId(null);
+    setInternalMentionQuery(null);
+    setInternalMentionStart(-1);
   }, [selectedConversationId]);
 
   useEffect(() => {
@@ -5269,6 +5432,101 @@ export const CaixaEntradaScreen: React.FC = () => {
                   </div>
                 ) : null;
 
+                if (msg.isInternalNote) {
+                  const isMyNote = msg.senderName === activeUser.name;
+                  const canRemoveNote =
+                    isMyNote ||
+                    activeUser.role === 'master' ||
+                    activeUser.role === 'administrativo';
+                  return (
+                    <React.Fragment key={msg.id}>
+                      {dateDividerNode}
+                      <div
+                        data-msg-id={msg.id}
+                        className={`flex ${isMyNote ? 'justify-end' : 'justify-start'}`}
+                      >
+                        <div className="group/note relative max-w-[88%] sm:max-w-[74%] rounded-2xl border border-amber-300/90 bg-amber-50/95 px-4 py-3 shadow-2xs text-amber-950">
+                          <div className="flex items-center justify-between gap-3 mb-1">
+                            <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-900 min-w-0">
+                              <Lock className="w-3 h-3 text-amber-600 shrink-0" />
+                              <span className="truncate">
+                                {msg.senderName || 'Equipe'}
+                              </span>
+                              <span aria-hidden="true" className="text-amber-400">·</span>
+                              <span className="font-semibold text-amber-700 whitespace-nowrap">
+                                Nota interna
+                              </span>
+                            </div>
+                            {canRemoveNote && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (!activeConversation) return;
+                                  const convId = activeConversation.id;
+                                  updateActiveCompany(
+                                    (comp) => ({
+                                      ...comp,
+                                      conversations: comp.conversations.map((c) =>
+                                        c.id === convId
+                                          ? {
+                                              ...c,
+                                              messages: c.messages.map((m) =>
+                                                m.id === msg.id
+                                                  ? {
+                                                      ...m,
+                                                      deleted: true,
+                                                      deletedAt: Date.now(),
+                                                      text: 'Nota interna removida',
+                                                    }
+                                                  : m
+                                              ),
+                                            }
+                                          : c
+                                      ),
+                                    }),
+                                    { immediate: true }
+                                  );
+                                }}
+                                className="opacity-0 group-hover/note:opacity-100 p-1 rounded-md text-amber-700/70 hover:text-rose-600 hover:bg-amber-100 transition-all cursor-pointer"
+                                title="Remover nota interna"
+                                aria-label="Remover nota interna"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                          {msg.deleted ? (
+                            <p className="text-xs italic text-amber-800/70">
+                              Nota interna removida
+                            </p>
+                          ) : (
+                            <p className="text-[13px] leading-relaxed whitespace-pre-wrap break-words text-amber-950">
+                              {msg.text.split(/(@[\p{L}\p{N}_.-]+(?:\s+[\p{L}\p{N}_.-]+)?)/gu).map((part, pIdx) =>
+                                part.startsWith('@') ? (
+                                  <span
+                                    key={pIdx}
+                                    className="font-bold text-amber-900 underline decoration-amber-400/80 underline-offset-2"
+                                  >
+                                    {part}
+                                  </span>
+                                ) : (
+                                  <React.Fragment key={pIdx}>{part}</React.Fragment>
+                                )
+                              )}
+                            </p>
+                          )}
+                          <div className="mt-1.5 flex items-center justify-between gap-3 text-[10px] text-amber-800/80">
+                            <span>Visível apenas para a equipe</span>
+                            <span className="tabular-nums font-semibold text-amber-900">
+                              {fullMsgTimestamp}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    </React.Fragment>
+                  );
+                }
+
                 if (msg.sender === 'system') {
                   return (
                     <React.Fragment key={msg.id}>
@@ -6092,14 +6350,14 @@ export const CaixaEntradaScreen: React.FC = () => {
                           {activeCompany.users.find((u) => u.id === activeConversation.assigneeId)?.name || 'Outro atendente'}
                         </span>
                         <p className="text-[11px] text-amber-800/90 mt-0.5">
-                          O chat está desabilitado. Clique em &ldquo;Assumir conversa&rdquo; para responder este cliente.
+                          O chat com o cliente está desabilitado. Clique em &ldquo;Assumir conversa&rdquo; para responder ao cliente — nota interna para a equipe você já pode deixar abaixo.
                         </p>
                       </>
                     ) : (
                       <>
-                        <span className="font-semibold">Chat desabilitado até assumir o atendimento</span>
+                        <span className="font-semibold">Ninguém assumiu este atendimento</span>
                         <p className="text-[11px] text-purple-800/90 mt-0.5">
-                          Clique em &ldquo;Assumir conversa&rdquo; para liberar o campo de mensagens e responder este cliente.
+                          Assuma para responder ao cliente. Nota interna para a equipe você já pode deixar abaixo.
                         </p>
                       </>
                     )}
@@ -6389,6 +6647,125 @@ export const CaixaEntradaScreen: React.FC = () => {
                   )}
                 </button>
               </form>
+
+              {/* Internal Team Conversation / Note Shortcut (Always enabled, never sent to client) */}
+              <div className="relative">
+                {internalMentionQuery !== null && internalMentionCandidates.length > 0 && (
+                  <div className="absolute bottom-full left-0 right-0 mb-1.5 bg-white border border-amber-300 rounded-xl shadow-lg overflow-hidden z-30">
+                    <div className="px-3 py-1.5 bg-amber-50 border-b border-amber-100 text-[11px] font-semibold text-amber-900 flex items-center justify-between">
+                      <span>Marcar colega na conversa interna</span>
+                      <span className="text-[10px] font-normal text-amber-700">
+                        Enter ou clique para selecionar
+                      </span>
+                    </div>
+                    <div className="max-h-44 overflow-y-auto divide-y divide-slate-100">
+                      {internalMentionCandidates.map((cand, idx) => (
+                        <button
+                          key={cand.id}
+                          type="button"
+                          onMouseDown={(ev) => {
+                            ev.preventDefault();
+                            handleInsertInternalMention(cand);
+                          }}
+                          className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer ${
+                            idx === internalMentionIdx
+                              ? 'bg-amber-50 text-amber-950'
+                              : 'text-slate-700 hover:bg-amber-50/60'
+                          }`}
+                        >
+                          <span className="font-semibold truncate">@{cand.name}</span>
+                          <span className="text-[11px] text-slate-500 shrink-0">
+                            {cand.subtitle}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <form
+                  onSubmit={handleSendInternalNote}
+                  className="rounded-2xl border border-amber-400/90 bg-amber-50/75 px-3.5 pt-2.5 pb-2 focus-within:border-amber-500 focus-within:ring-2 focus-within:ring-amber-400/30 transition-all"
+                >
+                  <textarea
+                    ref={internalNoteTextareaRef}
+                    rows={2}
+                    value={internalNoteInput}
+                    onChange={(e) =>
+                      handleInternalNoteChange(e.target.value, e.target.selectionStart)
+                    }
+                    onKeyDown={(e) => {
+                      if (
+                        internalMentionQuery !== null &&
+                        internalMentionCandidates.length > 0
+                      ) {
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          setInternalMentionIdx(
+                            (prev) => (prev + 1) % internalMentionCandidates.length
+                          );
+                          return;
+                        }
+                        if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          setInternalMentionIdx(
+                            (prev) =>
+                              (prev - 1 + internalMentionCandidates.length) %
+                              internalMentionCandidates.length
+                          );
+                          return;
+                        }
+                        if (e.key === 'Enter' || e.key === 'Tab') {
+                          e.preventDefault();
+                          const chosen =
+                            internalMentionCandidates[internalMentionIdx] ||
+                            internalMentionCandidates[0];
+                          if (chosen) handleInsertInternalMention(chosen);
+                          return;
+                        }
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setInternalMentionQuery(null);
+                          setInternalMentionStart(-1);
+                          return;
+                        }
+                      }
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        handleSendInternalNote();
+                      }
+                    }}
+                    placeholder="Nota só pra equipe. Use @ pra marcar alguém."
+                    className="w-full resize-none bg-transparent text-xs sm:text-[13px] text-amber-950 placeholder:text-amber-800/65 focus:outline-none leading-relaxed max-h-24"
+                  />
+
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <div className="flex items-center gap-2 min-w-0 text-[11px] text-amber-800/80">
+                      <Lock className="w-3 h-3 text-amber-600 shrink-0" />
+                      <span className="truncate">
+                        Para salvar a nota interna, clique no avião.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleTriggerAtMentionButton}
+                        className="text-amber-900 hover:text-amber-950 font-semibold underline decoration-amber-400 underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
+                        title="Inserir @ para marcar um colega"
+                      >
+                        @ Marcar
+                      </button>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={!internalNoteInput.trim()}
+                      title="Salvar nota interna e notificar equipe"
+                      aria-label="Salvar nota interna"
+                      className="w-9 h-9 rounded-full bg-amber-500 hover:bg-amber-600 disabled:bg-amber-300/80 disabled:cursor-not-allowed text-white flex items-center justify-center shadow-xs transition-colors shrink-0 cursor-pointer"
+                    >
+                      <Send className="w-4 h-4 -translate-x-[1px] translate-y-[0.5px]" />
+                    </button>
+                  </div>
+                </form>
+              </div>
             </div>
           </>
         )}

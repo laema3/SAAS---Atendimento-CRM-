@@ -5,8 +5,57 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+function computeUniqueBuildMeta(): {
+  baseVersion: string;
+  buildVersion: string;
+  releaseDate: string;
+} {
+  let baseVersion = '1.8.1';
+  let releaseDate = '';
+  try {
+    const verFile = fs.readFileSync(
+      path.resolve(__dirname, 'src/version.ts'),
+      'utf-8'
+    );
+    const vMatch = verFile.match(/BASE_APP_VERSION\s*=\s*['"]([^'"]+)['"]/);
+    if (vMatch?.[1]) baseVersion = vMatch[1].trim();
+    const dMatch = verFile.match(/APP_RELEASE_DATE\s*=\s*['"]([^'"]+)['"]/);
+    if (dMatch?.[1]) releaseDate = dMatch[1].trim();
+  } catch {
+    // fallback to package.json
+  }
+  const now = new Date();
+  const fmt = new Intl.DateTimeFormat('pt-BR', {
+    timeZone: 'America/Sao_Paulo',
+    year: '2-digit',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  const parts = Object.fromEntries(
+    fmt.formatToParts(now).map((p) => [p.type, p.value])
+  );
+  const stamp = `${parts.year || '26'}${parts.month || '01'}${parts.day || '01'}.${parts.hour || '00'}${parts.minute || '00'}${parts.second || '00'}`;
+  const fullDate =
+    releaseDate ||
+    `${parts.day || '01'}/${parts.month || '01'}/20${parts.year || '26'}`;
   return {
+    baseVersion,
+    buildVersion: `${baseVersion}-${stamp}`,
+    releaseDate: fullDate,
+  };
+}
+
+export default defineConfig(({command}) => {
+  const isBuild = command === 'build';
+  const buildMeta = isBuild ? computeUniqueBuildMeta() : null;
+  return {
+    define: {
+      __APP_BUILD_VERSION__: JSON.stringify(buildMeta ? buildMeta.buildVersion : ''),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -108,6 +157,22 @@ export default defineConfig(() => {
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          }
+          if (fs.existsSync(distDir) && buildMeta) {
+            fs.writeFileSync(
+              path.join(distDir, 'build-meta.json'),
+              JSON.stringify(
+                {
+                  version: buildMeta.buildVersion,
+                  baseVersion: buildMeta.baseVersion,
+                  releaseDate: buildMeta.releaseDate,
+                  builtAt: Date.now(),
+                },
+                null,
+                2
+              ),
+              'utf-8'
+            );
           }
         },
       },

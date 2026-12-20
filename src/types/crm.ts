@@ -450,6 +450,9 @@ export interface ChatMessage {
   deleted?: boolean;
   deletedAt?: number;
   forwarded?: boolean;
+  isInternalNote?: boolean;
+  mentionedUserIds?: string[];
+  mentionedUserNames?: string[];
 }
 
 export interface Conversation {
