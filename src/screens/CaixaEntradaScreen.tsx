@@ -16,6 +16,7 @@ import {
   ExternalLink,
   FileText,
   Film,
+  Forward,
   Image as ImageIcon,
   Info,
   Kanban,
@@ -60,7 +61,6 @@ import {
   getCompanyWhatsAppLines,
   getMenuSectionLabel,
   isWhatsAppLineConnected,
-  resolveCompanyAutoClosePolicy,
   resolveCompanyFeatures,
   resolvePixKeyType,
 } from '../types/crm';
@@ -90,6 +90,8 @@ import {
   syncDealForConversationEvent,
 } from '../utils/funnelAutomation';
 import {
+  deleteWhatsAppMessage,
+  editWhatsAppMessage,
   sendWhatsAppMessage,
   storeMessageMediaOnServer,
 } from '../services/whatsappApi';
@@ -353,8 +355,18 @@ export const CaixaEntradaScreen: React.FC = () => {
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [replyingToMessage, setReplyingToMessage] = useState<QuotedReplyRef | null>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [forwardingMessage, setForwardingMessage] = useState<ChatMessage | null>(null);
+  const [forwardSearch, setForwardSearch] = useState('');
+  const [forwardSelectedContactIds, setForwardSelectedContactIds] = useState<string[]>([]);
+  const [isForwarding, setIsForwarding] = useState(false);
 
   const handleStartEditMessage = (msg: ChatMessage) => {
+    if (msg.deleted || msg.sender !== 'agent') return;
+    if (!isConversationClaimedByMe) {
+      showToast('Clique em "Assumir conversa" para editar esta mensagem.', 'warning');
+      return;
+    }
+    setReplyingToMessage(null);
     setEditingMessageId(msg.id);
     setMessageInput(msg.text || '');
     setOpenMessageMenuId(null);
@@ -368,21 +380,333 @@ export const CaixaEntradaScreen: React.FC = () => {
     setMessageInput('');
   };
 
-  const handleDeleteMessage = (msgId: string) => {
+  const handleDeleteMessage = async (msgId: string) => {
     if (!activeConversation) return;
-    updateActiveCompany((comp) => ({
-      ...comp,
-      conversations: comp.conversations.map((c) =>
-        c.id === activeConversation.id
-          ? {
-              ...c,
-              messages: c.messages.filter((m) => m.id !== msgId),
-            }
-          : c
-      ),
-    }));
+    const targetMsg = activeConversation.messages.find((m) => m.id === msgId);
+    if (!targetMsg || targetMsg.deleted) return;
     setOpenMessageMenuId(null);
-    showToast('Mensagem excluída', 'info');
+    if (editingMessageId === msgId) {
+      setEditingMessageId(null);
+      setMessageInput('');
+    }
+    const delNowMs = Date.now();
+    const targetConvId = activeConversation.id;
+
+    // Tombstone instead of array removal so background sync never resurrects deleted messages
+    updateActiveCompany(
+      (comp) => ({
+        ...comp,
+        conversations: comp.conversations.map((c) => {
+          if (c.id !== targetConvId) return c;
+          const nextMsgs = c.messages.map((m) =>
+            m.id === msgId
+              ? {
+                  ...m,
+                  deleted: true,
+                  deletedAt: delNowMs,
+                  text: 'Mensagem apagada',
+                  mediaUrl: undefined,
+                  fileName: undefined,
+                  pixKey: undefined,
+                }
+              : m
+          );
+          const isLast = c.messages[c.messages.length - 1]?.id === msgId;
+          return {
+            ...c,
+            messages: nextMsgs,
+            lastMessage: isLast ? 'Mensagem apagada' : c.lastMessage,
+          };
+        }),
+      }),
+      { immediate: true }
+    );
+
+    const activeChannel: ChannelType =
+      activeConversation.channel || activeContact?.channel || 'whatsapp';
+    const waMsgId = resolveWaMessageId(targetMsg);
+    if (
+      activeChannel === 'whatsapp' &&
+      waMsgId &&
+      (activeContact?.phone || activeContact?.whatsappJid)
+    ) {
+      const delRes = await deleteWhatsAppMessage(
+        activeContact?.phone || activeContact?.whatsappJid || '',
+        waMsgId,
+        activeContact?.whatsappJid,
+        activeConversation.connectionId
+      );
+      if (!delRes.ok) {
+        showToast(
+          `Mensagem apagada no CRM, mas o WhatsApp retornou: ${
+            delRes.error || 'não foi possível apagar para todos'
+          }`,
+          'warning'
+        );
+        return;
+      }
+      showToast('Mensagem apagada para todos no WhatsApp.', 'success');
+      return;
+    }
+
+    showToast('Mensagem apagada.', 'info');
+  };
+
+  const handleStartForwardMessage = (msg: ChatMessage) => {
+    if (msg.deleted) return;
+    setOpenMessageMenuId(null);
+    setForwardingMessage(msg);
+    setForwardSearch('');
+    setForwardSelectedContactIds([]);
+  };
+
+  const handleToggleForwardContact = (contactId: string) => {
+    setForwardSelectedContactIds((prev) =>
+      prev.includes(contactId)
+        ? prev.filter((id) => id !== contactId)
+        : [...prev, contactId]
+    );
+  };
+
+  const handleConfirmForwardMessage = async () => {
+    if (!forwardingMessage || forwardSelectedContactIds.length === 0 || isForwarding) {
+      return;
+    }
+    setIsForwarding(true);
+    try {
+      const msg = forwardingMessage;
+      const isMediaMsg =
+        msg.type === 'image' ||
+        msg.type === 'video' ||
+        msg.type === 'audio' ||
+        msg.type === 'pdf';
+
+      let resolvedMediaDataUrl: string | undefined;
+      if (isMediaMsg) {
+        if (msg.mediaUrl && msg.mediaUrl.startsWith('data:')) {
+          resolvedMediaDataUrl = msg.mediaUrl;
+        } else {
+          const mediaQs = buildMediaQueryParams(msg);
+          const candidateUrl =
+            msg.mediaUrl && !msg.mediaUrl.includes('whatsapp_kitchen')
+              ? msg.mediaUrl.startsWith('/api/whatsapp/media-raw/') &&
+                !msg.mediaUrl.includes('?')
+                ? `${msg.mediaUrl}?${mediaQs}`
+                : msg.mediaUrl
+              : `/api/whatsapp/media-raw/${encodeURIComponent(
+                  activeCompany.id || 'laema'
+                )}/${encodeURIComponent(msg.id)}?${mediaQs}`;
+          try {
+            const resp = await fetch(candidateUrl);
+            if (resp.ok) {
+              const blob = await resp.blob();
+              resolvedMediaDataUrl = await new Promise<string>((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onloadend = () =>
+                  typeof reader.result === 'string'
+                    ? resolve(reader.result)
+                    : reject(new Error('Falha ao converter mídia'));
+                reader.onerror = () => reject(new Error('Falha ao ler mídia'));
+                reader.readAsDataURL(blob);
+              });
+            }
+          } catch {
+            resolvedMediaDataUrl = undefined;
+          }
+        }
+      }
+
+      const rawCaption = msg.pixKey || msg.text || '';
+      const isPlaceholderCaption =
+        rawCaption === '[Imagem recebida]' ||
+        rawCaption === '[Imagem enviada]' ||
+        rawCaption === '[Vídeo recebido]' ||
+        rawCaption === '[Vídeo enviado]' ||
+        rawCaption === '[Áudio recebido]' ||
+        rawCaption === '[Áudio enviado]' ||
+        rawCaption === '[Arquivo recebido]';
+      const forwardText = isMediaMsg
+        ? isPlaceholderCaption
+          ? ''
+          : rawCaption
+        : rawCaption || msg.fileName || '';
+
+      if (!forwardText && !resolvedMediaDataUrl) {
+        showToast(
+          'Não foi possível carregar a mídia original para encaminhar.',
+          'warning'
+        );
+        return;
+      }
+
+      const nowMs = Date.now();
+      const nowTime = formatCurrentTime(nowMs);
+      const selectedContacts = forwardSelectedContactIds
+        .map((id) => activeCompany.contacts.find((c) => c.id === id))
+        .filter((c): c is Contact => Boolean(c));
+
+      let deliveredCount = 0;
+      const failedNames: string[] = [];
+      const createdEntries: Array<{
+        contact: Contact;
+        chatMsg: ChatMessage;
+      }> = [];
+
+      for (let i = 0; i < selectedContacts.length; i += 1) {
+        const targetContact = selectedContacts[i];
+        const existingConv = activeCompany.conversations.find(
+          (c) => c.contactId === targetContact.id
+        );
+        const connId =
+          existingConv?.connectionId || activeConversation?.connectionId || 'default';
+        const fwdMsgId = `msg-fwd-${nowMs}-${i}`;
+        const sendRes =
+          targetContact.phone || targetContact.whatsappJid
+            ? await sendWhatsAppMessage(
+                targetContact.phone || targetContact.whatsappJid || '',
+                forwardText,
+                targetContact.whatsappJid,
+                undefined,
+                resolvedMediaDataUrl && isMediaMsg
+                  ? {
+                      mediaUrl: resolvedMediaDataUrl,
+                      mediaType: msg.type as 'image' | 'video' | 'audio' | 'pdf',
+                      fileName: msg.fileName,
+                      clientMsgId: fwdMsgId,
+                    }
+                  : undefined,
+                undefined,
+                connId
+              )
+            : { ok: false, error: 'Contato sem telefone/WhatsApp' };
+
+        if (resolvedMediaDataUrl && isMediaMsg) {
+          void storeMessageMediaOnServer(
+            fwdMsgId,
+            resolvedMediaDataUrl,
+            msg.fileName,
+            msg.type as 'image' | 'video' | 'audio' | 'pdf',
+            connId
+          );
+        }
+
+        const displayText =
+          forwardText ||
+          (msg.type === 'image'
+            ? '[Imagem enviada]'
+            : msg.type === 'video'
+            ? '[Vídeo enviado]'
+            : msg.type === 'audio'
+            ? '[Áudio enviado]'
+            : msg.fileName
+            ? `[Arquivo] ${msg.fileName}`
+            : 'Mensagem encaminhada');
+
+        const chatMsg: ChatMessage = {
+          id: fwdMsgId,
+          waMessageId: sendRes.ok ? sendRes.messageId : undefined,
+          sender: 'agent',
+          senderName: activeUser.name,
+          omitSenderName: true,
+          forwarded: true,
+          type: resolvedMediaDataUrl && isMediaMsg ? msg.type : 'text',
+          text: displayText,
+          mediaUrl: resolvedMediaDataUrl && isMediaMsg ? resolvedMediaDataUrl : undefined,
+          fileName: resolvedMediaDataUrl && isMediaMsg ? msg.fileName : undefined,
+          fileSize: resolvedMediaDataUrl && isMediaMsg ? msg.fileSize : undefined,
+          duration: resolvedMediaDataUrl && isMediaMsg ? msg.duration : undefined,
+          timestamp: nowTime,
+          timestampMs: nowMs + i,
+          read: true,
+        };
+
+        createdEntries.push({ contact: targetContact, chatMsg });
+        if (sendRes.ok) {
+          deliveredCount += 1;
+        } else {
+          failedNames.push(
+            `${targetContact.name} (${sendRes.error || 'falha no WhatsApp'})`
+          );
+        }
+      }
+
+      if (createdEntries.length > 0) {
+        updateActiveCompany(
+          (comp) => {
+            const nextConversations = [...comp.conversations];
+            const fallbackSectorId =
+              activeConversation?.sectorId || comp.sectors[0]?.id || 'sec-geral';
+            for (const entry of createdEntries) {
+              const idx = nextConversations.findIndex(
+                (c) => c.contactId === entry.contact.id
+              );
+              if (idx >= 0) {
+                const existing = nextConversations[idx];
+                nextConversations[idx] = {
+                  ...existing,
+                  lastMessage: entry.chatMsg.text,
+                  lastMessageTime: nowTime,
+                  messages: [...existing.messages, entry.chatMsg],
+                };
+              } else {
+                nextConversations.unshift({
+                  id: `conv-fwd-${nowMs}-${entry.contact.id}`,
+                  contactId: entry.contact.id,
+                  sectorId: fallbackSectorId,
+                  assigneeId: activeUser.id,
+                  claimedByAssignee: true,
+                  claimedAt: nowMs,
+                  channel: 'whatsapp',
+                  connectionId: activeConversation?.connectionId || 'default',
+                  status: 'aberta',
+                  unreadCount: 0,
+                  unanswered: false,
+                  transfersCount: 0,
+                  startedAt: nowTime,
+                  durationMinutes: 0,
+                  firstResponseMinutes: 0,
+                  lastMessage: entry.chatMsg.text,
+                  lastMessageTime: nowTime,
+                  messages: [entry.chatMsg],
+                });
+              }
+            }
+            return {
+              ...comp,
+              conversations: nextConversations,
+            };
+          },
+          { immediate: true }
+        );
+      }
+
+      setForwardingMessage(null);
+      setForwardSelectedContactIds([]);
+      setForwardSearch('');
+
+      if (failedNames.length === 0) {
+        showToast(
+          `Mensagem encaminhada para ${deliveredCount} ${
+            deliveredCount === 1 ? 'contato' : 'contatos'
+          }!`,
+          'success'
+        );
+      } else if (deliveredCount > 0) {
+        showToast(
+          `Encaminhada para ${deliveredCount}, mas falhou para: ${failedNames
+            .slice(0, 2)
+            .join(', ')}`,
+          'warning'
+        );
+      } else {
+        showToast(
+          `Não foi possível encaminhar no WhatsApp: ${failedNames[0] || 'erro ao enviar'}`,
+          'warning'
+        );
+      }
+    } finally {
+      setIsForwarding(false);
+    }
   };
   const [openMessageMenuId, setOpenMessageMenuId] = useState<string | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
@@ -1854,6 +2178,16 @@ export const CaixaEntradaScreen: React.FC = () => {
         setAiSummaryPanelOpen(false);
         return;
       }
+      if (forwardingMessage) {
+        setForwardingMessage(null);
+        setForwardSelectedContactIds([]);
+        return;
+      }
+      if (editingMessageId) {
+        setEditingMessageId(null);
+        setMessageInput('');
+        return;
+      }
       if (replyingToMessage) {
         setReplyingToMessage(null);
         return;
@@ -1883,12 +2217,15 @@ export const CaixaEntradaScreen: React.FC = () => {
     tagPickerOpen,
     attachMenuOpen,
     aiSummaryPanelOpen,
+    forwardingMessage,
+    editingMessageId,
     replyingToMessage,
     setSelectedConversationId,
   ]);
 
   useEffect(() => {
     setReplyingToMessage(null);
+    setEditingMessageId(null);
     setOpenMessageMenuId(null);
   }, [selectedConversationId]);
 
@@ -2006,34 +2343,80 @@ export const CaixaEntradaScreen: React.FC = () => {
     const text = messageInput.trim();
     if (!text || !activeConversation) return;
     if (editingMessageId) {
-      updateActiveCompany((comp) => ({
-        ...comp,
-        conversations: comp.conversations.map((c) =>
-          c.id === activeConversation.id
-            ? {
-                ...c,
-                messages: c.messages.map((m) =>
-                  m.id === editingMessageId
-                    ? {
-                        ...m,
-                        text,
-                        edited: true,
-                      }
-                    : m
-                ),
-                lastMessage:
-                  c.messages[c.messages.length - 1]?.id === editingMessageId
-                    ? text
-                    : c.lastMessage,
-              }
-            : c
-        ),
-      }));
+      const targetMsg = activeConversation.messages.find(
+        (m) => m.id === editingMessageId
+      );
+      const editNowMs = Date.now();
+      const targetConvId = activeConversation.id;
+      updateActiveCompany(
+        (comp) => ({
+          ...comp,
+          conversations: comp.conversations.map((c) =>
+            c.id === targetConvId
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.id === editingMessageId
+                      ? {
+                          ...m,
+                          text,
+                          edited: true,
+                          editedAt: editNowMs,
+                        }
+                      : m
+                  ),
+                  lastMessage:
+                    c.messages[c.messages.length - 1]?.id === editingMessageId
+                      ? text
+                      : c.lastMessage,
+                }
+              : c
+          ),
+        }),
+        { immediate: true }
+      );
       setEditingMessageId(null);
       setMessageInput('');
       setSelectedQuickReply(null);
       setSendWithoutTitleToggle(false);
-      showToast('Mensagem editada com sucesso', 'success');
+
+      const activeChannel: ChannelType =
+        activeConversation.channel || activeContact?.channel || 'whatsapp';
+      const waMsgId = targetMsg ? resolveWaMessageId(targetMsg) : undefined;
+      if (
+        activeChannel === 'whatsapp' &&
+        targetMsg &&
+        waMsgId &&
+        (activeContact?.phone || activeContact?.whatsappJid)
+      ) {
+        const senderPrefixName = targetMsg.senderName || activeUser.name;
+        const outboundEditText =
+          targetMsg.omitSenderName || !senderPrefixName
+            ? text
+            : text.startsWith(`*${senderPrefixName}`)
+            ? text
+            : `*${senderPrefixName}:*\n${text}`;
+        const editRes = await editWhatsAppMessage(
+          activeContact?.phone || activeContact?.whatsappJid || '',
+          waMsgId,
+          outboundEditText,
+          activeContact?.whatsappJid,
+          activeConversation.connectionId
+        );
+        if (!editRes.ok) {
+          showToast(
+            `Mensagem editada no CRM, mas o WhatsApp retornou: ${
+              editRes.error || 'não foi possível editar no WhatsApp'
+            }`,
+            'warning'
+          );
+          return;
+        }
+        showToast('Mensagem editada no CRM e no WhatsApp!', 'success');
+        return;
+      }
+
+      showToast('Mensagem editada com sucesso.', 'success');
       return;
     }
 
@@ -2076,7 +2459,8 @@ export const CaixaEntradaScreen: React.FC = () => {
       : undefined;
 
     const activeReplyRef = replyingToMessage;
-    const localMsgId = `msg-${Date.now()}`;
+    const sendNowMs = Date.now();
+    const localMsgId = `msg-${sendNowMs}`;
     const newMsg: ChatMessage = {
       id: localMsgId,
       sender: 'agent',
@@ -2088,7 +2472,8 @@ export const CaixaEntradaScreen: React.FC = () => {
       replyTo: activeReplyRef || undefined,
       type: 'text',
       text: finalBody,
-      timestamp: formatCurrentTime(),
+      timestamp: formatCurrentTime(sendNowMs),
+      timestampMs: sendNowMs,
       read: true,
     };
 
@@ -2125,10 +2510,7 @@ export const CaixaEntradaScreen: React.FC = () => {
           'warning'
         );
       }
-    } else if (
-      isWhatsAppLineConnected(activeCompany, activeConversation.connectionId) &&
-      activeContact?.phone
-    ) {
+    } else if (activeContact?.phone || activeContact?.whatsappJid) {
       const replyPayload = activeReplyRef?.waMessageId
         ? {
             waMessageId: activeReplyRef.waMessageId,
@@ -2138,7 +2520,7 @@ export const CaixaEntradaScreen: React.FC = () => {
           }
         : undefined;
       const result = await sendWhatsAppMessage(
-        activeContact.phone,
+        activeContact.phone || activeContact.whatsappJid || '',
         outboundTextForClient,
         activeContact.whatsappJid,
         undefined,
@@ -2250,8 +2632,9 @@ export const CaixaEntradaScreen: React.FC = () => {
       const rawDataUrl = e.target?.result as string;
       const dataUrl =
         kind === 'image' ? await compressImageDataUrl(rawDataUrl) : rawDataUrl;
-      const now = formatCurrentTime();
-      const msgId = `msg-${Date.now()}`;
+      const fileNowMs = Date.now();
+      const now = formatCurrentTime(fileNowMs);
+      const msgId = `msg-${fileNowMs}`;
       let msg: ChatMessage;
 
       if (kind === 'image') {
@@ -2264,6 +2647,7 @@ export const CaixaEntradaScreen: React.FC = () => {
           mediaUrl: dataUrl,
           fileName: file.name || 'imagem.jpg',
           timestamp: now,
+          timestampMs: fileNowMs,
           read: true,
         };
       } else if (kind === 'video') {
@@ -2277,6 +2661,7 @@ export const CaixaEntradaScreen: React.FC = () => {
           fileName: file.name || 'video.mp4',
           duration: '0:30',
           timestamp: now,
+          timestampMs: fileNowMs,
           read: true,
         };
       } else if (kind === 'audio') {
@@ -2290,6 +2675,7 @@ export const CaixaEntradaScreen: React.FC = () => {
           fileName: file.name || 'audio.mp3',
           duration: '0:15',
           timestamp: now,
+          timestampMs: fileNowMs,
           read: true,
         };
       } else {
@@ -2303,6 +2689,7 @@ export const CaixaEntradaScreen: React.FC = () => {
           fileName: file.name,
           fileSize: `${Math.round(file.size / 1024)} KB`,
           timestamp: now,
+          timestampMs: fileNowMs,
           read: true,
         };
       }
@@ -2325,12 +2712,9 @@ export const CaixaEntradaScreen: React.FC = () => {
         activeConversation.connectionId
       );
 
-      if (
-        isWhatsAppLineConnected(activeCompany, activeConversation.connectionId) &&
-        activeContact?.phone
-      ) {
+      if (activeContact?.phone || activeContact?.whatsappJid) {
         const sendRes = await sendWhatsAppMessage(
-          activeContact.phone,
+          activeContact.phone || activeContact.whatsappJid || '',
           '',
           activeContact.whatsappJid,
           undefined,
@@ -2427,77 +2811,91 @@ export const CaixaEntradaScreen: React.FC = () => {
       read: true,
     };
 
-    updateActiveCompany((comp) => {
-      const hasContactInList = comp.contacts.some((ct) => ct.id === activeContact.id);
-      const nextContacts = hasContactInList
-        ? comp.contacts.map((ct) =>
-            ct.id === activeContact.id && transferAssigneeId
-              ? { ...ct, assigneeId: transferAssigneeId }
-              : ct
-          )
-        : [
-            {
-              ...activeContact,
-              assigneeId: transferAssigneeId || activeContact.assigneeId || '',
-            },
-            ...comp.contacts,
-          ];
+    updateActiveCompany(
+      (comp) => {
+        const hasContactInList = comp.contacts.some((ct) => ct.id === activeContact.id);
+        const nextContacts = hasContactInList
+          ? comp.contacts.map((ct) =>
+              ct.id === activeContact.id && transferAssigneeId
+                ? { ...ct, assigneeId: transferAssigneeId }
+                : ct
+            )
+          : [
+              {
+                ...activeContact,
+                assigneeId: transferAssigneeId || activeContact.assigneeId || '',
+              },
+              ...comp.contacts,
+            ];
 
-      return {
-        ...comp,
-        contacts: nextContacts,
-        deals: syncDealForConversationEvent(comp, {
-          conversationId: activeConversation.id,
-          contactId: activeContact.id,
-          contactName: activeContact.name,
-          sectorId: resolvedSectorId,
-          event: 'transfer',
-          serviceHint: transferNote.trim() || activeConversation.lastMessage,
-          extraTextHints: activeConversation.messages
-            .filter((m) => m.sender === 'client')
-            .slice(-5)
-            .map((m) => m.text),
-        }),
-        pendingTransferAlert: {
-          userId: transferAssigneeId || '',
-          contactName: activeContact.name,
-          sectorName: targetSector?.name || 'Setor',
-          fromUser: activeUser.name,
-          conversationId: activeConversation.id,
-          timestamp: Date.now(),
-        },
-        conversations: comp.conversations.map((c) =>
-          c.id === activeConversation.id
-            ? {
-                ...c,
-                status: 'aberta',
-                unanswered: true,
-                unreadCount: Math.max(c.unreadCount || 0, 1),
-                sectorId: resolvedSectorId,
-                assigneeId: transferAssigneeId,
-                claimedByAssignee: false,
-                claimReleasedAt: Date.now(),
-                aiTriageStatus: 'assumido_humano',
-                transfersCount: c.transfersCount + 1,
-                lastMessage: clientNoticeText,
-                lastMessageTime: formatCurrentTime(),
-                messages: [...c.messages, sysMsg, clientNoticeMsg],
-              }
-            : c
-        ),
-      };
-    });
-
-    // Dispatch real WhatsApp message to client if connected
-    void sendWhatsAppMessage(
-      activeContact.phone,
-      clientNoticeText,
-      activeContact.whatsappJid,
-      undefined,
-      undefined,
-      undefined,
-      activeConversation.connectionId
+        return {
+          ...comp,
+          contacts: nextContacts,
+          deals: syncDealForConversationEvent(comp, {
+            conversationId: activeConversation.id,
+            contactId: activeContact.id,
+            contactName: activeContact.name,
+            sectorId: resolvedSectorId,
+            event: 'transfer',
+            serviceHint: transferNote.trim() || activeConversation.lastMessage,
+            extraTextHints: activeConversation.messages
+              .filter((m) => m.sender === 'client')
+              .slice(-5)
+              .map((m) => m.text),
+          }),
+          pendingTransferAlert: {
+            userId: transferAssigneeId || '',
+            contactName: activeContact.name,
+            sectorName: targetSector?.name || 'Setor',
+            fromUser: activeUser.name,
+            conversationId: activeConversation.id,
+            timestamp: Date.now(),
+          },
+          conversations: comp.conversations.map((c) =>
+            c.id === activeConversation.id
+              ? {
+                  ...c,
+                  status: 'aberta',
+                  unanswered: true,
+                  unreadCount: Math.max(c.unreadCount || 0, 1),
+                  sectorId: resolvedSectorId,
+                  assigneeId: transferAssigneeId,
+                  claimedByAssignee: false,
+                  claimReleasedAt: Date.now(),
+                  aiTriageStatus: 'assumido_humano',
+                  transfersCount: c.transfersCount + 1,
+                  lastMessage: clientNoticeText,
+                  lastMessageTime: formatCurrentTime(),
+                  messages: [...c.messages, sysMsg, clientNoticeMsg],
+                }
+              : c
+          ),
+        };
+      },
+      { immediate: true }
     );
+
+    // Dispatch real WhatsApp message to client
+    if (activeContact.phone || activeContact.whatsappJid) {
+      void sendWhatsAppMessage(
+        activeContact.phone || activeContact.whatsappJid || '',
+        clientNoticeText,
+        activeContact.whatsappJid,
+        undefined,
+        undefined,
+        undefined,
+        activeConversation.connectionId
+      ).then((res) => {
+        if (!res.ok) {
+          showToast(
+            `Conversa transferida no CRM, mas o aviso no WhatsApp retornou: ${
+              res.error || 'erro ao enviar'
+            }`,
+            'warning'
+          );
+        }
+      });
+    }
 
     addNotification({
       type: 'transferencia',
@@ -2653,18 +3051,23 @@ export const CaixaEntradaScreen: React.FC = () => {
     );
     const computeSafeCloseTs = (msgs: ChatMessage[]): number => {
       let maxExistingTs = 0;
+      const maxSaneTs = nowMs + 5 * 60_000;
       for (const m of msgs || []) {
         if (!m) continue;
-        if (typeof m.timestampMs === 'number' && m.timestampMs > maxExistingTs) {
+        if (
+          typeof m.timestampMs === 'number' &&
+          m.timestampMs > 946_684_800_000 &&
+          m.timestampMs <= maxSaneTs &&
+          m.timestampMs > maxExistingTs
+        ) {
           maxExistingTs = m.timestampMs;
         }
-        const parsedTs = parseMessageTimestampMs(
-          m.timestamp,
-          m.id,
-          activeContact?.createdAt
-        );
-        if (parsedTs > maxExistingTs && parsedTs < 4_000_000_000_000) {
-          maxExistingTs = parsedTs;
+        const idMatch = typeof m.id === 'string' ? m.id.match(/(1[5-9]\d{11})/) : null;
+        if (idMatch) {
+          const idTs = Number(idMatch[1]);
+          if (idTs <= maxSaneTs && idTs > maxExistingTs) {
+            maxExistingTs = idTs;
+          }
         }
       }
       return Math.max(nowMs, maxExistingTs + 1000);
@@ -2837,12 +3240,9 @@ export const CaixaEntradaScreen: React.FC = () => {
           activeContact.externalRecipientId,
           closingTextToClient
         );
-      } else if (
-        isWhatsAppLineConnected(activeCompany, activeConversation.connectionId) &&
-        activeContact.phone
-      ) {
+      } else if (activeContact.phone || activeContact.whatsappJid) {
         void sendWhatsAppMessage(
-          activeContact.phone,
+          activeContact.phone || activeContact.whatsappJid || '',
           closingTextToClient,
           activeContact.whatsappJid,
           `close-manual-${finishedConvId}-${nowMs}`,
@@ -3048,12 +3448,9 @@ export const CaixaEntradaScreen: React.FC = () => {
           activeContact.externalRecipientId,
           clientClaimNoticeText
         );
-      } else if (
-        isWhatsAppLineConnected(activeCompany, activeConversation.connectionId) &&
-        activeContact.phone
-      ) {
+      } else if (activeContact.phone || activeContact.whatsappJid) {
         void sendWhatsAppMessage(
-          activeContact.phone,
+          activeContact.phone || activeContact.whatsappJid || '',
           clientClaimNoticeText,
           activeContact.whatsappJid,
           claimClientMsgId,
@@ -3312,127 +3709,7 @@ export const CaixaEntradaScreen: React.FC = () => {
     u.sectorIds.includes(transferSectorId)
   );
 
-  const isEndOfDayPolicyCompany =
-    resolveCompanyAutoClosePolicy(activeCompany) === 'fim_do_dia';
-
-  const previousDaysOpenIds = useMemo(() => {
-    if (!isEndOfDayPolicyCompany) return [] as string[];
-    const tz = activeCompany.businessHours?.timezone || 'America/Sao_Paulo';
-    const todayKey = getDateKeyInTimezone(nowMs, tz);
-    const ids: string[] = [];
-    for (const conv of activeCompany.conversations) {
-      if (conv.status === 'finalizada') continue;
-      const contact = resolveContact(conv.contactId);
-      const actKey = getConversationActivityDayKeyInTimezone(
-        conv,
-        contact?.createdAt,
-        tz,
-        nowMs
-      );
-      if (actKey && actKey < todayKey) {
-        ids.push(conv.id);
-      }
-    }
-    return ids;
-  }, [
-    isEndOfDayPolicyCompany,
-    activeCompany.businessHours?.timezone,
-    activeCompany.conversations,
-    activeCompany.contacts,
-    nowMs,
-  ]);
-
-  const handleClosePreviousDaysNow = async () => {
-    if (previousDaysOpenIds.length === 0) return;
-    const targetSet = new Set(previousDaysOpenIds);
-    const closeNowMs = Date.now();
-    const tz = activeCompany.businessHours?.timezone || 'America/Sao_Paulo';
-    const todayKey = getDateKeyInTimezone(closeNowMs, tz);
-    const closedAtStr = formatCurrentTime(closeNowMs);
-    const closedCount = previousDaysOpenIds.length;
-
-    updateActiveCompany(
-      (comp) => ({
-        ...comp,
-        conversations: comp.conversations.map((c) => {
-          if (!targetSet.has(c.id) || c.status === 'finalizada') return c;
-          const safeMsgs = Array.isArray(c.messages) ? c.messages : [];
-          let maxExistingTs = 0;
-          for (const m of safeMsgs) {
-            const t =
-              typeof m?.timestampMs === 'number' && m.timestampMs > 946_684_800_000
-                ? m.timestampMs
-                : parseMessageTimestampMs(m?.timestamp, m?.id);
-            if (t > maxExistingTs) maxExistingTs = t;
-          }
-          const safeCloseTs = Math.max(closeNowMs, maxExistingTs + 1000);
-          const sysMsgId = `sys-autoclose-eod-${todayKey}-${c.id}`;
-          const hasSys = safeMsgs.some((m) => m?.id === sysMsgId);
-          return {
-            ...c,
-            status: 'finalizada' as const,
-            unanswered: false,
-            unreadCount: 0,
-            claimedByAssignee: false,
-            claimedAt: undefined,
-            claimReleasedAt: safeCloseTs,
-            aiTriageStatus: undefined,
-            aiTriageTurns: 0,
-            closingReason: 'Encerrado automaticamente (fim do dia)',
-            closedAt: closedAtStr,
-            closedBy: 'Sistema (Automático - Fim do dia)',
-            lastClosedAt: closedAtStr,
-            lastClosedBy: 'Sistema (Automático - Fim do dia)',
-            reopenedAt: undefined,
-            reopenedBy: undefined,
-            messages: hasSys
-              ? safeMsgs.map((m) =>
-                  m?.id === sysMsgId ? { ...m, timestampMs: safeCloseTs } : m
-                )
-              : [
-                  ...safeMsgs,
-                  {
-                    id: sysMsgId,
-                    sender: 'system' as const,
-                    type: 'system' as const,
-                    text: 'Atendimento fechado automaticamente: encerramento do dia corrente.',
-                    timestamp: closedAtStr,
-                    timestampMs: safeCloseTs,
-                  },
-                ],
-          };
-        }),
-      }),
-      { immediate: true }
-    );
-
-    if (selectedConversationId && targetSet.has(selectedConversationId)) {
-      setSelectedConversationId(null);
-      setMobileView('list');
-    }
-
-    try {
-      await fetch('/api/workspace/close-previous-days', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-company-id': activeCompany.id || 'laema',
-        },
-        body: JSON.stringify({ companyId: activeCompany.id || 'laema' }),
-      });
-    } catch {
-      // Immediate workspace push above already persists changes
-    }
-
-    logAudit(
-      'Fechou conversas de dias anteriores',
-      `${closedCount} conversa(s) encerrada(s)`
-    );
-    showToast(
-      `${closedCount} conversa(s) de dias anteriores movida(s) para FECHADAS.`,
-      'success'
-    );
-  };
+  // Fechamento de conversas é estritamente manual — sem regra de fim do dia.
 
   // --- Bulk multi-select & finalize without closing reason ---
   const [bulkSelectMode, setBulkSelectMode] = useState(false);
@@ -3597,12 +3874,24 @@ export const CaixaEntradaScreen: React.FC = () => {
             locallyClosedCount += 1;
             const safeMsgs = Array.isArray(c.messages) ? c.messages : [];
             let maxExistingTs = 0;
+            const maxSaneTs = closeNowMs + 5 * 60_000;
             for (const m of safeMsgs) {
-              const t =
-                typeof m?.timestampMs === 'number' && m.timestampMs > 946_684_800_000
-                  ? m.timestampMs
-                  : parseMessageTimestampMs(m?.timestamp, m?.id, ct?.createdAt);
-              if (t > maxExistingTs) maxExistingTs = t;
+              if (
+                typeof m?.timestampMs === 'number' &&
+                m.timestampMs > 946_684_800_000 &&
+                m.timestampMs <= maxSaneTs &&
+                m.timestampMs > maxExistingTs
+              ) {
+                maxExistingTs = m.timestampMs;
+              }
+              const idMatch =
+                typeof m?.id === 'string' ? m.id.match(/(1[5-9]\d{11})/) : null;
+              if (idMatch) {
+                const idTs = Number(idMatch[1]);
+                if (idTs <= maxSaneTs && idTs > maxExistingTs) {
+                  maxExistingTs = idTs;
+                }
+              }
             }
             const safeCloseTs = Math.max(closeNowMs, maxExistingTs + 1000);
             const sysMsgId = `sys-close-bulk-${safeCloseTs}-${c.id}`;
@@ -3813,20 +4102,7 @@ export const CaixaEntradaScreen: React.FC = () => {
             </button>
           </div>
 
-          {isEndOfDayPolicyCompany && previousDaysOpenIds.length > 0 && (
-            <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-amber-50 border border-amber-200/90 text-amber-900">
-              <span className="text-[11px] font-semibold leading-tight">
-                {previousDaysOpenIds.length} conversa(s) de dias anteriores em aberto
-              </span>
-              <button
-                type="button"
-                onClick={() => void handleClosePreviousDaysNow()}
-                className="px-2 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold whitespace-nowrap transition-colors shrink-0 cursor-pointer"
-              >
-                Fechar agora
-              </button>
-            </div>
-          )}
+
 
           {/* Inbox Filter Tabs */}
           <div className="flex flex-wrap items-center gap-1 pt-1 pb-0.5 text-[11px]">
@@ -5009,23 +5285,29 @@ export const CaixaEntradaScreen: React.FC = () => {
                 const isAgent = msg.sender === 'agent';
                 const isPlaying = playingMediaId === msg.id;
 
+                const isDeletedMsg = Boolean(msg.deleted);
                 const isImage =
-                  msg.type === 'image' ||
-                  msg.text?.startsWith('[Imagem recebida]') ||
-                  msg.text?.startsWith('[Imagem enviada]') ||
-                  msg.text?.startsWith('[Imagem]') ||
-                  msg.text?.startsWith('[Figurinha');
+                  !isDeletedMsg &&
+                  (msg.type === 'image' ||
+                    msg.text?.startsWith('[Imagem recebida]') ||
+                    msg.text?.startsWith('[Imagem enviada]') ||
+                    msg.text?.startsWith('[Imagem]') ||
+                    msg.text?.startsWith('[Figurinha'));
                 const isVideo =
-                  msg.type === 'video' ||
-                  msg.text?.startsWith('[Vídeo recebido]') ||
-                  msg.text?.startsWith('[Vídeo enviado]') ||
-                  msg.text?.startsWith('[Vídeo]');
+                  !isDeletedMsg &&
+                  (msg.type === 'video' ||
+                    msg.text?.startsWith('[Vídeo recebido]') ||
+                    msg.text?.startsWith('[Vídeo enviado]') ||
+                    msg.text?.startsWith('[Vídeo]'));
                 const isAudio =
-                  msg.type === 'audio' ||
-                  msg.text?.startsWith('[Áudio recebido]') ||
-                  msg.text?.startsWith('[Áudio enviado]') ||
-                  msg.text?.startsWith('[Áudio]');
-                const isPdf = msg.type === 'pdf' || msg.text?.startsWith('[Arquivo]');
+                  !isDeletedMsg &&
+                  (msg.type === 'audio' ||
+                    msg.text?.startsWith('[Áudio recebido]') ||
+                    msg.text?.startsWith('[Áudio enviado]') ||
+                    msg.text?.startsWith('[Áudio]'));
+                const isPdf =
+                  !isDeletedMsg &&
+                  (msg.type === 'pdf' || msg.text?.startsWith('[Arquivo]'));
 
                 const isGenericPlaceholder =
                   msg.text === '[Vídeo recebido]' ||
@@ -5073,102 +5355,121 @@ export const CaixaEntradaScreen: React.FC = () => {
                         }`}
                       >
                         {/* WhatsApp-style Hover Actions (Responder + Dropdown menu) */}
-                        <div
-                          className={`absolute top-2 right-2 z-10 flex items-center gap-1 transition-opacity ${
-                            isMenuOpen
-                              ? 'opacity-100'
-                              : 'opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100'
-                          }`}
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => handleStartReplyToMessage(msg)}
-                            className={`p-1 rounded-full border shadow-2xs transition-colors cursor-pointer ${
-                              isAgent
-                                ? 'bg-[#DCFCE7]/95 border-emerald-300/80 text-emerald-800 hover:bg-white'
-                                : 'bg-white/95 border-slate-200 text-slate-600 hover:text-[#6D28D9] hover:border-purple-200'
+                        {!isDeletedMsg && (
+                          <div
+                            className={`absolute top-2 right-2 z-10 flex items-center gap-1 transition-opacity ${
+                              isMenuOpen
+                                ? 'opacity-100'
+                                : 'opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100'
                             }`}
-                            title="Responder esta mensagem"
-                            aria-label="Responder esta mensagem"
+                            onClick={(e) => e.stopPropagation()}
                           >
-                            <Reply className="w-3.5 h-3.5" />
-                          </button>
-                          <div className="relative">
                             <button
                               type="button"
-                              onClick={() =>
-                                setOpenMessageMenuId((prev) =>
-                                  prev === msg.id ? null : msg.id
-                                )
-                              }
+                              onClick={() => handleStartReplyToMessage(msg)}
                               className={`p-1 rounded-full border shadow-2xs transition-colors cursor-pointer ${
                                 isAgent
                                   ? 'bg-[#DCFCE7]/95 border-emerald-300/80 text-emerald-800 hover:bg-white'
-                                  : 'bg-white/95 border-slate-200 text-slate-600 hover:text-slate-900'
+                                  : 'bg-white/95 border-slate-200 text-slate-600 hover:text-[#6D28D9] hover:border-purple-200'
                               }`}
-                              title="Opções da mensagem"
-                              aria-label="Opções da mensagem"
+                              title="Responder esta mensagem"
+                              aria-label="Responder esta mensagem"
                             >
-                              <ChevronDown className="w-3.5 h-3.5" />
+                              <Reply className="w-3.5 h-3.5" />
                             </button>
-
-                            {isMenuOpen && (
-                              <div
-                                className={`absolute top-full mt-1 w-40 rounded-xl bg-white border border-slate-200 shadow-xl py-1 z-30 ${
-                                  isAgent ? 'right-0' : 'left-0'
+                            <div className="relative">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOpenMessageMenuId((prev) =>
+                                    prev === msg.id ? null : msg.id
+                                  )
+                                }
+                                className={`p-1 rounded-full border shadow-2xs transition-colors cursor-pointer ${
+                                  isAgent
+                                    ? 'bg-[#DCFCE7]/95 border-emerald-300/80 text-emerald-800 hover:bg-white'
+                                    : 'bg-white/95 border-slate-200 text-slate-600 hover:text-slate-900'
                                 }`}
+                                title="Opções da mensagem"
+                                aria-label="Opções da mensagem"
                               >
-                                <button
-                                  type="button"
-                                  onClick={() => handleStartReplyToMessage(msg)}
-                                  className="w-full px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-purple-50 hover:text-[#6D28D9] flex items-center gap-2.5 transition-colors cursor-pointer"
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              </button>
+
+                              {isMenuOpen && (
+                                <div
+                                  className={`absolute top-full mt-1 w-44 rounded-xl bg-white border border-slate-200 shadow-xl py-1 z-30 ${
+                                    isAgent ? 'right-0' : 'left-0'
+                                  }`}
                                 >
-                                  <Reply className="w-3.5 h-3.5 shrink-0" />
-                                  Responder
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setOpenMessageMenuId(null);
-                                    void handleCopyMessageValue(
-                                      msg.id,
-                                      msg.pixKey || msg.text || msg.fileName || '',
-                                      'Mensagem copiada!'
-                                    );
-                                  }}
-                                  className="w-full px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-slate-50 flex items-center gap-2.5 transition-colors cursor-pointer"
-                                >
-                                  <Copy className="w-3.5 h-3.5 shrink-0" />
-                                  Copiar
-                                </button>
-                                {isAgent && msg.sender === 'agent' && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleStartEditMessage(msg)}
-                                      className="w-full px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-slate-50 flex items-center gap-2.5 transition-colors cursor-pointer"
-                                    >
-                                      <Pencil className="w-3.5 h-3.5 shrink-0 text-amber-600" />
-                                      Editar
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleDeleteMessage(msg.id)}
-                                      className="w-full px-3 py-2 text-left text-xs font-medium text-rose-600 hover:bg-rose-50 flex items-center gap-2.5 transition-colors cursor-pointer"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                                      Excluir
-                                    </button>
-                                  </>
-                                )}
-                              </div>
-                            )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartReplyToMessage(msg)}
+                                    className="w-full px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-purple-50 hover:text-[#6D28D9] flex items-center gap-2.5 transition-colors cursor-pointer"
+                                  >
+                                    <Reply className="w-3.5 h-3.5 shrink-0" />
+                                    Responder
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartForwardMessage(msg)}
+                                    className="w-full px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-emerald-50 hover:text-emerald-700 flex items-center gap-2.5 transition-colors cursor-pointer"
+                                  >
+                                    <Forward className="w-3.5 h-3.5 shrink-0" />
+                                    Encaminhar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenMessageMenuId(null);
+                                      void handleCopyMessageValue(
+                                        msg.id,
+                                        msg.pixKey || msg.text || msg.fileName || '',
+                                        'Mensagem copiada!'
+                                      );
+                                    }}
+                                    className="w-full px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-slate-50 flex items-center gap-2.5 transition-colors cursor-pointer"
+                                  >
+                                    <Copy className="w-3.5 h-3.5 shrink-0" />
+                                    Copiar
+                                  </button>
+                                  {isAgent && msg.sender === 'agent' && (
+                                    <>
+                                      {msg.type === 'text' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleStartEditMessage(msg)}
+                                          className="w-full px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-amber-50 flex items-center gap-2.5 transition-colors cursor-pointer"
+                                        >
+                                          <Pencil className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                                          Editar
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleDeleteMessage(msg.id)}
+                                        className="w-full px-3 py-2 text-left text-xs font-medium text-rose-600 hover:bg-rose-50 flex items-center gap-2.5 transition-colors cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                                        Apagar
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                            </div>
                           </div>
-                        </div>
+                        )}
+
+                        {msg.forwarded && !isDeletedMsg && (
+                          <div className="flex items-center gap-1 text-[11px] italic text-slate-500 mb-1 pr-10">
+                            <Forward className="w-3 h-3 shrink-0" />
+                            <span>Encaminhada</span>
+                          </div>
+                        )}
 
                         {/* Quoted / Replied Message Preview Card */}
-                        {msg.replyTo && (
+                        {msg.replyTo && !isDeletedMsg && (
                           <button
                             type="button"
                             onClick={() => scrollToQuotedMessage(msg.replyTo!)}
@@ -5194,7 +5495,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                           </button>
                         )}
 
-                        {isAgent && msg.senderName && !msg.omitSenderName && (
+                        {isAgent && msg.senderName && !msg.omitSenderName && !isDeletedMsg && (
                           <div className="text-[11px] font-bold text-emerald-800 mb-1 pr-12 flex items-center gap-1">
                             <span>{msg.senderName}</span>
                           </div>
@@ -5606,6 +5907,15 @@ export const CaixaEntradaScreen: React.FC = () => {
                             );
                           }
 
+                          if (isDeletedMsg) {
+                            return (
+                              <p className="text-[13px] italic text-slate-500 flex items-center gap-1.5 py-0.5">
+                                <Trash2 className="w-3.5 h-3.5 shrink-0 opacity-70" />
+                                <span>Mensagem apagada</span>
+                              </p>
+                            );
+                          }
+
                           return captionText ? (
                             <p className="text-[13px] leading-relaxed whitespace-pre-wrap mt-1">
                               {captionText}
@@ -5613,8 +5923,13 @@ export const CaixaEntradaScreen: React.FC = () => {
                           ) : null;
                         })()}
 
-                        <div className="text-[10px] text-red-600 text-right mt-1.5 tabular-nums font-semibold">
-                          {fullMsgTimestamp}
+                        <div className="text-[10px] text-red-600 text-right mt-1.5 tabular-nums font-semibold flex items-center justify-end gap-1.5">
+                          {msg.edited && !isDeletedMsg && (
+                            <span className="italic text-slate-500 font-medium">
+                              Editada
+                            </span>
+                          )}
+                          <span>{fullMsgTimestamp}</span>
                         </div>
                       </div>
                     </div>
@@ -5846,6 +6161,31 @@ export const CaixaEntradaScreen: React.FC = () => {
                 </div>
               )}
 
+              {/* Editing Message Banner */}
+              {editingMessageId && (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 border-l-4 border-l-amber-500">
+                  <div className="min-w-0 flex-1 flex items-center gap-2">
+                    <Pencil className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-bold text-amber-800">
+                        Editando mensagem
+                      </div>
+                      <p className="text-[11px] text-amber-700/80 truncate">
+                        Altere o texto abaixo e pressione Enter para atualizar no CRM e no WhatsApp.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCancelEdit}
+                    className="p-1 rounded-md text-amber-600 hover:text-amber-900 hover:bg-amber-100 transition-colors shrink-0 cursor-pointer"
+                    title="Cancelar edição (Esc)"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
               {/* Message Form (Always visible, disabled until user clicks Assumir conversa) */}
               <form onSubmit={handleSendMessage} className="flex items-center gap-2">
                 <div className="relative">
@@ -5973,6 +6313,10 @@ export const CaixaEntradaScreen: React.FC = () => {
                   disabled={!isConversationClaimedByMe}
                   value={messageInput}
                   onKeyDown={(e) => {
+                    if (e.key === 'Escape' && editingMessageId) {
+                      handleCancelEdit();
+                      return;
+                    }
                     if (e.key === 'Escape' && replyingToMessage) {
                       setReplyingToMessage(null);
                     }
@@ -6006,12 +6350,16 @@ export const CaixaEntradaScreen: React.FC = () => {
                     }
                   }}
                   placeholder={
-                    isConversationClaimedByMe
+                    editingMessageId
+                      ? 'Edite o texto da mensagem e clique em Salvar...'
+                      : isConversationClaimedByMe
                       ? 'Digite uma mensagem, cole uma imagem (Ctrl+V) ou / para respostas rápidas...'
                       : 'Clique em "Assumir conversa" para habilitar o chat...'
                   }
                   className={`flex-1 rounded-lg border px-3.5 py-2 text-sm focus:outline-none ${
-                    isConversationClaimedByMe
+                    editingMessageId
+                      ? 'border-amber-400 text-slate-900 bg-amber-50/40 focus:ring-2 focus:ring-amber-400/30 focus:border-amber-500'
+                      : isConversationClaimedByMe
                       ? 'border-slate-300 text-slate-900 bg-white focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#6D28D9]'
                       : 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
                   }`}
@@ -6021,13 +6369,24 @@ export const CaixaEntradaScreen: React.FC = () => {
                   type="submit"
                   disabled={!isConversationClaimedByMe}
                   className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium transition-colors shrink-0 ${
-                    isConversationClaimedByMe
-                      ? 'bg-[#6D28D9] hover:bg-[#5B21B6] text-white'
-                      : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                    !isConversationClaimedByMe
+                      ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                      : editingMessageId
+                      ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                      : 'bg-[#6D28D9] hover:bg-[#5B21B6] text-white'
                   }`}
                 >
-                  <Send className="w-4 h-4" />
-                  <span className="hidden sm:inline">Enviar</span>
+                  {editingMessageId ? (
+                    <>
+                      <Check className="w-4 h-4" />
+                      <span className="hidden sm:inline">Salvar</span>
+                    </>
+                  ) : (
+                    <>
+                      <Send className="w-4 h-4" />
+                      <span className="hidden sm:inline">Enviar</span>
+                    </>
+                  )}
                 </button>
               </form>
             </div>
@@ -7080,6 +7439,168 @@ export const CaixaEntradaScreen: React.FC = () => {
                     ? 'Finalizando...'
                     : `Sim, finalizar ${selectedPreview.length}`}
                 </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Forward Message Modal (WhatsApp-style) */}
+      {forwardingMessage && (() => {
+        const q = forwardSearch.trim().toLowerCase();
+        const qDigits = forwardSearch.replace(/\D/g, '');
+        const candidateContacts = activeCompany.contacts
+          .filter((ct) => Boolean(ct.phone || ct.whatsappJid))
+          .filter((ct) => {
+            if (!q) return true;
+            const nameMatch = (ct.name || '').toLowerCase().includes(q);
+            const phoneDigits = (ct.phone || '').replace(/\D/g, '');
+            const phoneMatch = qDigits ? phoneDigits.includes(qDigits) : false;
+            return nameMatch || phoneMatch;
+          })
+          .slice(0, 60);
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden flex flex-col max-h-[85vh]">
+              <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-700">
+                    <Forward className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Encaminhar mensagem
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Selecione um ou mais contatos do WhatsApp
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isForwarding}
+                  onClick={() => {
+                    setForwardingMessage(null);
+                    setForwardSelectedContactIds([]);
+                  }}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="px-5 py-3 bg-slate-50 border-b border-slate-100 space-y-2.5">
+                <div className="rounded-xl bg-white border border-slate-200 px-3 py-2 text-xs text-slate-700 line-clamp-2">
+                  {forwardingMessage.pixKey ||
+                    forwardingMessage.text ||
+                    forwardingMessage.fileName ||
+                    'Mídia'}
+                </div>
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={forwardSearch}
+                    onChange={(e) => setForwardSearch(e.target.value)}
+                    placeholder="Buscar contato por nome ou telefone..."
+                    className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/25 focus:border-emerald-500"
+                    autoFocus
+                  />
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto divide-y divide-slate-100 px-2 py-1">
+                {candidateContacts.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-400">
+                    Nenhum contato encontrado.
+                  </div>
+                ) : (
+                  candidateContacts.map((ct) => {
+                    const checked = forwardSelectedContactIds.includes(ct.id);
+                    return (
+                      <button
+                        key={ct.id}
+                        type="button"
+                        onClick={() => handleToggleForwardContact(ct.id)}
+                        className={`w-full px-3 py-2.5 rounded-xl flex items-center gap-3 text-left transition-colors cursor-pointer ${
+                          checked ? 'bg-emerald-50/90' : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <div
+                          className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 transition-colors ${
+                            checked
+                              ? 'bg-emerald-600 border-emerald-600 text-white'
+                              : 'border-slate-300 bg-white'
+                          }`}
+                        >
+                          {checked && <Check className="w-3 h-3" />}
+                        </div>
+                        <ContactAvatar
+                          companyId={activeCompany.id || 'laema'}
+                          connectionId={ct.connectionId}
+                          name={ct.name}
+                          phone={ct.phone}
+                          jid={ct.whatsappJid}
+                          avatarUrl={ct.avatarUrl}
+                          sizeClass="w-8 h-8"
+                          textSizeClass="text-[11px]"
+                          whatsappConnected={isWhatsAppLineConnected(activeCompany)}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-slate-900 truncate">
+                            {ct.name}
+                          </div>
+                          <div className="text-[11px] text-slate-500 truncate">
+                            {maskPhoneForRole(
+                              ct.phone,
+                              activeUser.role,
+                              activeCompany.settings.lgpdMaskPhone
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              <div className="px-5 py-3.5 border-t border-slate-100 bg-white flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-500">
+                  {forwardSelectedContactIds.length === 0
+                    ? 'Nenhum contato selecionado'
+                    : `${forwardSelectedContactIds.length} selecionado(s)`}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isForwarding}
+                    onClick={() => {
+                      setForwardingMessage(null);
+                      setForwardSelectedContactIds([]);
+                    }}
+                    className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      forwardSelectedContactIds.length === 0 || isForwarding
+                    }
+                    onClick={() => void handleConfirmForwardMessage()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shadow-xs cursor-pointer"
+                  >
+                    {isForwarding ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Forward className="w-3.5 h-3.5" />
+                    )}
+                    {isForwarding
+                      ? 'Encaminhando...'
+                      : `Encaminhar (${forwardSelectedContactIds.length})`}
+                  </button>
+                </div>
               </div>
             </div>
           </div>

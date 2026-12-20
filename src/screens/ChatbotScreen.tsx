@@ -1414,12 +1414,11 @@ export const ChatbotScreen: React.FC = () => {
                 <option value="reenviar_e_followup">
                   Reenviar mensagem e criar follow-up automático
                 </option>
-                <option value="encerrar">Encerrar atendimento automaticamente</option>
                 <option value="deixar_fila">Deixar aguardando na fila</option>
               </select>
             </div>
             <p className="mt-2.5 text-xs text-slate-500">
-              O encerramento automático por inatividade está desativado: apenas os operadores podem finalizar conversas manualmente (exceto empresas configuradas com a regra de fechamento no fim do dia).
+              Não há encerramento automático de conversas: todas permanecem abertas até que um operador finalize manualmente.
             </p>
           </div>
         </div>

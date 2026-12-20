@@ -445,6 +445,11 @@ export interface ChatMessage {
   waMessageId?: string;
   waParticipant?: string;
   replyTo?: QuotedReplyRef;
+  edited?: boolean;
+  editedAt?: number;
+  deleted?: boolean;
+  deletedAt?: number;
+  forwarded?: boolean;
 }
 
 export interface Conversation {
@@ -789,19 +794,13 @@ export function isDefaultEndOfDayAutoCloseCompany(
   return false;
 }
 
-export function resolveCompanyAutoClosePolicy(company?: {
+export function resolveCompanyAutoClosePolicy(_company?: {
   id?: string;
   name?: string;
   sectors?: Array<{ name?: string }>;
   settings?: { autoClosePolicy?: AutoClosePolicy };
 }): AutoClosePolicy {
-  const explicit = company?.settings?.autoClosePolicy;
-  if (explicit === 'padrao' || explicit === 'fim_do_dia') {
-    return explicit;
-  }
-  return isDefaultEndOfDayAutoCloseCompany(company?.name, company)
-    ? 'fim_do_dia'
-    : 'padrao';
+  return 'padrao';
 }
 
 export interface CompanySettingsData {

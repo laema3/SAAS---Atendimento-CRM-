@@ -58,7 +58,6 @@ import {
   getMenuSectionLabel,
   isSectionAllowedForUser,
   isSectionEnabledForCompany,
-  resolveCompanyAutoClosePolicy,
   resolvePixKeyType,
 } from '../types/crm';
 import {
@@ -3565,87 +3564,21 @@ export const ConfiguracoesScreen: React.FC = () => {
                 ))}
               </div>
 
-              {/* Regra de permanência na aba TODAS e fechamento automático */}
-              <div className="pt-4 border-t border-slate-200 space-y-3">
+              {/* Regra de fechamento na Caixa de Entrada (somente manual) */}
+              <div className="pt-4 border-t border-slate-200 space-y-2.5">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
                     <h4 className="font-display font-bold text-sm text-slate-900">
-                      Regra de permanência na aba TODAS e fechamento automático
+                      Regra de fechamento de conversas
                     </h4>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Defina quando as conversas abertas passam automaticamente para a aba FECHADAS na Caixa de Entrada desta empresa.
+                      O fechamento automático está desativado. Todas as conversas permanecem abertas na Caixa de Entrada até que um operador finalize manualmente.
                     </p>
                   </div>
-                  <span
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold shrink-0 border ${
-                      resolveCompanyAutoClosePolicy(activeCompany) === 'fim_do_dia'
-                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                        : 'bg-slate-100 text-slate-700 border-slate-200'
-                    }`}
-                  >
-                    <Clock className="w-3.5 h-3.5" />
-                    {resolveCompanyAutoClosePolicy(activeCompany) === 'fim_do_dia'
-                      ? 'Dia corrente ativo'
-                      : 'Somente manual'}
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold shrink-0 border bg-emerald-50 text-emerald-700 border-emerald-200">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Somente fechamento manual
                   </span>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {(
-                    [
-                      {
-                        id: 'padrao' as AutoClosePolicy,
-                        title: 'Somente fechamento manual (Padrão)',
-                        desc: 'Nenhum atendimento é fechado automaticamente. As conversas permanecem em aberto até que um operador finalize manualmente (individualmente ou em lote).',
-                      },
-                      {
-                        id: 'fim_do_dia' as AutoClosePolicy,
-                        title: 'Dia corrente (Manter em TODAS até o fim do dia)',
-                        desc: 'Toda mensagem recebida fica na aba TODAS durante o dia corrente inteiro (sem fechar por inatividade). Ao terminar o dia (00:00), vai automaticamente para FECHADAS. Antes disso, só fecha se o operador finalizar manualmente.',
-                      },
-                    ] as const
-                  ).map((opt) => {
-                    const currentPolicy = resolveCompanyAutoClosePolicy(activeCompany);
-                    const isSelected = currentPolicy === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => {
-                          updateActiveCompany((comp) => ({
-                            ...comp,
-                            settings: {
-                              ...comp.settings,
-                              autoClosePolicy: opt.id,
-                            },
-                          }));
-                          showToast(
-                            opt.id === 'fim_do_dia'
-                              ? 'Regra "Dia corrente" ativada: conversas ficam em TODAS até o fim do dia e passam para FECHADAS automaticamente à 00:00.'
-                              : 'Regra "Somente manual" ativada: apenas os operadores podem finalizar conversas.',
-                            'success'
-                          );
-                        }}
-                        className={`text-left p-3.5 rounded-xl border transition-all cursor-pointer ${
-                          isSelected
-                            ? 'border-[#6D28D9] ring-2 ring-[#6D28D9]/20 bg-purple-50/40'
-                            : 'border-slate-200 bg-white hover:border-slate-300'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-slate-900">
-                            {opt.title}
-                          </span>
-                          {isSelected && (
-                            <CheckCircle2 className="w-4 h-4 text-[#6D28D9] shrink-0" />
-                          )}
-                        </div>
-                        <p className="text-[11px] text-slate-600 mt-1.5 leading-relaxed">
-                          {opt.desc}
-                        </p>
-                      </button>
-                    );
-                  })}
                 </div>
               </div>
 
@@ -3657,7 +3590,7 @@ export const ConfiguracoesScreen: React.FC = () => {
                       Mensagem automática ao finalizar atendimento
                     </h4>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Enviada para o cliente tanto quando um atendente finaliza a conversa quanto no encerramento automático por inatividade.
+                      Enviada para o cliente quando um atendente finaliza a conversa manualmente.
                     </p>
                   </div>
                   <label className="inline-flex items-center gap-2 cursor-pointer shrink-0">

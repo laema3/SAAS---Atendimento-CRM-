@@ -3,6 +3,7 @@ import { APP_RELEASE_DATE, APP_VERSION } from '../version';
 
 export interface AppUpdateState {
   updateAvailable: boolean;
+  initialCheckDone: boolean;
   remoteVersion: string | null;
   remoteReleaseDate: string | null;
   dismissedBanner: boolean;
@@ -14,6 +15,7 @@ export interface AppUpdateState {
 
 const initialState: AppUpdateState = {
   updateAvailable: false,
+  initialCheckDone: false,
   remoteVersion: null,
   remoteReleaseDate: null,
   dismissedBanner: false,
@@ -48,6 +50,8 @@ export function registerServiceWorkerBridge(
   if (registration.waiting) {
     emitState({
       updateAvailable: true,
+      initialCheckDone: true,
+      dismissedBanner: false,
       source: currentState.source || 'sw',
     });
   }
@@ -56,6 +60,7 @@ export function registerServiceWorkerBridge(
 export function markSwUpdateAvailable(): void {
   emitState({
     updateAvailable: true,
+    initialCheckDone: true,
     dismissedBanner: false,
     source: currentState.source || 'sw',
   });
@@ -63,13 +68,49 @@ export function markSwUpdateAvailable(): void {
 }
 
 export function dismissUpdateBanner(): void {
-  emitState({ dismissedBanner: true });
+  // Mandatory updates cannot be dismissed to keep working
+  emitState({ dismissedBanner: false });
+}
+
+export function notifyServerAppVersion(
+  serverVersion?: string | null,
+  serverReleaseDate?: string | null
+): void {
+  const cleanVersion =
+    typeof serverVersion === 'string' ? serverVersion.trim() : '';
+  if (!cleanVersion) return;
+
+  if (cleanVersion !== APP_VERSION) {
+    emitState({
+      updateAvailable: true,
+      initialCheckDone: true,
+      remoteVersion: cleanVersion,
+      remoteReleaseDate:
+        (typeof serverReleaseDate === 'string' && serverReleaseDate.trim()) ||
+        currentState.remoteReleaseDate ||
+        APP_RELEASE_DATE,
+      dismissedBanner: false,
+      lastCheckedAt: Date.now(),
+      source: 'version',
+    });
+    if (swRegistration) {
+      void swRegistration.update().catch(() => undefined);
+    }
+  } else if (!currentState.initialCheckDone) {
+    emitState({
+      initialCheckDone: true,
+      lastCheckedAt: Date.now(),
+    });
+  }
 }
 
 export async function checkForAppUpdate(
   manual = false
 ): Promise<{ hasUpdate: boolean; remoteVersion: string | null }> {
   if (typeof window === 'undefined' || typeof fetch === 'undefined') {
+    if (!currentState.initialCheckDone) {
+      emitState({ initialCheckDone: true });
+    }
     return { hasUpdate: false, remoteVersion: null };
   }
 
@@ -87,6 +128,9 @@ export async function checkForAppUpdate(
       },
     });
     if (!res.ok) {
+      if (!currentState.initialCheckDone) {
+        emitState({ initialCheckDone: true });
+      }
       return {
         hasUpdate: currentState.updateAvailable,
         remoteVersion: currentState.remoteVersion,
@@ -104,16 +148,12 @@ export async function checkForAppUpdate(
       typeof data?.releaseDate === 'string' ? data.releaseDate.trim() : null;
 
     if (serverVersion && serverVersion !== APP_VERSION) {
-      const versionChangedFromPreviouslyKnown =
-        currentState.remoteVersion !== serverVersion;
-
       emitState({
         updateAvailable: true,
+        initialCheckDone: true,
         remoteVersion: serverVersion,
         remoteReleaseDate: serverReleaseDate || APP_RELEASE_DATE,
-        dismissedBanner: versionChangedFromPreviouslyKnown
-          ? false
-          : currentState.dismissedBanner,
+        dismissedBanner: false,
         lastCheckedAt: Date.now(),
         source: 'version',
       });
@@ -131,6 +171,8 @@ export async function checkForAppUpdate(
         if (swRegistration.waiting) {
           emitState({
             updateAvailable: true,
+            initialCheckDone: true,
+            dismissedBanner: false,
             lastCheckedAt: Date.now(),
             source: currentState.source || 'sw',
           });
@@ -144,12 +186,18 @@ export async function checkForAppUpdate(
       }
     }
 
-    emitState({ lastCheckedAt: Date.now() });
+    emitState({
+      initialCheckDone: true,
+      lastCheckedAt: Date.now(),
+    });
     return {
       hasUpdate: currentState.updateAvailable,
       remoteVersion: currentState.remoteVersion,
     };
   } catch {
+    if (!currentState.initialCheckDone) {
+      emitState({ initialCheckDone: true });
+    }
     return {
       hasUpdate: currentState.updateAvailable,
       remoteVersion: currentState.remoteVersion,
@@ -165,7 +213,7 @@ export async function applyAppUpdate(): Promise<void> {
   if (currentState.isUpdating) return;
   emitState({ isUpdating: true });
 
-  // Give any pending local state a brief moment before reloading
+  // Clear all Cache Storage entries so old bundles are never served
   try {
     if (typeof caches !== 'undefined') {
       const keys = await caches.keys();
@@ -175,6 +223,7 @@ export async function applyAppUpdate(): Promise<void> {
     // ignore cache storage cleanup failure
   }
 
+  // Activate waiting SW or unregister stale SW registrations
   try {
     if (swRegistration?.waiting) {
       swRegistration.waiting.postMessage({ type: 'SKIP_WAITING' });
@@ -182,25 +231,43 @@ export async function applyAppUpdate(): Promise<void> {
     if (swUpdateFn) {
       await Promise.race([
         swUpdateFn(true),
-        new Promise((resolve) => window.setTimeout(resolve, 1000)),
+        new Promise((resolve) => window.setTimeout(resolve, 900)),
       ]);
     }
     if ('serviceWorker' in navigator) {
       const regs = await navigator.serviceWorker.getRegistrations();
-      await Promise.all(
-        regs.map((r) => (r.waiting ? r.unregister().catch(() => false) : Promise.resolve(false)))
-      );
+      await Promise.all(regs.map((r) => r.unregister().catch(() => false)));
     }
   } catch {
-    // ignore SW skipWaiting failure and perform hard reload
+    // ignore SW cleanup failure and perform hard cache-busted reload
   }
 
-  window.location.reload();
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.set('_upd', String(Date.now()));
+    window.location.replace(url.toString());
+  } catch {
+    window.location.reload();
+  }
+}
+
+function cleanCacheBustQueryParam(): void {
+  try {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('_upd')) {
+      url.searchParams.delete('_upd');
+      window.history.replaceState({}, '', url.toString());
+    }
+  } catch {
+    // ignore URL cleanup errors
+  }
 }
 
 function ensureAutoUpdateCheckerStarted(): void {
   if (initialized || typeof window === 'undefined') return;
   initialized = true;
+
+  cleanCacheBustQueryParam();
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -212,13 +279,20 @@ function ensureAutoUpdateCheckerStarted(): void {
     });
   }
 
+  // Immediate blocking check on startup (0ms delay) so outdated tabs cannot start working
+  void checkForAppUpdate(false);
+
+  // Safety fallback if the user is offline so initialCheckDone never hangs forever
   window.setTimeout(() => {
-    void checkForAppUpdate(false);
+    if (!currentState.initialCheckDone) {
+      emitState({ initialCheckDone: true });
+    }
   }, 2500);
 
+  // Automatic periodic check every 30s while the app is open
   window.setInterval(() => {
     void checkForAppUpdate(false);
-  }, 45_000);
+  }, 30_000);
 
   window.addEventListener('focus', () => {
     void checkForAppUpdate(false);

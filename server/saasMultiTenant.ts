@@ -26,7 +26,6 @@ import {
   LAEMA_MASTER_PASS_REV,
   SCHEDULING_DEFAULT_NICHES,
   WHATSAPP_ORDERS_DEFAULT_NICHES,
-  resolveCompanyAutoClosePolicy,
   resolveCompanyFeatures,
 } from '../src/types/crm.ts';
 import {
@@ -988,11 +987,12 @@ export async function saveCompanyWorkspaceRecord(
         /(\d{2})\/(\d{2})\/(\d{4})(?:\D+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/
       );
       if (brMatch) {
+        // Brazil (America/Sao_Paulo) is UTC-3: add 3 hours to convert local wall-clock to UTC epoch
         const parsedUtc = Date.UTC(
           Number(brMatch[3]),
           Number(brMatch[2]) - 1,
           Number(brMatch[1]),
-          brMatch[4] ? Number(brMatch[4]) : 0,
+          (brMatch[4] ? Number(brMatch[4]) : 0) + 3,
           brMatch[5] ? Number(brMatch[5]) : 0,
           brMatch[6] ? Number(brMatch[6]) : 0,
           0
@@ -1113,17 +1113,28 @@ export async function saveCompanyWorkspaceRecord(
       return latest;
     };
 
-    const isLatestClosed = (msgs: Record<string, unknown>[]): boolean => {
+    const isLatestClosed = (msgs: Record<string, unknown>[], latestCloseTs = 0): boolean => {
       for (let i = msgs.length - 1; i >= 0; i -= 1) {
         const m = msgs[i];
         if (!m || typeof m !== 'object') continue;
         if (isServerClosingMsg(m)) return true;
         if (isServerReopenOrClaimMsg(m)) return false;
-        if (m.sender === 'client') return false;
+        if (m.sender === 'client') {
+          const ts = extractMsgTs(m);
+          if (latestCloseTs > 0 && ts > 0 && ts <= latestCloseTs + 15_000) {
+            continue;
+          }
+          return false;
+        }
         if (m.sender === 'agent') {
           const mid = typeof m.id === 'string' ? m.id.toLowerCase() : '';
           const normTxt = normalizeServerMsgText(m.text);
           const normSender = normalizeServerMsgText(m.senderName);
+          const ts = extractMsgTs(m);
+          // Ignore WhatsApp fromMe echoes (e.g. customized closing notices) near or before close time
+          if (latestCloseTs > 0 && mid.startsWith('wa-in-') && ts > 0 && ts <= latestCloseTs + 90_000) {
+            continue;
+          }
           const isAuto =
             mid.startsWith('wa-ai-') ||
             mid.startsWith('wa-auto-') ||
@@ -1162,7 +1173,7 @@ export async function saveCompanyWorkspaceRecord(
         continue;
       }
 
-      // Union messages by id
+      // Union messages by id, preserving deletions (tombstones) and latest edits
       const existingMsgs = Array.isArray(ec.messages)
         ? (ec.messages as Record<string, unknown>[])
         : [];
@@ -1176,14 +1187,37 @@ export async function saveCompanyWorkspaceRecord(
         const idx = msgIdxById.get(m.id);
         if (idx !== undefined) {
           const prev = mergedMsgs[idx];
-          mergedMsgs[idx] = {
-            ...prev,
-            ...m,
-            mediaUrl: prev.mediaUrl || m.mediaUrl,
-            fileName: prev.fileName || m.fileName,
-            audioTranscription: m.audioTranscription || prev.audioTranscription,
-            audioTranscribedAt: m.audioTranscribedAt || prev.audioTranscribedAt,
-          };
+          const isDeleted = Boolean(prev.deleted || m.deleted);
+          const prevEditedAt = typeof prev.editedAt === 'number' ? prev.editedAt : 0;
+          const nextEditedAt = typeof m.editedAt === 'number' ? m.editedAt : 0;
+          const usePrevEdit =
+            Boolean(prev.edited) &&
+            (!m.edited || prevEditedAt > nextEditedAt);
+          mergedMsgs[idx] = isDeleted
+            ? {
+                ...prev,
+                ...m,
+                deleted: true,
+                deletedAt: Math.max(
+                  typeof prev.deletedAt === 'number' ? prev.deletedAt : 0,
+                  typeof m.deletedAt === 'number' ? m.deletedAt : 0
+                ) || Date.now(),
+                text: 'Mensagem apagada',
+                mediaUrl: undefined,
+                fileName: undefined,
+              }
+            : {
+                ...prev,
+                ...m,
+                text: usePrevEdit ? prev.text : m.text ?? prev.text,
+                edited: Boolean(prev.edited || m.edited) || undefined,
+                editedAt: Math.max(prevEditedAt, nextEditedAt) || undefined,
+                waMessageId: m.waMessageId || prev.waMessageId,
+                mediaUrl: prev.mediaUrl || m.mediaUrl,
+                fileName: prev.fileName || m.fileName,
+                audioTranscription: m.audioTranscription || prev.audioTranscription,
+                audioTranscribedAt: m.audioTranscribedAt || prev.audioTranscribedAt,
+              };
           continue;
         }
         msgIdxById.set(m.id, mergedMsgs.length);
@@ -1209,7 +1243,6 @@ export async function saveCompanyWorkspaceRecord(
         const icReleaseTs = getReleaseTs(ic);
 
         if (ecClaimed && !icClaimed) {
-          // Only allow incoming unclaimed payload to clear an active server claim if incoming explicitly released/closed it AFTER it was claimed
           if (icReleaseTs > ecClaimTs && icReleaseTs > 0) {
             baseConv = ic;
           } else {
@@ -1228,26 +1261,43 @@ export async function saveCompanyWorkspaceRecord(
         }
       }
 
+      const latestClosingMsgTs = trimmedMsgs.reduce(
+        (acc, m) => (isServerClosingMsg(m) ? Math.max(acc, extractMsgTs(m)) : acc),
+        0
+      );
       const maxClosedAtMs = Math.max(
         typeof ic.closedAtMs === 'number' ? ic.closedAtMs : 0,
-        typeof ec.closedAtMs === 'number' ? ec.closedAtMs : 0
+        typeof ec.closedAtMs === 'number' ? ec.closedAtMs : 0,
+        latestClosingMsgTs
       );
       const hasClientOrReopenAfterClose =
         maxClosedAtMs > 0 &&
         trimmedMsgs.some((m) => {
           const ts = extractMsgTs(m);
-          if (ts <= maxClosedAtMs + 2000) return false;
-          return m.sender === 'client' || isServerReopenOrClaimMsg(m);
+          if (ts <= 0) return false;
+          if (isServerReopenOrClaimMsg(m)) {
+            return ts > maxClosedAtMs + 1000;
+          }
+          if (m.sender === 'client') {
+            return ts > maxClosedAtMs + 15_000;
+          }
+          return false;
         });
+      const eitherFinalized = ic.status === 'finalizada' || ec.status === 'finalizada';
       const closedNow =
-        isLatestClosed(trimmedMsgs) ||
-        ((ic.status === 'finalizada' || ec.status === 'finalizada') &&
-          maxClosedAtMs > 0 &&
-          !hasClientOrReopenAfterClose);
+        isLatestClosed(trimmedMsgs, maxClosedAtMs) ||
+        (eitherFinalized && !hasClientOrReopenAfterClose);
       const closedSrc =
-        ic.status === 'finalizada' ? ic : ec.status === 'finalizada' ? ec : baseConv;
+        ic.status === 'finalizada' &&
+        (Number(ic.closedAtMs) || 0) >= (Number(ec.closedAtMs) || 0)
+          ? ic
+          : ec.status === 'finalizada'
+          ? ec
+          : ic.status === 'finalizada'
+          ? ic
+          : baseConv;
       const mergedClosedAt = closedSrc.closedAt || lastMsg?.timestamp || baseConv.closedAt;
-      const mergedClosedBy = closedSrc.closedBy || 'Sistema (Automático)';
+      const mergedClosedBy = closedSrc.closedBy || closedSrc.lastClosedBy || 'Atendente';
 
       convById.set(
         ic.id,
@@ -1260,10 +1310,11 @@ export async function saveCompanyWorkspaceRecord(
               unanswered: false,
               unreadCount: 0,
               claimedByAssignee: false,
+              claimedAt: undefined,
               aiTriageStatus: undefined,
               aiTriageTurns: 0,
               closedAt: mergedClosedAt,
-              closedAtMs: maxClosedAtMs || closedSrc.closedAtMs || undefined,
+              closedAtMs: maxClosedAtMs || closedSrc.closedAtMs || Date.now(),
               closedBy: mergedClosedBy,
               lastClosedAt:
                 mergedClosedAt ||
@@ -1277,7 +1328,7 @@ export async function saveCompanyWorkspaceRecord(
                 ec.lastClosedBy,
               reopenedAt: undefined,
               reopenedBy: undefined,
-              closingReason: closedSrc.closingReason || 'Encerrado automaticamente',
+              closingReason: closedSrc.closingReason || 'Atendimento concluído',
               closingNote: closedSrc.closingNote,
               messages: trimmedMsgs,
               lastMessage:
@@ -1373,7 +1424,10 @@ export async function saveCompanyWorkspaceRecord(
         const cvMsgs = Array.isArray(cv.messages) ? (cv.messages as Record<string, unknown>[]) : [];
         const hasNewerClientOrReopen = cvMsgs.some((m) => {
           const ts = extractMsgTs(m);
-          return ts > match.closedAtMs + 2000 && (m.sender === 'client' || isServerReopenOrClaimMsg(m));
+          if (ts <= 0) return false;
+          if (isServerReopenOrClaimMsg(m)) return ts > match.closedAtMs + 1000;
+          if (m.sender === 'client') return ts > match.closedAtMs + 15_000;
+          return false;
         });
         if (hasNewerClientOrReopen) continue;
         const maxMsgTs = cvMsgs.reduce((acc, m) => Math.max(acc, extractMsgTs(m)), 0);
@@ -3324,20 +3378,8 @@ export function registerSaasRoutes(
             continue;
           }
 
-          let effectiveWorkspace = (wsRec.workspace || seedWs) as Record<string, unknown>;
-          let effectiveUpdatedAt = wsRec.updatedAt;
-          const loginSwept = sweepEndOfDayAutoCloseForWorkspace(effectiveWorkspace);
-          if (loginSwept.changed && loginSwept.workspace) {
-            effectiveWorkspace = loginSwept.workspace;
-            const savedLoginSweep = await saveCompanyWorkspaceRecord(
-              compSummary.id,
-              authBaseDir,
-              dataBaseDir,
-              { workspace: effectiveWorkspace }
-            );
-            effectiveUpdatedAt = savedLoginSweep.updatedAt;
-          }
-          markEndOfDaySweptToday(compSummary.id);
+          const effectiveWorkspace = (wsRec.workspace || seedWs) as Record<string, unknown>;
+          const effectiveUpdatedAt = wsRec.updatedAt;
           const effectiveConfig = (wsRec.config || seedWs) as Record<string, unknown>;
           const saasAdminToken = isSuperAdmin
             ? issueSuperAdminToken(matchedUser.id, matchedUser.email)
@@ -3715,20 +3757,8 @@ export function registerSaasRoutes(
           dataBaseDir
         );
         const targetSeed = getSeedWorkspaceForCompanySummary(targetSummary);
-        let effectiveWorkspace = (targetWsRec.workspace || targetSeed) as Record<string, unknown>;
-        let effectiveUpdatedAt = targetWsRec.updatedAt;
-        const switchSwept = sweepEndOfDayAutoCloseForWorkspace(effectiveWorkspace);
-        if (switchSwept.changed && switchSwept.workspace) {
-          effectiveWorkspace = switchSwept.workspace;
-          const savedSwitchSweep = await saveCompanyWorkspaceRecord(
-            targetCompanyId,
-            authBaseDir,
-            dataBaseDir,
-            { workspace: effectiveWorkspace }
-          );
-          effectiveUpdatedAt = savedSwitchSweep.updatedAt;
-        }
-        markEndOfDaySweptToday(targetCompanyId);
+        const effectiveWorkspace = (targetWsRec.workspace || targetSeed) as Record<string, unknown>;
+        const effectiveUpdatedAt = targetWsRec.updatedAt;
         const effectiveConfig = (targetWsRec.config || targetSeed) as Record<string, unknown>;
 
         res.json({

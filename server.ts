@@ -69,17 +69,12 @@ import {
   getSeedWorkspaceForCompanySummary,
   loadCompanyWorkspaceRecord,
   loadSaasRegistry,
-  markEndOfDaySweptToday,
-  needsEndOfDaySweepToday,
   registerSaasRoutes,
   sanitizeCompanyId,
   sanitizeConnectionId,
   sanitizeWorkspacePayloadCompanyLinks,
   saveCompanyWorkspaceRecord,
   saveSaasRegistry,
-  sweepEndOfDayAutoCloseForAllCompanies,
-  sweepEndOfDayAutoCloseForCompany,
-  sweepEndOfDayAutoCloseForWorkspace,
 } from './server/saasMultiTenant.ts';
 import {
   LAEMA_PRIMARY_COMPANY,
@@ -828,12 +823,17 @@ function checkAntiBanGate(
     if (now - ts > 30 * 60 * 1000) recentOutboundRecipients.delete(k);
   }
 
+  // Manual 1-on-1 human replies & forwards in the Inbox must NEVER be blocked by the Anti-Ban bulk limiter.
+  // Only automated/bulk dispatches (isBulkOrAutomated === true) are throttled by the Anti-Ban gate.
+  if (!isBulkOrAutomated) {
+    return { allowed: true, isProactive: false };
+  }
+
   const clientMessagedRecently = isRecentInteractiveClient(targetJid);
-  // A send is treated as proactive/bulk if it is an automated follow-up, OR the client hasn't messaged in the last 6h, OR >5 distinct recipients were contacted in 30m
   const isProactive =
-    isBulkOrAutomated ||
-    !clientMessagedRecently ||
-    (recentOutboundRecipients.size >= 5 && !recentOutboundRecipients.has(targetJid));
+    isBulkOrAutomated &&
+    (!clientMessagedRecently ||
+      (recentOutboundRecipients.size >= 5 && !recentOutboundRecipients.has(targetJid)));
 
   if (!isProactive) {
     return { allowed: true, isProactive: false };
@@ -4415,8 +4415,8 @@ async function bootstrap(): Promise<void> {
     }
     const storageEngine = isPostgresReady() ? 'postgres' : 'disk';
 
-    // Fast path: if client already has the latest version in memory AND today's end-of-day sweep already ran, skip DB SELECT & JSON serialization
-    if (sinceParam > 0 && !needsEndOfDaySweepToday(companyId)) {
+    // Fast path: if client already has the latest version in memory, skip DB SELECT & JSON serialization
+    if (sinceParam > 0) {
       const cachedTs = getCachedWorkspaceTimestamps(companyId);
       if (
         cachedTs &&
@@ -4429,6 +4429,8 @@ async function bootstrap(): Promise<void> {
           updatedAt: cachedTs.updatedAt,
           configUpdatedAt: cachedTs.configUpdatedAt,
           storageEngine,
+          appVersion: APP_VERSION,
+          appReleaseDate: APP_RELEASE_DATE,
         });
         return;
       }
@@ -4440,7 +4442,7 @@ async function bootstrap(): Promise<void> {
       const rec = await loadCompanyWorkspaceRecord(companyId, BASE_AUTH_DIR, DATA_DIR);
       let ws = rec.workspace;
       let cfg = rec.config;
-      let effectiveUpdatedAt = rec.updatedAt;
+      const effectiveUpdatedAt = rec.updatedAt;
       if (!ws && !cfg) {
         const registry = await loadSaasRegistry(DATA_DIR);
         const foundSummary = registry.find((c) => c.id === companyId);
@@ -4453,23 +4455,6 @@ async function bootstrap(): Promise<void> {
           cfg = seedWs;
         }
       }
-      if (ws) {
-        const swept = sweepEndOfDayAutoCloseForWorkspace(ws);
-        if (swept.changed && swept.workspace) {
-          ws = swept.workspace;
-          const savedSweep = await saveCompanyWorkspaceRecord(
-            companyId,
-            BASE_AUTH_DIR,
-            DATA_DIR,
-            { workspace: ws }
-          );
-          effectiveUpdatedAt = savedSweep.updatedAt;
-          console.log(
-            `[AutoClose Fim do Dia] GET /api/workspace fechou ${swept.closedCount} conversa(s) de dias anteriores em "${String(ws.name || companyId)}".`
-          );
-        }
-        markEndOfDaySweptToday(companyId);
-      }
       res.json({
         companyId,
         workspace: ws,
@@ -4478,6 +4463,8 @@ async function bootstrap(): Promise<void> {
         configUpdatedAt: rec.configUpdatedAt,
         storageEngine,
         diagnostics: pgDiag,
+        appVersion: APP_VERSION,
+        appReleaseDate: APP_RELEASE_DATE,
       });
     } catch {
       res.json({
@@ -4488,6 +4475,8 @@ async function bootstrap(): Promise<void> {
         configUpdatedAt: 0,
         storageEngine,
         diagnostics: pgDiag,
+        appVersion: APP_VERSION,
+        appReleaseDate: APP_RELEASE_DATE,
       });
     }
   });
@@ -4544,29 +4533,13 @@ async function bootstrap(): Promise<void> {
 
   app.post('/api/workspace/close-previous-days', async (req: Request, res: Response) => {
     const companyId = extractCompanyIdFromReq(req);
-    if (hasPostgresConfig() && !isPostgresReady()) {
-      await initPostgresStore();
-    }
-    try {
-      const result = await sweepEndOfDayAutoCloseForCompany(
-        companyId,
-        BASE_AUTH_DIR,
-        DATA_DIR,
-        { forceEvenIfStandard: true }
-      );
-      res.json({
-        ok: true,
-        companyId,
-        closedCount: result.closedCount,
-        updatedAt: result.updatedAt,
-      });
-    } catch (err) {
-      console.error('[AutoClose Fim do Dia] Erro no fechamento manual de dias anteriores:', err);
-      res.status(500).json({
-        ok: false,
-        error: 'Falha ao encerrar conversas de dias anteriores no servidor.',
-      });
-    }
+    // Automatic end-of-day closing is permanently disabled; conversations only close manually.
+    res.json({
+      ok: true,
+      companyId,
+      closedCount: 0,
+      updatedAt: 0,
+    });
   });
 
   app.post('/api/workspace/finalize-conversation', async (req: Request, res: Response) => {
@@ -4916,6 +4889,8 @@ async function bootstrap(): Promise<void> {
       lines,
       incomingByLine,
       workspace: wsTs || { updatedAt: 0, configUpdatedAt: 0 },
+      appVersion: APP_VERSION,
+      appReleaseDate: APP_RELEASE_DATE,
     });
   });
 
@@ -5573,7 +5548,7 @@ async function bootstrap(): Promise<void> {
     '/api/whatsapp/send',
     requireSameOriginClient,
     async (req: Request, res: Response) => {
-      const tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
+      let tenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
       const body = req.body as
         | {
             phone?: unknown;
@@ -5738,10 +5713,31 @@ async function bootstrap(): Promise<void> {
         return;
       }
 
+      if (
+        (!tenant.sock || tenant.state.status !== 'connected') &&
+        tenant.state.status === 'connecting'
+      ) {
+        // Wait briefly for an in-progress Baileys reconnect to finish instead of failing immediately
+        for (let attempt = 0; attempt < 14; attempt += 1) {
+          await new Promise((r) => setTimeout(r, 250));
+          if (tenant.sock && (tenant.state.status as string) === 'connected') break;
+        }
+      }
+      if (!tenant.sock || tenant.state.status !== 'connected') {
+        // If conversation referenced an old/disconnected extra line, fall back to company's default connected line
+        const reqCompanyId = extractCompanyIdFromReq(req);
+        const reqConnId = extractConnectionIdFromReq(req);
+        if (reqConnId !== 'default') {
+          const defaultTenant = await getOrInitWaTenant(buildWhatsAppSessionKey(reqCompanyId, 'default'));
+          if (defaultTenant.sock && defaultTenant.state.status === 'connected') {
+            tenant = defaultTenant;
+          }
+        }
+      }
       if (!tenant.sock || tenant.state.status !== 'connected') {
         res
           .status(409)
-          .json({ error: 'WhatsApp não está conectado no momento.' });
+          .json({ error: 'WhatsApp não está conectado no momento. Verifique a conexão na aba WhatsApp.' });
         return;
       }
 
@@ -6017,6 +6013,145 @@ async function bootstrap(): Promise<void> {
             err instanceof Error
               ? err.message
               : 'Erro ao enviar mensagem via WhatsApp.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/whatsapp/edit-message',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      try {
+        let activeTenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
+        if (!activeTenant.sock || activeTenant.state.status !== 'connected') {
+          const reqCompanyId = extractCompanyIdFromReq(req);
+          const reqConnId = extractConnectionIdFromReq(req);
+          if (reqConnId !== 'default') {
+            const defaultTenant = await getOrInitWaTenant(buildWhatsAppSessionKey(reqCompanyId, 'default'));
+            if (defaultTenant.sock && defaultTenant.state.status === 'connected') {
+              activeTenant = defaultTenant;
+            }
+          }
+        }
+        const body = (req.body || {}) as {
+          phone?: unknown;
+          jid?: unknown;
+          waMessageId?: unknown;
+          text?: unknown;
+        };
+        const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
+        const rawJid = typeof body.jid === 'string' ? body.jid.trim() : '';
+        const waMessageId =
+          typeof body.waMessageId === 'string'
+            ? body.waMessageId.trim().replace(/^wa-in-/, '')
+            : '';
+        const newText = typeof body.text === 'string' ? body.text.trim() : '';
+
+        if (!waMessageId || !newText) {
+          res.status(400).json({ ok: false, error: 'ID da mensagem e novo texto são obrigatórios.' });
+          return;
+        }
+        if (!activeTenant.sock || activeTenant.state.status !== 'connected') {
+          res.status(409).json({ ok: false, error: 'WhatsApp não está conectado no momento.' });
+          return;
+        }
+        const resolvedTarget = await activeTenant.resolveSendTargetJid(
+          activeTenant.sock,
+          rawPhone,
+          rawJid
+        );
+        if (!resolvedTarget) {
+          res.status(404).json({ ok: false, error: 'Destinatário não encontrado no WhatsApp.' });
+          return;
+        }
+        const rawOriginal = activeTenant.getRawMessageById(waMessageId);
+        const msgKey = rawOriginal?.key || {
+          remoteJid: resolvedTarget.jid,
+          id: waMessageId,
+          fromMe: true,
+        };
+        await activeTenant.sock.sendMessage(resolvedTarget.jid, {
+          text: newText,
+          edit: msgKey,
+        });
+        res.json({ ok: true, waMessageId });
+      } catch (err) {
+        console.warn('[Baileys] Edit message warning:', err instanceof Error ? err.message : err);
+        res.status(502).json({
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Não foi possível editar a mensagem no WhatsApp.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/whatsapp/delete-message',
+    requireSameOriginClient,
+    async (req: Request, res: Response) => {
+      try {
+        let activeTenant = await getOrInitWaTenant(extractWhatsAppSessionKeyFromReq(req));
+        if (!activeTenant.sock || activeTenant.state.status !== 'connected') {
+          const reqCompanyId = extractCompanyIdFromReq(req);
+          const reqConnId = extractConnectionIdFromReq(req);
+          if (reqConnId !== 'default') {
+            const defaultTenant = await getOrInitWaTenant(buildWhatsAppSessionKey(reqCompanyId, 'default'));
+            if (defaultTenant.sock && defaultTenant.state.status === 'connected') {
+              activeTenant = defaultTenant;
+            }
+          }
+        }
+        const body = (req.body || {}) as {
+          phone?: unknown;
+          jid?: unknown;
+          waMessageId?: unknown;
+        };
+        const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
+        const rawJid = typeof body.jid === 'string' ? body.jid.trim() : '';
+        const waMessageId =
+          typeof body.waMessageId === 'string'
+            ? body.waMessageId.trim().replace(/^wa-in-/, '')
+            : '';
+
+        if (!waMessageId) {
+          res.status(400).json({ ok: false, error: 'ID da mensagem é obrigatório.' });
+          return;
+        }
+        if (!activeTenant.sock || activeTenant.state.status !== 'connected') {
+          res.status(409).json({ ok: false, error: 'WhatsApp não está conectado no momento.' });
+          return;
+        }
+        const resolvedTarget = await activeTenant.resolveSendTargetJid(
+          activeTenant.sock,
+          rawPhone,
+          rawJid
+        );
+        if (!resolvedTarget) {
+          res.status(404).json({ ok: false, error: 'Destinatário não encontrado no WhatsApp.' });
+          return;
+        }
+        const rawOriginal = activeTenant.getRawMessageById(waMessageId);
+        const msgKey = rawOriginal?.key || {
+          remoteJid: resolvedTarget.jid,
+          id: waMessageId,
+          fromMe: true,
+        };
+        await activeTenant.sock.sendMessage(resolvedTarget.jid, {
+          delete: msgKey,
+        });
+        res.json({ ok: true, waMessageId });
+      } catch (err) {
+        console.warn('[Baileys] Delete message warning:', err instanceof Error ? err.message : err);
+        res.status(502).json({
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Não foi possível apagar a mensagem no WhatsApp.',
         });
       }
     }
@@ -6511,18 +6646,10 @@ async function bootstrap(): Promise<void> {
             void tenant.startBaileysSession(false);
           }
         }
-
-        // Run immediate end-of-day sweep on startup for fim_do_dia companies (e.g. LS Guarato Fiscal)
-        void sweepEndOfDayAutoCloseForAllCompanies(BASE_AUTH_DIR, DATA_DIR);
       } catch (err) {
         console.error('[Baileys Multi-Tenant] Startup auto-resume warning:', err);
       }
     })();
-
-    // Periodic server-side sweep every 5 minutes so fim_do_dia companies close at 00:00 even with zero browsers open
-    setInterval(() => {
-      void sweepEndOfDayAutoCloseForAllCompanies(BASE_AUTH_DIR, DATA_DIR);
-    }, 5 * 60 * 1000);
 
     // Automatic storage maintenance: purge all cached video files & old >30d media and reclaim DB space safely
     const runMediaStorageMaintenance = async () => {

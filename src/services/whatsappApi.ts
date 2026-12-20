@@ -191,6 +191,8 @@ export interface WhatsAppUnifiedPollResponse {
     updatedAt: number;
     configUpdatedAt: number;
   };
+  appVersion?: string;
+  appReleaseDate?: string;
 }
 
 export async function pollWhatsAppUnified(
@@ -220,6 +222,8 @@ export async function pollWhatsAppUnified(
     lines: data.lines || {},
     incomingByLine: data.incomingByLine || {},
     workspace: data.workspace || { updatedAt: 0, configUpdatedAt: 0 },
+    appVersion: typeof data.appVersion === 'string' ? data.appVersion : undefined,
+    appReleaseDate: typeof data.appReleaseDate === 'string' ? data.appReleaseDate : undefined,
   };
 }
 
@@ -356,46 +360,152 @@ export async function sendWhatsAppMessage(
   error?: string;
 }> {
   const connId = normalizeConnId(connectionId);
-  const res = await fetch(withCompanyQuery('/api/whatsapp/send', connId), {
-    method: 'POST',
-    headers: getHeaders(true, connId),
-    body: JSON.stringify({
-      phone,
-      text,
-      jid,
-      dedupeKey,
-      clientMsgId: media?.clientMsgId,
-      mediaUrl: media?.mediaUrl,
-      mediaType: media?.mediaType,
-      fileName: media?.fileName,
-      templateName: template?.templateName,
-      templateLang: template?.templateLang,
-      pix,
-      replyTo,
-      companyId: activeWhatsAppCompanyId,
-      connectionId: connId,
-    }),
+  const payload = JSON.stringify({
+    phone,
+    text,
+    jid,
+    dedupeKey,
+    clientMsgId: media?.clientMsgId,
+    mediaUrl: media?.mediaUrl,
+    mediaType: media?.mediaType,
+    fileName: media?.fileName,
+    templateName: template?.templateName,
+    templateLang: template?.templateLang,
+    pix,
+    replyTo,
+    companyId: activeWhatsAppCompanyId,
+    connectionId: connId,
   });
-  const data = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
+
+  const attemptSend = async (): Promise<{
+    ok: boolean;
+    status: number;
     jid?: string;
     phone?: string;
     messageId?: string;
     provider?: WaProviderType;
     pixModeUsed?: string;
     error?: string;
+  }> => {
+    try {
+      const res = await fetch(withCompanyQuery('/api/whatsapp/send', connId), {
+        method: 'POST',
+        headers: getHeaders(true, connId),
+        body: payload,
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        jid?: string;
+        phone?: string;
+        messageId?: string;
+        provider?: WaProviderType;
+        pixModeUsed?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          error: data.error || 'Erro ao enviar mensagem.',
+        };
+      }
+      return {
+        ok: true,
+        status: res.status,
+        jid: data.jid,
+        phone: data.phone,
+        messageId: data.messageId,
+        provider: data.provider,
+        pixModeUsed: data.pixModeUsed,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        error:
+          err instanceof Error
+            ? `Falha de rede ao enviar: ${err.message}`
+            : 'Falha de conexão com o servidor ao enviar mensagem.',
+      };
+    }
   };
-  if (!res.ok) {
-    return { ok: false, error: data.error || 'Erro ao enviar mensagem.' };
+
+  let result = await attemptSend();
+  // Retry once on transient network or 502/503/504 errors
+  if (!result.ok && (result.status === 0 || result.status >= 502)) {
+    await new Promise((r) => setTimeout(r, 800));
+    result = await attemptSend();
   }
+
   return {
-    ok: true,
-    jid: data.jid,
-    phone: data.phone,
-    messageId: data.messageId,
-    provider: data.provider,
-    pixModeUsed: data.pixModeUsed,
+    ok: result.ok,
+    jid: result.jid,
+    phone: result.phone,
+    messageId: result.messageId,
+    provider: result.provider,
+    pixModeUsed: result.pixModeUsed,
+    error: result.error,
   };
+}
+
+export async function editWhatsAppMessage(
+  phone: string,
+  waMessageId: string,
+  text: string,
+  jid?: string,
+  connectionId?: string
+): Promise<{ ok: boolean; error?: string }> {
+  const connId = normalizeConnId(connectionId);
+  try {
+    const res = await fetch(withCompanyQuery('/api/whatsapp/edit-message', connId), {
+      method: 'POST',
+      headers: getHeaders(true, connId),
+      body: JSON.stringify({
+        phone,
+        jid,
+        waMessageId,
+        text,
+        companyId: activeWhatsAppCompanyId,
+        connectionId: connId,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    if (!res.ok) {
+      return { ok: false, error: data.error || 'Não foi possível editar no WhatsApp.' };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'Falha de conexão ao editar mensagem.' };
+  }
+}
+
+export async function deleteWhatsAppMessage(
+  phone: string,
+  waMessageId: string,
+  jid?: string,
+  connectionId?: string
+): Promise<{ ok: boolean; error?: string }> {
+  const connId = normalizeConnId(connectionId);
+  try {
+    const res = await fetch(withCompanyQuery('/api/whatsapp/delete-message', connId), {
+      method: 'POST',
+      headers: getHeaders(true, connId),
+      body: JSON.stringify({
+        phone,
+        jid,
+        waMessageId,
+        companyId: activeWhatsAppCompanyId,
+        connectionId: connId,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    if (!res.ok) {
+      return { ok: false, error: data.error || 'Não foi possível apagar no WhatsApp.' };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'Falha de conexão ao apagar mensagem.' };
+  }
 }
 
 export async function getIncomingWhatsAppMessagesBatch(

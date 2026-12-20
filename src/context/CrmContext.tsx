@@ -63,7 +63,6 @@ import {
   getCompanyWhatsAppLines,
   isSectionAllowedForUser,
   isWhatsAppLineConnected,
-  resolveCompanyAutoClosePolicy,
   resolveCompanyFeatures,
 } from '../types/crm';
 import {
@@ -89,13 +88,10 @@ import {
   createBackgroundSafeInterval,
   ensureMessageTimestampWithDate,
   evaluateBusinessHours,
-  evaluateConversationAutoClose,
   formatCurrentTime,
   formatDateTimeNow,
   getBrowserNotificationPermission,
-  getConversationActivityDayKeyInTimezone,
   getConversationSortTimestampMs,
-  getDateKeyInTimezone,
   getLastClosingLifecycleTimestamp,
   interpolateTemplate,
   isAppMinimizedOrBackground,
@@ -117,6 +113,7 @@ import {
   unlockNotificationAudio,
   writeLocalNotificationPrefs,
 } from '../utils/crmHelpers';
+import { notifyServerAppVersion } from '../utils/appUpdate';
 import {
   cancelAutoFollowUp,
   clearAndResyncWhatsAppContacts,
@@ -169,6 +166,99 @@ function isLikelyRawPhoneOrLid(value: string): boolean {
   if (!trimmed) return true;
   const digits = trimmed.replace(/\D/g, '');
   return digits.length >= 8 && digits === trimmed.replace(/[\s+\-()]/g, '');
+}
+
+/**
+ * Returns a reliable epoch timestamp (ms) for a message ONLY when backed by real
+ * epoch data (`timestampMs`, a 13-digit epoch embedded in `id`, or an explicit DD/MM/YYYY date).
+ * Never resolves date-less "HH:MM" / "Agora" / "Hoje" strings to today's date, which previously
+ * caused old messages to appear in the future and falsely reopen manually closed conversations.
+ */
+function getReliableMessageEpochMs(m?: Partial<ChatMessage> | null): number {
+  if (!m) return 0;
+  if (typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000) {
+    return m.timestampMs;
+  }
+  const id = typeof m.id === 'string' ? m.id : '';
+  const ep = id.match(/(?:^|[^\d])(\d{13})(?:[^\d]|$)/);
+  if (ep) {
+    const parsed = Number(ep[1]);
+    if (parsed > 946_684_800_000 && parsed < 4_000_000_000_000) {
+      return parsed;
+    }
+  }
+  const rawTs = typeof m.timestamp === 'string' ? m.timestamp.trim() : '';
+  if (/\d{2}\/\d{2}\/\d{4}/.test(rawTs)) {
+    const parsed = parseMessageTimestampMs(rawTs, id);
+    if (parsed > 946_684_800_000) return parsed;
+  }
+  return 0;
+}
+
+function isClosingSystemMessage(m?: Partial<ChatMessage> | null): boolean {
+  if (!m) return false;
+  const id = typeof m.id === 'string' ? m.id : '';
+  const txt = typeof m.text === 'string' ? m.text : '';
+  if (
+    id.startsWith('sys-close-') ||
+    id.startsWith('msg-close-') ||
+    id.startsWith('sys-autoclose-') ||
+    id.startsWith('msg-autoclose-')
+  ) {
+    return true;
+  }
+  if (
+    m.sender === 'system' &&
+    (txt.startsWith('Atendimento finalizado') || txt.startsWith('Atendimento fechado'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function getEffectiveConvClosedAtMs(conv?: Partial<Conversation> | null): number {
+  if (!conv) return 0;
+  let best =
+    typeof conv.closedAtMs === 'number' && conv.closedAtMs > 946_684_800_000
+      ? conv.closedAtMs
+      : 0;
+  for (const m of conv.messages || []) {
+    if (isClosingSystemMessage(m)) {
+      const ts = getReliableMessageEpochMs(m);
+      if (ts > best) best = ts;
+    }
+  }
+  return best;
+}
+
+function mergeSingleMessagePair(prev: ChatMessage, incoming: ChatMessage): ChatMessage {
+  const isDeleted = Boolean(prev.deleted || incoming.deleted);
+  if (isDeleted) {
+    return {
+      ...prev,
+      ...incoming,
+      deleted: true,
+      deletedAt: Math.max(prev.deletedAt || 0, incoming.deletedAt || 0) || Date.now(),
+      text: 'Mensagem apagada',
+      mediaUrl: undefined,
+      fileName: undefined,
+    };
+  }
+  const prevEditedAt = prev.editedAt || 0;
+  const nextEditedAt = incoming.editedAt || 0;
+  const usePrevEdit = Boolean(prev.edited) && (!incoming.edited || prevEditedAt >= nextEditedAt);
+  return {
+    ...prev,
+    ...incoming,
+    text: usePrevEdit ? prev.text : incoming.text ?? prev.text,
+    edited: Boolean(prev.edited || incoming.edited) || undefined,
+    editedAt: Math.max(prevEditedAt, nextEditedAt) || undefined,
+    waMessageId: incoming.waMessageId || prev.waMessageId,
+    mediaUrl: prev.mediaUrl || incoming.mediaUrl,
+    fileName: prev.fileName || incoming.fileName,
+    audioTranscription: incoming.audioTranscription || prev.audioTranscription,
+    audioTranscribedAt: incoming.audioTranscribedAt || prev.audioTranscribedAt,
+  };
 }
 
 function mergeWhatsAppContactsIntoList(
@@ -1005,14 +1095,7 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
       if (!m || !m.id) continue;
       const existingIdx = indexById.get(m.id);
       if (existingIdx !== undefined) {
-        const prev = out[existingIdx];
-        if ((!prev.mediaUrl && m.mediaUrl) || (!prev.fileName && m.fileName)) {
-          out[existingIdx] = {
-            ...prev,
-            mediaUrl: prev.mediaUrl || m.mediaUrl,
-            fileName: prev.fileName || m.fileName,
-          };
-        }
+        out[existingIdx] = mergeSingleMessagePair(out[existingIdx], m);
         continue;
       }
       indexById.set(m.id, out.length);
@@ -1124,21 +1207,27 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
       const primary = preferNew ? conv : existing;
       const secondary = preferNew ? existing : conv;
 
-      const maxClosedAtMs = Math.max(existing.closedAtMs || 0, conv.closedAtMs || 0);
-      const closedByLifecycle = isConversationLatestLifecycleClosed(combinedMessages);
-      const hasNewClientMsgAfterClose =
+      const maxClosedAtMs = Math.max(
+        getEffectiveConvClosedAtMs(existing),
+        getEffectiveConvClosedAtMs(conv)
+      );
+      const hasNewClientOrReopenAfterClose =
         maxClosedAtMs > 0 &&
         combinedMessages.some((m) => {
-          if (!m || m.sender !== 'client') return false;
-          const ts =
-            typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
-              ? m.timestampMs
-              : 0;
-          return ts > maxClosedAtMs;
+          if (!m) return false;
+          const ts = getReliableMessageEpochMs(m);
+          if (ts <= 0) return false;
+          if (isReopenLifecycleMessage(m) || isClaimLifecycleMessage(m)) {
+            return ts > maxClosedAtMs + 1000;
+          }
+          if (m.sender === 'client') {
+            return ts > maxClosedAtMs + 15_000;
+          }
+          return false;
         });
       const shouldStayClosed =
         (existing.status === 'finalizada' || conv.status === 'finalizada') &&
-        !hasNewClientMsgAfterClose;
+        !hasNewClientOrReopenAfterClose;
       const closedSrc =
         conv.status === 'finalizada' &&
         (conv.closedAtMs || 0) >= (existing.closedAtMs || 0)
@@ -2949,30 +3038,41 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             baseConv = rc;
           }
         }
-        const maxClosedAtMs = Math.max(lc.closedAtMs || 0, rc.closedAtMs || 0);
+        const maxClosedAtMs = Math.max(
+          getEffectiveConvClosedAtMs(lc),
+          getEffectiveConvClosedAtMs(rc)
+        );
         const hasClientOrReopenAfterClose =
           maxClosedAtMs > 0 &&
           mergedMsgs.some((m) => {
             if (!m) return false;
-            const ts = getSafeMergeMsgTs(m);
-            if (ts <= maxClosedAtMs + 2000) return false;
-            return m.sender === 'client' || isReopenLifecycleMessage(m);
+            const ts = getReliableMessageEpochMs(m);
+            if (ts <= 0) return false;
+            if (isReopenLifecycleMessage(m) || isClaimLifecycleMessage(m)) {
+              return ts > maxClosedAtMs + 1000;
+            }
+            if (m.sender === 'client') {
+              return ts > maxClosedAtMs + 15_000;
+            }
+            return false;
           });
         const closedByLifecycle =
           isConversationLatestLifecycleClosed(mergedMsgs) ||
           ((lc.status === 'finalizada' || rc.status === 'finalizada') &&
-            maxClosedAtMs > 0 &&
             !hasClientOrReopenAfterClose);
         const closedSource =
-          lc.status === 'finalizada'
+          lc.status === 'finalizada' &&
+          (lc.closedAtMs || 0) >= (rc.closedAtMs || 0)
             ? lc
             : rc.status === 'finalizada'
             ? rc
+            : lc.status === 'finalizada'
+            ? lc
             : baseConv;
         const resolvedClosedAtVal =
           closedSource.closedAt || lastMsgObj?.timestamp || baseConv.closedAt;
         const resolvedClosedByVal =
-          closedSource.closedBy || 'Sistema (Automático)';
+          closedSource.closedBy || closedSource.lastClosedBy || 'Atendente';
         const resolvedConv: Conversation = closedByLifecycle
           ? {
               ...lc,
@@ -2981,10 +3081,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               unanswered: false,
               unreadCount: 0,
               claimedByAssignee: false,
+              claimedAt: undefined,
               aiTriageStatus: undefined,
               aiTriageTurns: 0,
               closedAt: resolvedClosedAtVal,
-              closedAtMs: maxClosedAtMs || closedSource.closedAtMs || undefined,
+              closedAtMs: maxClosedAtMs || closedSource.closedAtMs || Date.now(),
               closedBy: resolvedClosedByVal,
               lastClosedAt:
                 resolvedClosedAtVal ||
@@ -2999,7 +3100,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               reopenedAt: undefined,
               reopenedBy: undefined,
               closingReason:
-                closedSource.closingReason || 'Encerrado automaticamente',
+                closedSource.closingReason || 'Atendimento concluído',
               closingNote: closedSource.closingNote,
               messages: mergedMsgs,
               lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
@@ -3230,17 +3331,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               if (!m || !m.id) continue;
               const existingIdx = msgIndexById.get(m.id);
               if (existingIdx !== undefined) {
-                const prevMsg = mergedMsgs[existingIdx];
-                if (
-                  (!prevMsg.mediaUrl && m.mediaUrl) ||
-                  (!prevMsg.fileName && m.fileName)
-                ) {
-                  mergedMsgs[existingIdx] = {
-                    ...prevMsg,
-                    mediaUrl: prevMsg.mediaUrl || m.mediaUrl,
-                    fileName: prevMsg.fileName || m.fileName,
-                  };
-                }
+                mergedMsgs[existingIdx] = mergeSingleMessagePair(mergedMsgs[existingIdx], m);
                 continue;
               }
               msgIndexById.set(m.id, mergedMsgs.length);
@@ -3276,10 +3367,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   (m.sender === 'system' &&
                     (m.text || '').startsWith('Atendimento assumido por '))
                 ) {
-                  const ts =
-                    typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
-                      ? m.timestampMs
-                      : parseMessageTimestampMs(m.timestamp, m.id);
+                  const ts = getReliableMessageEpochMs(m);
                   if (ts > latest) latest = ts;
                   break;
                 }
@@ -3302,10 +3390,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       txt.startsWith('Transferido') ||
                       txt.includes('transferida')))
                 ) {
-                  const ts =
-                    typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
-                      ? m.timestampMs
-                      : parseMessageTimestampMs(m.timestamp, m.id);
+                  const ts = getReliableMessageEpochMs(m);
                   if (ts > latest) latest = ts;
                   break;
                 }
@@ -3316,8 +3401,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const rcTransfers = rc.transfersCount || 0;
             let baseConv: Conversation;
             let preservedLocalClaim = false;
-            if (lc.status === 'finalizada') {
+            if (lc.status === 'finalizada' && rc.status !== 'finalizada') {
               baseConv = lc;
+            } else if (rc.status === 'finalizada' && lc.status !== 'finalizada') {
+              baseConv = rc;
             } else if (rcTransfers > lcTransfers) {
               baseConv = rc;
             } else if (lcTransfers > rcTransfers) {
@@ -3344,9 +3431,6 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 } else {
                   baseConv = rc;
                 }
-              } else if (lc.status === 'aberta' && rc.status === 'finalizada') {
-                baseConv = lc;
-                preservedLocalClaim = true;
               } else {
                 baseConv = rc;
               }
@@ -3356,23 +3440,53 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               hasPendingLocalWorkspaceEditRef.current = true;
               immediatePushRequestedRef.current = true;
             }
-            const maxClosedAtMs = Math.max(lc.closedAtMs || 0, rc.closedAtMs || 0);
-            const hasNewClientMsgAfterClose =
+            const nowGuardMs = Date.now();
+            const ctForGuard = contactMap.get(rc.contactId) || contactMap.get(lc.contactId);
+            const guardPhoneKey = phoneMatchKey(ctForGuard?.phone || ctForGuard?.whatsappJid || rc.contactId || '');
+            const recentCloseRec =
+              recentlyFinalizedConvsRef.current.get(`id:${rc.id}`) ||
+              recentlyFinalizedConvsRef.current.get(`ct:${rc.contactId}`) ||
+              (guardPhoneKey ? recentlyFinalizedConvsRef.current.get(`ph:${guardPhoneKey}`) : undefined);
+            const isRecentlyClosedLocally = Boolean(
+              recentCloseRec && nowGuardMs - recentCloseRec.recordedAt < 180_000
+            );
+            const maxClosedAtMs = Math.max(
+              getEffectiveConvClosedAtMs(lc),
+              getEffectiveConvClosedAtMs(rc),
+              isRecentlyClosedLocally && recentCloseRec ? recentCloseRec.closedAtMs : 0
+            );
+            const hasNewClientOrReopenAfterClose =
               maxClosedAtMs > 0 &&
               mergedMsgs.some((m) => {
-                if (!m || m.sender !== 'client') return false;
-                const ts = getSafeRemoteMergeMsgTs(m);
-                return ts > maxClosedAtMs;
+                if (!m) return false;
+                const ts = getReliableMessageEpochMs(m);
+                if (ts <= 0) return false;
+                if (isReopenLifecycleMessage(m) || isClaimLifecycleMessage(m)) {
+                  return ts > maxClosedAtMs + 1000;
+                }
+                if (m.sender === 'client') {
+                  return ts > maxClosedAtMs + 15_000;
+                }
+                return false;
               });
             const isManuallyClosed =
-              (lc.status === 'finalizada' || rc.status === 'finalizada') &&
-              !hasNewClientMsgAfterClose;
+              (isRecentlyClosedLocally || lc.status === 'finalizada' || rc.status === 'finalizada') &&
+              !hasNewClientOrReopenAfterClose;
+
+            if (isManuallyClosed && rc.status !== 'finalizada') {
+              anyLocalOperationalPreserved = true;
+              hasPendingLocalWorkspaceEditRef.current = true;
+              immediatePushRequestedRef.current = true;
+            }
 
             const closedSource =
-              lc.status === 'finalizada'
+              lc.status === 'finalizada' &&
+              (lc.closedAtMs || 0) >= (rc.closedAtMs || 0)
                 ? lc
                 : rc.status === 'finalizada'
                 ? rc
+                : lc.status === 'finalizada'
+                ? lc
                 : baseConv;
             const resolvedClosedAtVal =
               closedSource.closedAt || lastMsgObj?.timestamp || baseConv.closedAt;
@@ -3389,10 +3503,11 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     unanswered: false,
                     unreadCount: 0,
                     claimedByAssignee: false,
+                    claimedAt: undefined,
                     aiTriageStatus: undefined,
                     aiTriageTurns: 0,
                     closedAt: resolvedClosedAtVal,
-                    closedAtMs: maxClosedAtMs || closedSource.closedAtMs || undefined,
+                    closedAtMs: maxClosedAtMs || closedSource.closedAtMs || Date.now(),
                     closedBy: resolvedClosedByVal,
                     lastClosedAt:
                       resolvedClosedAtVal ||
@@ -3438,6 +3553,89 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             );
           }
         }
+
+        // Propagate manual finalization across any duplicate conversations sharing the same contactId or phone
+        const closedMetaByKey = new Map<
+          string,
+          { closedAtMs: number; closedAt?: string; closedBy?: string; closingReason?: string; closingNote?: string }
+        >();
+        const nowPropMs = Date.now();
+        for (const [k, rec] of recentlyFinalizedConvsRef.current.entries()) {
+          if (nowPropMs - rec.recordedAt < 180_000) {
+            closedMetaByKey.set(k, {
+              closedAtMs: rec.closedAtMs,
+              closedAt: rec.closedAt,
+              closedBy: rec.closedBy,
+              closingReason: rec.closingReason,
+            });
+          } else {
+            recentlyFinalizedConvsRef.current.delete(k);
+          }
+        }
+        for (const cv of convMap.values()) {
+          if (cv.status !== 'finalizada') continue;
+          const cvClosedMs = getEffectiveConvClosedAtMs(cv);
+          if (cvClosedMs <= 0) continue;
+          const ct = contactMap.get(cv.contactId);
+          const pk = phoneMatchKey(ct?.phone || ct?.whatsappJid || cv.contactId || '');
+          const keys = [`id:${cv.id}`];
+          if (cv.contactId) keys.push(`ct:${cv.contactId}`);
+          if (pk) keys.push(`ph:${pk}`);
+          for (const k of keys) {
+            const existingMeta = closedMetaByKey.get(k);
+            if (!existingMeta || cvClosedMs > existingMeta.closedAtMs) {
+              closedMetaByKey.set(k, {
+                closedAtMs: cvClosedMs,
+                closedAt: cv.closedAt,
+                closedBy: cv.closedBy,
+                closingReason: cv.closingReason,
+                closingNote: cv.closingNote,
+              });
+            }
+          }
+        }
+        if (closedMetaByKey.size > 0) {
+          for (const [cidKey, cv] of convMap.entries()) {
+            if (cv.status === 'finalizada') continue;
+            const ct = contactMap.get(cv.contactId);
+            const pk = phoneMatchKey(ct?.phone || ct?.whatsappJid || cv.contactId || '');
+            const match =
+              closedMetaByKey.get(`id:${cv.id}`) ||
+              (cv.contactId ? closedMetaByKey.get(`ct:${cv.contactId}`) : undefined) ||
+              (pk ? closedMetaByKey.get(`ph:${pk}`) : undefined);
+            if (!match) continue;
+            const hasReopenOrNewClient = (cv.messages || []).some((m) => {
+              const ts = getReliableMessageEpochMs(m);
+              if (ts <= 0) return false;
+              if (isReopenLifecycleMessage(m) || isClaimLifecycleMessage(m)) {
+                return ts > match.closedAtMs + 1000;
+              }
+              if (m.sender === 'client') return ts > match.closedAtMs + 15_000;
+              return false;
+            });
+            if (hasReopenOrNewClient) continue;
+            convMap.set(cidKey, {
+              ...cv,
+              status: 'finalizada',
+              unanswered: false,
+              unreadCount: 0,
+              claimedByAssignee: false,
+              claimedAt: undefined,
+              aiTriageStatus: undefined,
+              aiTriageTurns: 0,
+              closedAt: match.closedAt || cv.closedAt,
+              closedAtMs: match.closedAtMs,
+              closedBy: match.closedBy || cv.closedBy || 'Atendente',
+              lastClosedAt: match.closedAt || cv.lastClosedAt,
+              lastClosedBy: match.closedBy || cv.lastClosedBy,
+              closingReason: match.closingReason || cv.closingReason || 'Encerrado manualmente',
+              closingNote: match.closingNote || cv.closingNote,
+              reopenedAt: undefined,
+              reopenedBy: undefined,
+            });
+          }
+        }
+
         finalConversations = Array.from(convMap.values()).sort((a, b) => {
           const ca = contactMap.get(a.contactId)?.createdAt;
           const cb = contactMap.get(b.contactId)?.createdAt;
@@ -3790,6 +3988,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (cancelled || !res || activeCompanyRef.current.id !== cid) {
             if (isInitial && !cancelled) attachFirestoreFallback();
             return;
+          }
+
+          if (res.appVersion) {
+            notifyServerAppVersion(res.appVersion, res.appReleaseDate);
           }
 
           if (res.notModified) {
@@ -4319,7 +4521,18 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const waBookingSessionsRef = useRef<Map<string, WhatsAppBookingSession>>(new Map());
   const waOrderSessionsRef = useRef<Map<string, WaOrderSession>>(new Map());
   const aiTriageInFlightRef = useRef<Set<string>>(new Set());
-  const autoCloseTriggeredRef = useRef<Set<string>>(new Set());
+  const recentlyFinalizedConvsRef = useRef<
+    Map<
+      string,
+      {
+        closedAtMs: number;
+        closedAt?: string;
+        closedBy?: string;
+        closingReason?: string;
+        recordedAt: number;
+      }
+    >
+  >(new Map());
   const activeCompanyRef = useRef<CompanyWorkspace>(activeCompany);
   const lastAutoSyncedContactsCountRef = useRef<number>(-1);
   const lastAutoSyncedContactsByLineRef = useRef<Map<string, number>>(new Map());
@@ -4336,7 +4549,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     waBookingSessionsRef.current.clear();
     waOrderSessionsRef.current.clear();
     aiTriageInFlightRef.current.clear();
-    autoCloseTriggeredRef.current.clear();
+    recentlyFinalizedConvsRef.current.clear();
     lastAutoSyncedContactsCountRef.current = -1;
     lastAutoSyncedContactsByLineRef.current.clear();
   }, [activeCompany.id]);
@@ -4498,19 +4711,23 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const convIdxById = new Map<string, number>();
     const convIdxByContactId = new Map<string, number>();
     const convIdxByPhoneKey = new Map<string, number>();
+    const convIdxByAnyPhoneKey = new Map<string, number>();
     const msgIdxMapByConvIdx = new Map<number, Map<string, number>>();
 
     for (let i = 0; i < nextConversations.length; i += 1) {
       const cv = nextConversations[i];
+      const ctIdx = contactIdxById.get(cv.contactId);
+      const ctPhone = ctIdx !== undefined ? nextContacts[ctIdx]?.phone : '';
+      const pk = phoneMatchKey(ctPhone || cv.contactId || '');
+      if (pk && !convIdxByAnyPhoneKey.has(pk)) {
+        convIdxByAnyPhoneKey.set(pk, i);
+      }
       const cvConnId = cv.connectionId || 'default';
       if (cvConnId !== targetConnId) continue;
       convIdxById.set(cv.id, i);
       if (cv.contactId && !convIdxByContactId.has(cv.contactId)) {
         convIdxByContactId.set(cv.contactId, i);
       }
-      const ctIdx = contactIdxById.get(cv.contactId);
-      const ctPhone = ctIdx !== undefined ? nextContacts[ctIdx]?.phone : '';
-      const pk = phoneMatchKey(ctPhone || cv.contactId || '');
       if (pk && !convIdxByPhoneKey.has(pk)) {
         convIdxByPhoneKey.set(pk, i);
       }
@@ -4634,6 +4851,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         convIdx = convIdxByContactId.get(resolvedContact.id);
       } else if (normalizedIncomingKey && convIdxByPhoneKey.has(normalizedIncomingKey)) {
         convIdx = convIdxByPhoneKey.get(normalizedIncomingKey);
+      } else if (normalizedIncomingKey && convIdxByAnyPhoneKey.has(normalizedIncomingKey)) {
+        convIdx = convIdxByAnyPhoneKey.get(normalizedIncomingKey);
       }
 
       const expectedMsgId = `wa-in-${msg.id}`;
@@ -4645,12 +4864,13 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (convIdx !== undefined) {
         const conv = nextConversations[convIdx];
-        if (
-          conv.status === 'finalizada' &&
-          conv.closedAtMs &&
-          msg.timestamp <= conv.closedAtMs + 2000
-        ) {
-          isLiveRealtimeMsg = false;
+        if (conv.status === 'finalizada') {
+          const effectiveCloseMs = getEffectiveConvClosedAtMs(conv);
+          if (effectiveCloseMs > 0 && msg.timestamp <= effectiveCloseMs + 15_000) {
+            isLiveRealtimeMsg = false;
+          } else if (effectiveCloseMs === 0 && msg.timestamp < Date.now() - 120_000) {
+            isLiveRealtimeMsg = false;
+          }
         }
       }
 
@@ -4938,6 +5158,9 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         const unifiedPoll = await pollWhatsAppUnified(lineIds, cursorsByLine);
+        if (unifiedPoll.appVersion) {
+          notifyServerAppVersion(unifiedPoll.appVersion, unifiedPoll.appReleaseDate);
+        }
         if (!active || activeCompanyRef.current.id !== targetCid) return;
 
         // Piggybacked workspace timestamp check: trigger immediate sync ONLY if server has newer data
@@ -6235,14 +6458,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [activeCompany.id, isAuthenticated]);
 
-  // Automatic conversation closing:
-  // - Standard policy ('padrao'):
-  //   1. Short inactivity closing (10 min or configured timeout) when a human attendant sent the last message.
-  //   2. Stale (>3 days) automatic closing for conversations that were never opened or answered (silent closure).
-  // - End-of-day policy ('fim_do_dia', default for LS GUARATO FISCAL):
-  //   Keeps every conversation open in TODAS throughout the current calendar day (never short-closes for inactivity)
-  //   and silently moves all open conversations from previous day(s) to FECHADAS once the current day ends.
-  useEffect(() => {}, []);
+  // Automatic conversation closing is permanently disabled.
+  // Conversations remain open indefinitely until finalized manually by an operator.
 
   // Poll Meta (Instagram Direct & Facebook Messenger) status and incoming messages per active company
   useEffect(() => {
@@ -7046,7 +7263,43 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       immediatePushRequestedRef.current = true;
     }
     isApplyingRemoteRef.current = false;
-    setActiveCompany((prev) => updater(prev));
+    setActiveCompany((prev) => {
+      const next = updater(prev);
+      const prevStatusById = new Map<string, string>();
+      for (const c of prev.conversations || []) {
+        prevStatusById.set(c.id, c.status);
+      }
+      const contactById = new Map<string, Contact>();
+      for (const ct of next.contacts || []) {
+        contactById.set(ct.id, ct);
+      }
+      const nowRec = Date.now();
+      for (const c of next.conversations || []) {
+        const oldStatus = prevStatusById.get(c.id);
+        const ct = contactById.get(c.contactId);
+        const pk = phoneMatchKey(ct?.phone || ct?.whatsappJid || c.contactId || '');
+        const keys = [`id:${c.id}`];
+        if (c.contactId) keys.push(`ct:${c.contactId}`);
+        if (pk) keys.push(`ph:${pk}`);
+        if (c.status === 'finalizada' && oldStatus !== 'finalizada') {
+          const rec = {
+            closedAtMs: getEffectiveConvClosedAtMs(c) || nowRec,
+            closedAt: c.closedAt,
+            closedBy: c.closedBy,
+            closingReason: c.closingReason,
+            recordedAt: nowRec,
+          };
+          for (const k of keys) {
+            recentlyFinalizedConvsRef.current.set(k, rec);
+          }
+        } else if (c.status !== 'finalizada' && oldStatus === 'finalizada') {
+          for (const k of keys) {
+            recentlyFinalizedConvsRef.current.delete(k);
+          }
+        }
+      }
+      return next;
+    });
   };
 
   const dispatchAttentionAlert = useCallback(
