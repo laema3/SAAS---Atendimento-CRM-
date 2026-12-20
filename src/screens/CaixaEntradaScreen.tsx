@@ -79,7 +79,9 @@ import {
   getLocalIsoDate,
   getTimeWithOffset,
   interpolateTemplate,
+  isClosingLifecycleMessage,
   isConversationVisibleToUser,
+  isReopenLifecycleMessage,
   maskPhoneForRole,
   parseDisplayTimestampSortKey,
   parseMessageTimestampMs,
@@ -207,12 +209,7 @@ function getConversationSlaAlert(
   }
 
   const allMsgs = Array.isArray(conv.messages) ? conv.messages : [];
-  if (allMsgs.length === 0) {
-    return { level: 'none', waitMinutes: 0 };
-  }
-
-  const msgs = sliceMessagesSinceLastClosure(allMsgs);
-  if (msgs.length === 0) {
+  if (allMsgs.length === 0 && !conv.reopenedAtMs && !conv.reopenedAt) {
     return { level: 'none', waitMinutes: 0 };
   }
 
@@ -220,6 +217,43 @@ function getConversationSlaAlert(
     typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
       ? m.timestampMs
       : parseMessageTimestampMs(m.timestamp, m.id, contactCreatedAt);
+
+  // Determine the exact reopen boundary timestamp so reopened conversations ALWAYS
+  // restart their waiting timer from ZERO at the moment of reopening (never pulling
+  // historical wait times from before the conversation was closed/reopened).
+  let reopenBoundaryMs = 0;
+  if (typeof conv.reopenedAtMs === 'number' && conv.reopenedAtMs > 946_684_800_000) {
+    reopenBoundaryMs = Math.max(reopenBoundaryMs, conv.reopenedAtMs);
+  }
+  if (conv.reopenedAt) {
+    const parsedReopen = parseMessageTimestampMs(
+      conv.reopenedAt,
+      undefined,
+      contactCreatedAt
+    );
+    if (parsedReopen > 946_684_800_000 && parsedReopen <= nowMs + 120_000) {
+      reopenBoundaryMs = Math.max(reopenBoundaryMs, parsedReopen);
+    }
+  }
+  for (const m of allMsgs) {
+    if (!m) continue;
+    if (isClosingLifecycleMessage(m) || isReopenLifecycleMessage(m)) {
+      const ts = getMsgMs(m);
+      if (ts > 946_684_800_000 && ts <= nowMs + 120_000) {
+        reopenBoundaryMs = Math.max(reopenBoundaryMs, ts);
+      }
+    }
+  }
+
+  const rawCycleMsgs = sliceMessagesSinceLastClosure(allMsgs, contactCreatedAt);
+  // Strictly discard any historical message older than the reopen boundary
+  const msgs =
+    reopenBoundaryMs > 0
+      ? rawCycleMsgs.filter((m) => {
+          const ts = getMsgMs(m);
+          return ts >= reopenBoundaryMs - 1000;
+        })
+      : rawCycleMsgs;
 
   let lastHumanAgentIdx = -1;
   for (let i = msgs.length - 1; i >= 0; i--) {
@@ -240,7 +274,7 @@ function getConversationSlaAlert(
     if (m.sender === 'client') {
       const ts = getMsgMs(m);
       if (ts > 946_684_800_000 && ts <= nowMs + 60_000) {
-        waitStartMs = ts;
+        waitStartMs = reopenBoundaryMs > 0 ? Math.max(ts, reopenBoundaryMs) : ts;
         break;
       }
     }
@@ -250,17 +284,23 @@ function getConversationSlaAlert(
     for (let i = tailAfterHuman.length - 1; i >= 0; i--) {
       const ts = getMsgMs(tailAfterHuman[i]);
       if (ts > 946_684_800_000 && ts <= nowMs + 60_000) {
-        waitStartMs = ts;
+        waitStartMs = reopenBoundaryMs > 0 ? Math.max(ts, reopenBoundaryMs) : ts;
         break;
       }
     }
+  }
+
+  // If the conversation was just reopened and no human agent has replied yet in this new cycle,
+  // count waiting time from ZERO starting at the reopen moment (as if it just arrived).
+  if (!waitStartMs && reopenBoundaryMs > 0 && lastHumanAgentIdx === -1) {
+    waitStartMs = reopenBoundaryMs;
   }
 
   if (!waitStartMs) {
     return { level: 'none', waitMinutes: 0 };
   }
 
-  const elapsedMs = nowMs - waitStartMs;
+  const elapsedMs = Math.max(0, nowMs - waitStartMs);
   const waitMinutes = Math.max(0, Math.floor(elapsedMs / 60_000));
   if (elapsedMs > 10 * 60 * 1000) {
     return { level: 'red', waitMinutes };
@@ -3113,7 +3153,8 @@ export const CaixaEntradaScreen: React.FC = () => {
       activeConversation,
       reopenedAtStr,
       activeUser.name,
-      activeContact?.createdAt
+      activeContact?.createdAt,
+      reopenNowMs
     );
     const sysMsg: ChatMessage = {
       id: `sys-reopen-manual-${reopenNowMs}`,
@@ -3342,6 +3383,7 @@ export const CaixaEntradaScreen: React.FC = () => {
               lastClosedAt: closedAtTime,
               lastClosedBy: activeUser.name,
               reopenedAt: undefined,
+              reopenedAtMs: undefined,
               reopenedBy: undefined,
               lastMessage: convClientClosingMsg
                 ? closingTextToClient
@@ -3472,7 +3514,13 @@ export const CaixaEntradaScreen: React.FC = () => {
 
     // Prevent sending duplicate claim greeting notices in the same open attendance cycle
     // (after the last closure, reopen, or transfer) for the same operator.
-    const cycleMessages = sliceMessagesSinceLastClosure(activeConversation.messages);
+    const isReopeningByClaim = activeConversation.status === 'finalizada';
+    const cycleMessages = isReopeningByClaim
+      ? []
+      : sliceMessagesSinceLastClosure(
+          activeConversation.messages,
+          activeContact.createdAt
+        );
     let lastTransferIdx = -1;
     for (let i = cycleMessages.length - 1; i >= 0; i -= 1) {
       const m = cycleMessages[i];
@@ -3564,15 +3612,35 @@ export const CaixaEntradaScreen: React.FC = () => {
         }),
         conversations: comp.conversations.map((c) => {
           if (c.id !== activeConversation.id) return c;
-          const reopenPatch =
-            c.status === 'finalizada'
-              ? buildReopenFieldsForConversation(
-                  c,
-                  nowTime,
-                  activeUser.name,
-                  activeContact.createdAt
-                )
+          const isReopeningClosed = c.status === 'finalizada';
+          const reopenPatch = isReopeningClosed
+            ? buildReopenFieldsForConversation(
+                c,
+                nowTime,
+                activeUser.name,
+                activeContact.createdAt,
+                nowMs
+              )
+            : null;
+          const reopenSysMsg: ChatMessage | null =
+            isReopeningClosed && reopenPatch
+              ? {
+                  id: `sys-reopen-manual-${nowMs - 1}`,
+                  sender: 'system',
+                  type: 'system',
+                  text: `Conversa reaberta por ${activeUser.name} em ${nowTime}${
+                    reopenPatch.lastClosedAt
+                      ? ` · Último fechamento: ${reopenPatch.lastClosedAt}`
+                      : ''
+                  }.`,
+                  timestamp: nowTime,
+                  timestampMs: nowMs - 1,
+                }
               : null;
+          const appendedMsgs: ChatMessage[] = [];
+          if (reopenSysMsg) appendedMsgs.push(reopenSysMsg);
+          appendedMsgs.push(sysMsg);
+          if (clientClaimMsg) appendedMsgs.push(clientClaimMsg);
           return {
             ...c,
             status: 'aberta',
@@ -3586,9 +3654,7 @@ export const CaixaEntradaScreen: React.FC = () => {
             unreadCount: 0,
             lastMessage: clientClaimMsg ? clientClaimNoticeText : c.lastMessage,
             lastMessageTime: clientClaimMsg ? nowTime : c.lastMessageTime,
-            messages: clientClaimMsg
-              ? [...c.messages, sysMsg, clientClaimMsg]
-              : [...c.messages, sysMsg],
+            messages: [...c.messages, ...appendedMsgs],
           };
         }),
       }),
@@ -4078,6 +4144,7 @@ export const CaixaEntradaScreen: React.FC = () => {
               lastClosedAt: closedAtStr,
               lastClosedBy: closedByName,
               reopenedAt: undefined,
+              reopenedAtMs: undefined,
               reopenedBy: undefined,
               messages: hasSys
                 ? safeMsgs.map((m) =>

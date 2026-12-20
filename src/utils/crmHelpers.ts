@@ -1348,17 +1348,25 @@ export function isConversationLatestLifecycleClosed(
 }
 
 export function sliceMessagesSinceLastClosure<
-  T extends { id?: string; sender?: string; text?: string }
->(messages: T[]): T[] {
+  T extends {
+    id?: string;
+    sender?: string;
+    senderName?: string;
+    text?: string;
+    timestamp?: string;
+    timestampMs?: number;
+  }
+>(messages: T[], contactCreatedAt?: string): T[] {
+  const ordered = getChronologicalMessagesForLifecycle(messages, contactCreatedAt);
   let boundaryIdx = -1;
-  for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
-    const m = messages[idx];
+  for (let idx = ordered.length - 1; idx >= 0; idx -= 1) {
+    const m = ordered[idx];
     if (isClosingLifecycleMessage(m) || isReopenLifecycleMessage(m)) {
       boundaryIdx = idx;
       break;
     }
   }
-  return boundaryIdx >= 0 ? messages.slice(boundaryIdx + 1) : messages;
+  return boundaryIdx >= 0 ? ordered.slice(boundaryIdx + 1) : ordered;
 }
 
 export interface ConversationReopenDetails {
@@ -1433,7 +1441,8 @@ export function buildReopenFieldsForConversation(
   },
   reopenedAt: string,
   reopenedBy?: string,
-  contactCreatedAt?: string
+  contactCreatedAt?: string,
+  reopenedAtMs?: number
 ) {
   const prevClosedAt = conv.closedAt
     ? ensureMessageTimestampWithDate(conv.closedAt, undefined, contactCreatedAt)
@@ -1442,11 +1451,19 @@ export function buildReopenFieldsForConversation(
         ? ensureMessageTimestampWithDate(conv.lastClosedAt, undefined, contactCreatedAt)
         : undefined);
   const prevClosedBy = conv.closedBy || conv.lastClosedBy;
+  const resolvedReopenedAtMs =
+    typeof reopenedAtMs === 'number' && reopenedAtMs > 946_684_800_000
+      ? reopenedAtMs
+      : Date.now();
   return {
     lastClosedAt: prevClosedAt,
     lastClosedBy: prevClosedBy,
     reopenedAt,
+    reopenedAtMs: resolvedReopenedAtMs,
     reopenedBy,
+    startedAt: reopenedAt,
+    durationMinutes: 0,
+    firstResponseMinutes: 0,
     closingReason: undefined,
     closingNote: undefined,
     closedAt: undefined,

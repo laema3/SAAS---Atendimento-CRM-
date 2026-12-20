@@ -1275,6 +1275,7 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
               closingNote:
                 closedSrc.closingNote || primary.closingNote || secondary.closingNote,
               reopenedAt: undefined,
+              reopenedAtMs: undefined,
               reopenedBy: undefined,
               lastMessage:
                 lastMsgObj?.text || primary.lastMessage || secondary.lastMessage,
@@ -3086,6 +3087,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 rc.lastClosedBy ||
                 lc.lastClosedBy,
               reopenedAt: undefined,
+              reopenedAtMs: undefined,
               reopenedBy: undefined,
               closingReason:
                 closedSource.closingReason || 'Atendimento concluído',
@@ -3115,6 +3117,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 lc.lastClosedBy ||
                 (baseConv.status === 'finalizada' ? baseConv.closedBy : undefined),
               reopenedAt: baseConv.reopenedAt || rc.reopenedAt || lc.reopenedAt,
+              reopenedAtMs:
+                Math.max(
+                  baseConv.reopenedAtMs || 0,
+                  rc.reopenedAtMs || 0,
+                  lc.reopenedAtMs || 0
+                ) || undefined,
               reopenedBy: baseConv.reopenedBy || rc.reopenedBy || lc.reopenedBy,
               messages: mergedMsgs,
               lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
@@ -3519,6 +3527,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       closedSource.closingReason || 'Encerrado manualmente',
                     closingNote: closedSource.closingNote,
                     reopenedAt: undefined,
+                    reopenedAtMs: undefined,
                     reopenedBy: undefined,
                     messages: mergedMsgs,
                     lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
@@ -3545,6 +3554,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       lc.lastClosedBy ||
                       undefined,
                     reopenedAt: baseConv.reopenedAt || rc.reopenedAt || lc.reopenedAt,
+                    reopenedAtMs:
+                      Math.max(
+                        baseConv.reopenedAtMs || 0,
+                        rc.reopenedAtMs || 0,
+                        lc.reopenedAtMs || 0
+                      ) || undefined,
                     reopenedBy: baseConv.reopenedBy || rc.reopenedBy || lc.reopenedBy,
                     messages: mergedMsgs,
                     lastMessage: lastMsgObj?.text || baseConv.lastMessage || lc.lastMessage,
@@ -3628,6 +3643,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               closingReason: match.closingReason || cv.closingReason || 'Encerrado manualmente',
               closingNote: match.closingNote || cv.closingNote,
               reopenedAt: undefined,
+              reopenedAtMs: undefined,
               reopenedBy: undefined,
             });
           }

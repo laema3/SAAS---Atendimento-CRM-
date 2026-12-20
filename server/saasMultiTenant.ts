@@ -1297,6 +1297,7 @@ export async function saveCompanyWorkspaceRecord(
                 ic.lastClosedBy ||
                 ec.lastClosedBy,
               reopenedAt: undefined,
+              reopenedAtMs: undefined,
               reopenedBy: undefined,
               closingReason: closedSrc.closingReason || 'Atendimento concluído',
               closingNote: closedSrc.closingNote,
@@ -1334,6 +1335,12 @@ export async function saveCompanyWorkspaceRecord(
                 ec.lastClosedBy ||
                 (baseConv.status === 'finalizada' ? baseConv.closedBy : undefined),
               reopenedAt: baseConv.reopenedAt || ic.reopenedAt || ec.reopenedAt,
+              reopenedAtMs:
+                Math.max(
+                  typeof baseConv.reopenedAtMs === 'number' ? baseConv.reopenedAtMs : 0,
+                  typeof ic.reopenedAtMs === 'number' ? ic.reopenedAtMs : 0,
+                  typeof ec.reopenedAtMs === 'number' ? ec.reopenedAtMs : 0
+                ) || undefined,
               reopenedBy: baseConv.reopenedBy || ic.reopenedBy || ec.reopenedBy,
               messages: trimmedMsgs,
               lastMessage:
@@ -1438,6 +1445,7 @@ export async function saveCompanyWorkspaceRecord(
           closingReason: match.closingReason || 'Atendimento concluído',
           closingNote: match.closingNote,
           reopenedAt: undefined,
+          reopenedAtMs: undefined,
           reopenedBy: undefined,
           messages: nextMsgs.slice(-120),
         });
@@ -1870,6 +1878,7 @@ export async function finalizeConversationAuthoritativelyOnServer(
       lastClosedAt: closedAtStr,
       lastClosedBy: closedByStr,
       reopenedAt: undefined,
+      reopenedAtMs: undefined,
       reopenedBy: undefined,
       messages: nextMsgs.slice(-120),
     };
@@ -2019,6 +2028,7 @@ export async function finalizeConversationsBulkAuthoritativelyOnServer(
       lastClosedAt: closedAtStr,
       lastClosedBy: closedByStr,
       reopenedAt: undefined,
+      reopenedAtMs: undefined,
       reopenedBy: undefined,
       messages: nextMsgs.slice(-120),
     };

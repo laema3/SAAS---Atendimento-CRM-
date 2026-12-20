@@ -483,6 +483,7 @@ export interface Conversation {
   lastClosedAt?: string;
   lastClosedBy?: string;
   reopenedAt?: string;
+  reopenedAtMs?: number;
   reopenedBy?: string;
   aiSummary?: ConversationAiSummary;
   aiTriageStatus?: AiTriageStatus;
