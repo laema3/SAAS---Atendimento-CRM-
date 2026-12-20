@@ -1120,3 +1120,145 @@ html.theme-bronze .recharts-default-tooltip {
   border-color: #6B4B33 !important;
 }
 
+/* ============================================================================
+   INTERNAL TEAM NOTE / CONVERSATION SHORTCUT (Light + All Dark Variants)
+   ============================================================================ */
+.internal-note-composer {
+  background-color: #FFFBEB;
+  border-color: #E5B454;
+}
+.internal-note-composer:focus-within {
+  border-color: #D97706;
+  box-shadow: 0 0 0 2px rgba(217, 119, 6, 0.22);
+}
+.internal-note-textarea {
+  background-color: transparent;
+  color: #451A03;
+}
+.internal-note-textarea::placeholder {
+  color: #9A6B2F;
+}
+.internal-note-bubble {
+  background-color: #FFFBEB;
+  border-color: #ECC268;
+  color: #451A03;
+}
+.internal-note-send-btn {
+  background-color: #D97706;
+  color: #FFFFFF;
+}
+.internal-note-send-btn:hover:not(:disabled) {
+  background-color: #B45309;
+}
+.internal-note-send-btn:disabled {
+  background-color: rgba(217, 119, 6, 0.42);
+  color: #FFFBEB;
+}
+
+/* Dark Mode (and Navy / Gray / Bronze variants) — deep warm umber with brushed gold accent */
+html.dark .internal-note-composer {
+  background-color: #2C210F !important;
+  border-color: #C49133 !important;
+}
+html.dark .internal-note-composer:focus-within {
+  border-color: #E3AE48 !important;
+  box-shadow: 0 0 0 2px rgba(227, 174, 72, 0.26) !important;
+}
+html.dark .internal-note-textarea,
+html.theme-navy .internal-note-textarea,
+html.theme-gray .internal-note-textarea,
+html.theme-bronze .internal-note-textarea {
+  background-color: transparent !important;
+  border-color: transparent !important;
+  color: #FEF3C7 !important;
+}
+html.dark .internal-note-textarea::placeholder,
+html.theme-navy .internal-note-textarea::placeholder,
+html.theme-gray .internal-note-textarea::placeholder,
+html.theme-bronze .internal-note-textarea::placeholder {
+  color: rgba(235, 205, 148, 0.62) !important;
+}
+html.dark .internal-note-meta {
+  color: rgba(235, 205, 148, 0.78) !important;
+}
+html.dark .internal-note-mention-trigger {
+  color: #FCD34D !important;
+  text-decoration-color: rgba(252, 211, 77, 0.55) !important;
+}
+html.dark .internal-note-mention-trigger:hover {
+  color: #FEF3C7 !important;
+}
+html.dark .internal-note-send-btn {
+  background-color: #C99332 !important;
+  color: #1A1205 !important;
+}
+html.dark .internal-note-send-btn:hover:not(:disabled) {
+  background-color: #DEA845 !important;
+}
+html.dark .internal-note-send-btn:disabled {
+  background-color: rgba(201, 147, 50, 0.45) !important;
+  color: rgba(26, 18, 5, 0.7) !important;
+}
+html.dark .internal-note-bubble {
+  background-color: #2A1F0E !important;
+  border-color: rgba(209, 154, 54, 0.58) !important;
+  color: #FEF3C7 !important;
+}
+html.dark .internal-note-bubble-text {
+  color: #FEF3C7 !important;
+}
+html.dark .internal-note-bubble-header {
+  color: #FCD34D !important;
+}
+html.dark .internal-note-bubble-sub {
+  color: #E5C07B !important;
+}
+html.dark .internal-note-bubble-footer {
+  color: rgba(235, 205, 148, 0.74) !important;
+}
+html.dark .internal-note-bubble-time {
+  color: #FCD34D !important;
+}
+html.dark .internal-note-mention-menu {
+  background-color: #21190C !important;
+  border-color: rgba(209, 154, 54, 0.62) !important;
+}
+html.dark .internal-note-mention-menu-header {
+  background-color: #2E2210 !important;
+  border-color: rgba(209, 154, 54, 0.3) !important;
+  color: #FCD34D !important;
+}
+html.dark .internal-note-mention-item-active {
+  background-color: rgba(209, 154, 54, 0.22) !important;
+  color: #FEF3C7 !important;
+}
+html.dark .internal-note-mention-item:hover {
+  background-color: rgba(209, 154, 54, 0.16) !important;
+}
+
+html.theme-navy .internal-note-composer {
+  background-color: #272011 !important;
+  border-color: #C79436 !important;
+}
+html.theme-navy .internal-note-bubble {
+  background-color: #241E11 !important;
+  border-color: rgba(212, 158, 56, 0.58) !important;
+}
+html.theme-gray .internal-note-composer {
+  background-color: #463E2E !important;
+  border-color: #D4A143 !important;
+}
+html.theme-gray .internal-note-bubble {
+  background-color: #433B2C !important;
+  border-color: rgba(212, 161, 67, 0.6) !important;
+}
+html.theme-bronze .internal-note-composer {
+  background-color: #362412 !important;
+  border-color: #D8A24A !important;
+}
+html.theme-bronze .internal-note-bubble {
+  background-color: #332211 !important;
+  border-color: rgba(216, 162, 74, 0.6) !important;
+}
+
+

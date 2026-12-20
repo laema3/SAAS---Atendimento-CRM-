@@ -1047,7 +1047,18 @@ export async function saveCompanyWorkspaceRecord(
     const isServerReopenOrClaimMsg = (m: Record<string, unknown>): boolean => {
       const mid = typeof m.id === 'string' ? m.id : '';
       const mtxt = typeof m.text === 'string' ? m.text : '';
+      const normTxt = normalizeServerMsgText(mtxt);
+      // Never treat automatic reopen markers (e.g. returning client or auto follow-up)
+      // as valid manual reopens.
       if (
+        normTxt.includes('automaticamente') ||
+        normTxt.includes('retorno do cliente') ||
+        normTxt.includes('follow-up automatico')
+      ) {
+        return false;
+      }
+      if (
+        mid.startsWith('sys-reopen-manual-') ||
         mid.startsWith('sys-reopen-') ||
         mid.startsWith('sys-claim-') ||
         mid.startsWith('msg-claim-')
@@ -1094,14 +1105,12 @@ export async function saveCompanyWorkspaceRecord(
       for (let i = msgs.length - 1; i >= 0; i -= 1) {
         const m = msgs[i];
         if (!m || typeof m !== 'object') continue;
-        const mid = typeof m.id === 'string' ? m.id : '';
         const txt = typeof m.text === 'string' ? m.text : '';
         if (
           isServerClosingMsg(m) ||
-          mid.startsWith('sys-reopen-') ||
+          isServerReopenOrClaimMsg(m) ||
           (m.sender === 'system' &&
-            (txt.startsWith('Conversa reaberta') ||
-              txt.includes('reativou a triagem') ||
+            (txt.includes('reativou a triagem') ||
               txt.startsWith('Transferido') ||
               txt.includes('transferida')))
         ) {
@@ -1113,47 +1122,12 @@ export async function saveCompanyWorkspaceRecord(
       return latest;
     };
 
-    const isLatestClosed = (msgs: Record<string, unknown>[], latestCloseTs = 0): boolean => {
+    const isLatestClosed = (msgs: Record<string, unknown>[]): boolean => {
       for (let i = msgs.length - 1; i >= 0; i -= 1) {
         const m = msgs[i];
         if (!m || typeof m !== 'object') continue;
         if (isServerClosingMsg(m)) return true;
         if (isServerReopenOrClaimMsg(m)) return false;
-        if (m.sender === 'client') {
-          const ts = extractMsgTs(m);
-          if (latestCloseTs > 0 && ts > 0 && ts <= latestCloseTs + 15_000) {
-            continue;
-          }
-          return false;
-        }
-        if (m.sender === 'agent') {
-          const mid = typeof m.id === 'string' ? m.id.toLowerCase() : '';
-          const normTxt = normalizeServerMsgText(m.text);
-          const normSender = normalizeServerMsgText(m.senderName);
-          const ts = extractMsgTs(m);
-          // Ignore WhatsApp fromMe echoes (e.g. customized closing notices) near or before close time
-          if (latestCloseTs > 0 && mid.startsWith('wa-in-') && ts > 0 && ts <= latestCloseTs + 90_000) {
-            continue;
-          }
-          const isAuto =
-            mid.startsWith('wa-ai-') ||
-            mid.startsWith('wa-auto-') ||
-            mid.startsWith('meta-ai-') ||
-            mid.startsWith('meta-auto-') ||
-            mid.startsWith('meta-bot-') ||
-            mid.startsWith('fu-auto-') ||
-            mid.startsWith('msg-autoclose-') ||
-            mid.startsWith('msg-close-') ||
-            normSender.startsWith('atendimento automatico') ||
-            normSender.startsWith('assistente virtual') ||
-            normSender === 'bot' ||
-            normSender === 'sistema' ||
-            normTxt.startsWith('seu atendimento foi finalizado') ||
-            normTxt.includes('para agilizar seu atendimento, responda com o numero') ||
-            normTxt.includes('no momento estamos fora do nosso horario') ||
-            normTxt.includes('no momento estamos fora do hosso horario');
-          if (!isAuto) return false;
-        }
       }
       return false;
     };
@@ -1270,23 +1244,19 @@ export async function saveCompanyWorkspaceRecord(
         typeof ec.closedAtMs === 'number' ? ec.closedAtMs : 0,
         latestClosingMsgTs
       );
-      const hasClientOrReopenAfterClose =
-        maxClosedAtMs > 0 &&
+      // ONLY an explicit manual attendant reopen or claim AFTER the closing timestamp
+      // may transition a finalized conversation back to open. Client messages NEVER reopen it.
+      const hasManualReopenAfterClose =
         trimmedMsgs.some((m) => {
+          if (!isServerReopenOrClaimMsg(m)) return false;
           const ts = extractMsgTs(m);
           if (ts <= 0) return false;
-          if (isServerReopenOrClaimMsg(m)) {
-            return ts > maxClosedAtMs + 1000;
-          }
-          if (m.sender === 'client') {
-            return ts > maxClosedAtMs + 15_000;
-          }
-          return false;
+          return maxClosedAtMs > 0 ? ts > maxClosedAtMs + 1000 : true;
         });
       const eitherFinalized = ic.status === 'finalizada' || ec.status === 'finalizada';
       const closedNow =
-        isLatestClosed(trimmedMsgs, maxClosedAtMs) ||
-        (eitherFinalized && !hasClientOrReopenAfterClose);
+        isLatestClosed(trimmedMsgs) ||
+        (eitherFinalized && !hasManualReopenAfterClose);
       const closedSrc =
         ic.status === 'finalizada' &&
         (Number(ic.closedAtMs) || 0) >= (Number(ec.closedAtMs) || 0)
@@ -1348,6 +1318,11 @@ export async function saveCompanyWorkspaceRecord(
                 baseConv.status === 'finalizada' && !closedNow
                   ? 'aberta'
                   : baseConv.status || 'aberta',
+              closedAt: undefined,
+              closedAtMs: undefined,
+              closedBy: undefined,
+              closingReason: undefined,
+              closingNote: undefined,
               lastClosedAt:
                 baseConv.lastClosedAt ||
                 ic.lastClosedAt ||
@@ -1389,11 +1364,11 @@ export async function saveCompanyWorkspaceRecord(
     for (const cv of convById.values()) {
       if (cv.status !== 'finalizada') continue;
       const cvMsgs = Array.isArray(cv.messages) ? (cv.messages as Record<string, unknown>[]) : [];
-      const cvClosedMs = Math.max(
-        typeof cv.closedAtMs === 'number' ? cv.closedAtMs : 0,
-        cvMsgs.reduce((acc, m) => (isServerClosingMsg(m) ? Math.max(acc, extractMsgTs(m)) : acc), 0)
-      );
-      if (cvClosedMs <= 0) continue;
+      const cvClosedMs =
+        Math.max(
+          typeof cv.closedAtMs === 'number' ? cv.closedAtMs : 0,
+          cvMsgs.reduce((acc, m) => (isServerClosingMsg(m) ? Math.max(acc, extractMsgTs(m)) : acc), 0)
+        ) || 1;
       const ct = typeof cv.contactId === 'string' ? contactById.get(cv.contactId) : undefined;
       const keys: string[] = [];
       if (typeof cv.contactId === 'string' && cv.contactId) keys.push(`ct:${cv.contactId}`);
@@ -1422,14 +1397,13 @@ export async function saveCompanyWorkspaceRecord(
           (pk.length >= 8 ? closedByPhoneOrContact.get(`ph:${pk}`) : undefined);
         if (!match) continue;
         const cvMsgs = Array.isArray(cv.messages) ? (cv.messages as Record<string, unknown>[]) : [];
-        const hasNewerClientOrReopen = cvMsgs.some((m) => {
+        // Only an explicit manual attendant reopen/claim after closure keeps the duplicate open
+        const hasNewerManualReopen = cvMsgs.some((m) => {
+          if (!isServerReopenOrClaimMsg(m)) return false;
           const ts = extractMsgTs(m);
-          if (ts <= 0) return false;
-          if (isServerReopenOrClaimMsg(m)) return ts > match.closedAtMs + 1000;
-          if (m.sender === 'client') return ts > match.closedAtMs + 15_000;
-          return false;
+          return ts > match.closedAtMs + 1000;
         });
-        if (hasNewerClientOrReopen) continue;
+        if (hasNewerManualReopen) continue;
         const maxMsgTs = cvMsgs.reduce((acc, m) => Math.max(acc, extractMsgTs(m)), 0);
         const safeCloseTs = Math.max(match.closedAtMs, maxMsgTs + 1000);
         const closeSysId = `sys-close-${safeCloseTs}`;

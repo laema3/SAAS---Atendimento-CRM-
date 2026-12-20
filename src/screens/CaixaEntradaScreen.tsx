@@ -2242,30 +2242,21 @@ export const CaixaEntradaScreen: React.FC = () => {
       },
       conversations: comp.conversations.map((c) => {
         if (c.id !== activeConversation.id) return c;
-        const reopenPatch =
-          c.status === 'finalizada'
-            ? buildReopenFieldsForConversation(
-                c,
-                stampedMsg.timestamp || formatCurrentTime(nowMs),
-                isClient ? 'Cliente' : activeUser.name,
-                activeContact?.createdAt
-              )
-            : null;
+        const staysFinalized = c.status === 'finalizada';
         return {
           ...c,
-          status: c.status === 'finalizada' ? 'aberta' : c.status,
-          ...(reopenPatch || {}),
-          assigneeId: !isClient && !c.assigneeId ? activeUser.id : c.assigneeId,
+          status: c.status,
+          assigneeId: !isClient && !staysFinalized && !c.assigneeId ? activeUser.id : c.assigneeId,
           claimedByAssignee:
-            !isClient && (c.claimedByAssignee || c.assigneeId === activeUser.id)
+            !isClient && !staysFinalized && (c.claimedByAssignee || c.assigneeId === activeUser.id)
               ? true
               : c.claimedByAssignee,
           claimedAt:
-            !isClient && (c.claimedByAssignee || c.assigneeId === activeUser.id)
+            !isClient && !staysFinalized && (c.claimedByAssignee || c.assigneeId === activeUser.id)
               ? c.claimedAt || nowMs
               : c.claimedAt,
-          claimReleasedAt: !isClient ? undefined : c.claimReleasedAt,
-          unanswered: isClient,
+          claimReleasedAt: !isClient && !staysFinalized ? undefined : c.claimReleasedAt,
+          unanswered: staysFinalized ? false : isClient,
           unreadCount: 0,
           lastMessage: stampedMsg.text || stampedMsg.fileName || 'Mídia enviada',
           lastMessageTime: stampedMsg.timestamp,
@@ -3018,9 +3009,10 @@ export const CaixaEntradaScreen: React.FC = () => {
             c.id === activeConversation.id
               ? {
                   ...c,
-                  status: 'aberta',
-                  unanswered: true,
-                  unreadCount: Math.max(c.unreadCount || 0, 1),
+                  status: c.status === 'finalizada' ? 'finalizada' : 'aberta',
+                  unanswered: c.status === 'finalizada' ? false : true,
+                  unreadCount:
+                    c.status === 'finalizada' ? 0 : Math.max(c.unreadCount || 0, 1),
                   sectorId: resolvedSectorId,
                   assigneeId: transferAssigneeId,
                   claimedByAssignee: false,
@@ -3112,7 +3104,10 @@ export const CaixaEntradaScreen: React.FC = () => {
       return;
     }
 
-    const reopenNowMs = Date.now();
+    const reopenNowMs = Math.max(
+      Date.now(),
+      (activeConversation.closedAtMs || 0) + 2500
+    );
     const reopenedAtStr = formatCurrentTime(reopenNowMs);
     const reopenPatch = buildReopenFieldsForConversation(
       activeConversation,
@@ -3121,7 +3116,7 @@ export const CaixaEntradaScreen: React.FC = () => {
       activeContact?.createdAt
     );
     const sysMsg: ChatMessage = {
-      id: `sys-reopen-${reopenNowMs}`,
+      id: `sys-reopen-manual-${reopenNowMs}`,
       sender: 'system',
       type: 'system',
       text: `Conversa reaberta por ${activeUser.name} em ${reopenedAtStr}${
@@ -3132,32 +3127,35 @@ export const CaixaEntradaScreen: React.FC = () => {
       timestamp: reopenedAtStr,
       timestampMs: reopenNowMs,
     };
-    updateActiveCompany((comp) => ({
-      ...comp,
-      deals: activeContact
-        ? syncDealForConversationEvent(comp, {
-            conversationId: activeConversation.id,
-            contactId: activeContact.id,
-            contactName: activeContact.name,
-            sectorId: activeConversation.sectorId,
-            event: 'reopen',
-          })
-        : comp.deals,
-      conversations: comp.conversations.map((c) =>
-        c.id === activeConversation.id
-          ? {
-              ...c,
-              status: 'aberta',
-              unanswered: false,
-              claimedByAssignee: false,
-              claimedAt: undefined,
-              claimReleasedAt: reopenNowMs,
-              ...reopenPatch,
-              messages: [...c.messages, sysMsg],
-            }
-          : c
-      ),
-    }));
+    updateActiveCompany(
+      (comp) => ({
+        ...comp,
+        deals: activeContact
+          ? syncDealForConversationEvent(comp, {
+              conversationId: activeConversation.id,
+              contactId: activeContact.id,
+              contactName: activeContact.name,
+              sectorId: activeConversation.sectorId,
+              event: 'reopen',
+            })
+          : comp.deals,
+        conversations: comp.conversations.map((c) =>
+          c.id === activeConversation.id
+            ? {
+                ...c,
+                status: 'aberta',
+                unanswered: false,
+                claimedByAssignee: false,
+                claimedAt: undefined,
+                claimReleasedAt: reopenNowMs,
+                ...reopenPatch,
+                messages: [...c.messages, sysMsg],
+              }
+            : c
+        ),
+      }),
+      { immediate: true }
+    );
     if (activeContact) {
       logAudit('Reabriu atendimento', activeContact.name);
     }
@@ -3454,7 +3452,10 @@ export const CaixaEntradaScreen: React.FC = () => {
       return;
     }
 
-    const nowMs = Date.now();
+    const nowMs =
+      activeConversation.status === 'finalizada'
+        ? Math.max(Date.now(), (activeConversation.closedAtMs || 0) + 2500)
+        : Date.now();
     const nowTime = formatCurrentTime(nowMs);
     const currentSector = activeCompany.sectors.find(
       (s) => s.id === activeConversation.sectorId
@@ -5445,15 +5446,15 @@ export const CaixaEntradaScreen: React.FC = () => {
                         data-msg-id={msg.id}
                         className={`flex ${isMyNote ? 'justify-end' : 'justify-start'}`}
                       >
-                        <div className="group/note relative max-w-[88%] sm:max-w-[74%] rounded-2xl border border-amber-300/90 bg-amber-50/95 px-4 py-3 shadow-2xs text-amber-950">
+                        <div className="internal-note-bubble group/note relative max-w-[88%] sm:max-w-[74%] rounded-2xl border px-4 py-3 shadow-2xs">
                           <div className="flex items-center justify-between gap-3 mb-1">
-                            <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-900 min-w-0">
-                              <Lock className="w-3 h-3 text-amber-600 shrink-0" />
+                            <div className="internal-note-bubble-header flex items-center gap-1.5 text-[11px] font-bold text-amber-900 min-w-0">
+                              <Lock className="w-3 h-3 text-amber-500 shrink-0" />
                               <span className="truncate">
                                 {msg.senderName || 'Equipe'}
                               </span>
-                              <span aria-hidden="true" className="text-amber-400">·</span>
-                              <span className="font-semibold text-amber-700 whitespace-nowrap">
+                              <span aria-hidden="true" className="opacity-50">·</span>
+                              <span className="internal-note-bubble-sub font-semibold text-amber-700 whitespace-nowrap">
                                 Nota interna
                               </span>
                             </div>
@@ -5487,7 +5488,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                                     { immediate: true }
                                   );
                                 }}
-                                className="opacity-0 group-hover/note:opacity-100 p-1 rounded-md text-amber-700/70 hover:text-rose-600 hover:bg-amber-100 transition-all cursor-pointer"
+                                className="opacity-0 group-hover/note:opacity-100 p-1 rounded-md text-amber-700/70 hover:text-rose-500 hover:bg-amber-500/15 transition-all cursor-pointer"
                                 title="Remover nota interna"
                                 aria-label="Remover nota interna"
                               >
@@ -5496,16 +5497,16 @@ export const CaixaEntradaScreen: React.FC = () => {
                             )}
                           </div>
                           {msg.deleted ? (
-                            <p className="text-xs italic text-amber-800/70">
+                            <p className="internal-note-bubble-footer text-xs italic text-amber-800/70">
                               Nota interna removida
                             </p>
                           ) : (
-                            <p className="text-[13px] leading-relaxed whitespace-pre-wrap break-words text-amber-950">
+                            <p className="internal-note-bubble-text text-[13px] leading-relaxed whitespace-pre-wrap break-words text-amber-950">
                               {msg.text.split(/(@[\p{L}\p{N}_.-]+(?:\s+[\p{L}\p{N}_.-]+)?)/gu).map((part, pIdx) =>
                                 part.startsWith('@') ? (
                                   <span
                                     key={pIdx}
-                                    className="font-bold text-amber-900 underline decoration-amber-400/80 underline-offset-2"
+                                    className="internal-note-bubble-header font-bold text-amber-900 underline decoration-amber-400/80 underline-offset-2"
                                   >
                                     {part}
                                   </span>
@@ -5515,9 +5516,9 @@ export const CaixaEntradaScreen: React.FC = () => {
                               )}
                             </p>
                           )}
-                          <div className="mt-1.5 flex items-center justify-between gap-3 text-[10px] text-amber-800/80">
+                          <div className="internal-note-bubble-footer mt-1.5 flex items-center justify-between gap-3 text-[10px] text-amber-800/80">
                             <span>Visível apenas para a equipe</span>
-                            <span className="tabular-nums font-semibold text-amber-900">
+                            <span className="internal-note-bubble-time tabular-nums font-semibold text-amber-900">
                               {fullMsgTimestamp}
                             </span>
                           </div>
@@ -6651,10 +6652,10 @@ export const CaixaEntradaScreen: React.FC = () => {
               {/* Internal Team Conversation / Note Shortcut (Always enabled, never sent to client) */}
               <div className="relative">
                 {internalMentionQuery !== null && internalMentionCandidates.length > 0 && (
-                  <div className="absolute bottom-full left-0 right-0 mb-1.5 bg-white border border-amber-300 rounded-xl shadow-lg overflow-hidden z-30">
-                    <div className="px-3 py-1.5 bg-amber-50 border-b border-amber-100 text-[11px] font-semibold text-amber-900 flex items-center justify-between">
+                  <div className="internal-note-mention-menu absolute bottom-full left-0 right-0 mb-1.5 bg-white border border-amber-300 rounded-xl shadow-lg overflow-hidden z-30">
+                    <div className="internal-note-mention-menu-header px-3 py-1.5 bg-amber-50 border-b border-amber-100 text-[11px] font-semibold text-amber-900 flex items-center justify-between">
                       <span>Marcar colega na conversa interna</span>
-                      <span className="text-[10px] font-normal text-amber-700">
+                      <span className="text-[10px] font-normal opacity-80">
                         Enter ou clique para selecionar
                       </span>
                     </div>
@@ -6667,14 +6668,14 @@ export const CaixaEntradaScreen: React.FC = () => {
                             ev.preventDefault();
                             handleInsertInternalMention(cand);
                           }}
-                          className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer ${
+                          className={`internal-note-mention-item w-full px-3 py-2 text-left flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer ${
                             idx === internalMentionIdx
-                              ? 'bg-amber-50 text-amber-950'
+                              ? 'internal-note-mention-item-active bg-amber-50 text-amber-950'
                               : 'text-slate-700 hover:bg-amber-50/60'
                           }`}
                         >
                           <span className="font-semibold truncate">@{cand.name}</span>
-                          <span className="text-[11px] text-slate-500 shrink-0">
+                          <span className="text-[11px] opacity-70 shrink-0">
                             {cand.subtitle}
                           </span>
                         </button>
@@ -6685,7 +6686,7 @@ export const CaixaEntradaScreen: React.FC = () => {
 
                 <form
                   onSubmit={handleSendInternalNote}
-                  className="rounded-2xl border border-amber-400/90 bg-amber-50/75 px-3.5 pt-2.5 pb-2 focus-within:border-amber-500 focus-within:ring-2 focus-within:ring-amber-400/30 transition-all"
+                  className="internal-note-composer rounded-2xl border px-3.5 pt-2.5 pb-2 transition-all"
                 >
                   <textarea
                     ref={internalNoteTextareaRef}
@@ -6736,19 +6737,19 @@ export const CaixaEntradaScreen: React.FC = () => {
                       }
                     }}
                     placeholder="Nota só pra equipe. Use @ pra marcar alguém."
-                    className="w-full resize-none bg-transparent text-xs sm:text-[13px] text-amber-950 placeholder:text-amber-800/65 focus:outline-none leading-relaxed max-h-24"
+                    className="internal-note-textarea w-full resize-none border-0 text-xs sm:text-[13px] focus:outline-none leading-relaxed max-h-24"
                   />
 
                   <div className="flex items-center justify-between gap-2 pt-1">
-                    <div className="flex items-center gap-2 min-w-0 text-[11px] text-amber-800/80">
-                      <Lock className="w-3 h-3 text-amber-600 shrink-0" />
+                    <div className="internal-note-meta flex items-center gap-2 min-w-0 text-[11px] text-amber-800/80">
+                      <Lock className="w-3 h-3 text-amber-500 shrink-0" />
                       <span className="truncate">
                         Para salvar a nota interna, clique no avião.
                       </span>
                       <button
                         type="button"
                         onClick={handleTriggerAtMentionButton}
-                        className="text-amber-900 hover:text-amber-950 font-semibold underline decoration-amber-400 underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
+                        className="internal-note-mention-trigger text-amber-900 hover:text-amber-950 font-semibold underline decoration-amber-400 underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
                         title="Inserir @ para marcar um colega"
                       >
                         @ Marcar
@@ -6759,7 +6760,7 @@ export const CaixaEntradaScreen: React.FC = () => {
                       disabled={!internalNoteInput.trim()}
                       title="Salvar nota interna e notificar equipe"
                       aria-label="Salvar nota interna"
-                      className="w-9 h-9 rounded-full bg-amber-500 hover:bg-amber-600 disabled:bg-amber-300/80 disabled:cursor-not-allowed text-white flex items-center justify-center shadow-xs transition-colors shrink-0 cursor-pointer"
+                      className="internal-note-send-btn w-9 h-9 rounded-full disabled:cursor-not-allowed flex items-center justify-center shadow-xs transition-colors shrink-0 cursor-pointer"
                     >
                       <Send className="w-4 h-4 -translate-x-[1px] translate-y-[0.5px]" />
                     </button>

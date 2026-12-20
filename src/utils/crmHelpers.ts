@@ -1292,7 +1292,21 @@ export function isReopenLifecycleMessage(m: {
 }): boolean {
   const mid = m.id || '';
   const mtxt = m.text || '';
-  if (mid.startsWith('sys-reopen-')) {
+  const normTxt = mtxt
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+  // Automatic reopen markers (e.g. legacy "retorno do cliente" or "Follow-up automático")
+  // MUST NEVER reopen a closed conversation. Only explicit manual attendant reopens count.
+  if (
+    normTxt.includes('automaticamente') ||
+    normTxt.includes('retorno do cliente') ||
+    normTxt.includes('follow-up automatico')
+  ) {
+    return false;
+  }
+  if (mid.startsWith('sys-reopen-manual-') || mid.startsWith('sys-reopen-')) {
     return true;
   }
   if (m.sender === 'system' && mtxt.startsWith('Conversa reaberta')) {
@@ -1327,12 +1341,6 @@ export function isConversationLatestLifecycleClosed(
       return true;
     }
     if (isReopenLifecycleMessage(m) || isClaimLifecycleMessage(m)) {
-      return false;
-    }
-    if (m.sender === 'client') {
-      return false;
-    }
-    if (m.sender === 'agent' && isHumanAttendantMessage(m)) {
       return false;
     }
   }
