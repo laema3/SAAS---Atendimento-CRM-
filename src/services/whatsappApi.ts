@@ -85,6 +85,7 @@ export interface IncomingBaileysMessage {
   };
   timestamp: number;
   queuedAt?: number;
+  isHistorySync?: boolean;
 }
 
 export interface SyncedWaContact {

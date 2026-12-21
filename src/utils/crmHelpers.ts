@@ -1306,10 +1306,18 @@ export function isReopenLifecycleMessage(m: {
   ) {
     return false;
   }
-  if (mid.startsWith('sys-reopen-manual-') || mid.startsWith('sys-reopen-')) {
+  if (
+    mid.startsWith('sys-reopen-manual-') ||
+    mid.startsWith('sys-reopen-client-') ||
+    mid.startsWith('sys-reopen-')
+  ) {
     return true;
   }
-  if (m.sender === 'system' && mtxt.startsWith('Conversa reaberta')) {
+  if (
+    m.sender === 'system' &&
+    (mtxt.startsWith('Conversa reaberta') ||
+      mtxt.startsWith('Nova mensagem do cliente — conversa aberta'))
+  ) {
     return true;
   }
   return false;

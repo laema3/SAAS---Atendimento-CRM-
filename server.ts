@@ -157,6 +157,7 @@ interface IncomingWaMessage {
   };
   timestamp: number;
   queuedAt?: number;
+  isHistorySync?: boolean;
 }
 
 interface SyncedWaContact {
@@ -2435,6 +2436,7 @@ async function processAndQueueMessage(
     // Always assign a monotonic arrival timestamp so newly arrived PDO history sync
     // messages are never skipped by the browser's `since` polling cursor.
     queuedAt: getNextQueuedAt(),
+    isHistorySync: isHistorySync || undefined,
   };
 
   const existingInQueue = incomingQueue.find((i) => i.id === item.id);
@@ -3251,11 +3253,13 @@ async function startBaileysSession(forceFresh = false): Promise<void> {
       }
     });
 
-    socket.ev.on('messages.upsert', async ({ messages }) => {
-      // Treat ALL messages.upsert events ('notify' and 'append') as live arrivals so monotonic queuedAt never gets skipped by `since` polling
+    socket.ev.on('messages.upsert', async ({ messages, type }) => {
+      // Only 'notify' represents genuine real-time arrivals; 'append' is history/reconnect sync.
+      // Both get monotonic queuedAt so nothing is skipped, while isHistorySync distinguishes live vs backfill.
+      const isHistoryUpsert = type !== 'notify';
       for (const msg of messages) {
         try {
-          await processAndQueueMessage(msg, socket, false);
+          await processAndQueueMessage(msg, socket, isHistoryUpsert);
         } catch (err) {
           console.error(`[Baileys][${paths.companyId}] Error processing incoming message:`, err);
         }

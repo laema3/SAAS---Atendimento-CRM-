@@ -1059,6 +1059,7 @@ export async function saveCompanyWorkspaceRecord(
       }
       if (
         mid.startsWith('sys-reopen-manual-') ||
+        mid.startsWith('sys-reopen-client-') ||
         mid.startsWith('sys-reopen-') ||
         mid.startsWith('sys-claim-') ||
         mid.startsWith('msg-claim-')
@@ -1067,7 +1068,9 @@ export async function saveCompanyWorkspaceRecord(
       }
       return (
         m.sender === 'system' &&
-        (mtxt.startsWith('Conversa reaberta') || mtxt.startsWith('Atendimento assumido por '))
+        (mtxt.startsWith('Conversa reaberta') ||
+          mtxt.startsWith('Nova mensagem do cliente — conversa aberta') ||
+          mtxt.startsWith('Atendimento assumido por '))
       );
     };
 
