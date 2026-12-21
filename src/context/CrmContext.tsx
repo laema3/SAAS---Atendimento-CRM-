@@ -216,6 +216,20 @@ function isClosingSystemMessage(m?: Partial<ChatMessage> | null): boolean {
   return false;
 }
 
+function isLegacyAutoCloseReason(reason?: string | null): boolean {
+  if (!reason || typeof reason !== 'string') return false;
+  const norm = reason
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+  return (
+    norm.includes('encerrado automaticamente') ||
+    norm.includes('fim do dia') ||
+    norm.includes('autoclose')
+  );
+}
+
 function getEffectiveConvClosedAtMs(conv?: Partial<Conversation> | null): number {
   if (!conv) return 0;
   let best =
@@ -3062,6 +3076,18 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           closedSource.closedAt || lastMsgObj?.timestamp || baseConv.closedAt;
         const resolvedClosedByVal =
           closedSource.closedBy || closedSource.lastClosedBy || 'Atendente';
+        const fallbackClosedMsgTs = mergedMsgs.reduce(
+          (acc, m) => Math.max(acc, getReliableMessageEpochMs(m)),
+          0
+        );
+        const resolvedClosedAtMs =
+          maxClosedAtMs ||
+          (typeof closedSource.closedAtMs === 'number' &&
+          closedSource.closedAtMs > 946_684_800_000
+            ? closedSource.closedAtMs
+            : 0) ||
+          fallbackClosedMsgTs ||
+          undefined;
         const resolvedConv: Conversation = closedByLifecycle
           ? {
               ...lc,
@@ -3074,7 +3100,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               aiTriageStatus: undefined,
               aiTriageTurns: 0,
               closedAt: resolvedClosedAtVal,
-              closedAtMs: maxClosedAtMs || closedSource.closedAtMs || Date.now(),
+              closedAtMs: resolvedClosedAtMs,
               closedBy: resolvedClosedByVal,
               lastClosedAt:
                 resolvedClosedAtVal ||
@@ -3414,19 +3440,28 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               getEffectiveConvClosedAtMs(rc),
               isRecentlyClosedLocally && recentCloseRec ? recentCloseRec.closedAtMs : 0
             );
-            // ONLY an explicit manual attendant reopen/claim AFTER closure may reopen a finalized chat.
-            // Incoming client messages NEVER reopen closed conversations.
-            const hasManualReopenAfterClose = mergedMsgs.some((m) => {
-              if (!m) return false;
-              if (!isReopenLifecycleMessage(m) && !isClaimLifecycleMessage(m)) return false;
-              const ts = getReliableMessageEpochMs(m);
-              if (ts <= 0) return false;
-              return maxClosedAtMs > 0 ? ts > maxClosedAtMs + 1000 : true;
-            });
+            const rcIsDefunctAutoClose =
+              rc.status === 'finalizada' &&
+              lc.status !== 'finalizada' &&
+              !isRecentlyClosedLocally &&
+              isLegacyAutoCloseReason(rc.closingReason);
+            const hasManualReopenAfterClose =
+              (typeof lc.reopenedAtMs === 'number' &&
+                lc.reopenedAtMs > maxClosedAtMs) ||
+              (typeof rc.reopenedAtMs === 'number' &&
+                rc.reopenedAtMs > maxClosedAtMs) ||
+              mergedMsgs.some((m) => {
+                if (!m) return false;
+                if (!isReopenLifecycleMessage(m) && !isClaimLifecycleMessage(m)) return false;
+                const ts = getReliableMessageEpochMs(m);
+                if (ts <= 0) return false;
+                return maxClosedAtMs > 0 ? ts > maxClosedAtMs + 1000 : true;
+              });
             const isManuallyClosed =
-              isConversationLatestLifecycleClosed(mergedMsgs) ||
-              ((isRecentlyClosedLocally || lc.status === 'finalizada' || rc.status === 'finalizada') &&
-                !hasManualReopenAfterClose);
+              !rcIsDefunctAutoClose &&
+              (isConversationLatestLifecycleClosed(mergedMsgs) ||
+                ((isRecentlyClosedLocally || lc.status === 'finalizada' || rc.status === 'finalizada') &&
+                  !hasManualReopenAfterClose));
 
             const lcTransfers = lc.transfersCount || 0;
             const rcTransfers = rc.transfersCount || 0;
@@ -3496,6 +3531,18 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               closedSource.closedAt || lastMsgObj?.timestamp || baseConv.closedAt;
             const resolvedClosedByVal =
               closedSource.closedBy || closedSource.lastClosedBy || 'Usuário';
+            const fallbackClosedMsgTs = mergedMsgs.reduce(
+              (acc, m) => Math.max(acc, getReliableMessageEpochMs(m)),
+              0
+            );
+            const resolvedClosedAtMs =
+              maxClosedAtMs ||
+              (typeof closedSource.closedAtMs === 'number' &&
+              closedSource.closedAtMs > 946_684_800_000
+                ? closedSource.closedAtMs
+                : 0) ||
+              fallbackClosedMsgTs ||
+              undefined;
 
             convMap.set(
               rc.id,
@@ -3511,7 +3558,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     aiTriageStatus: undefined,
                     aiTriageTurns: 0,
                     closedAt: resolvedClosedAtVal,
-                    closedAtMs: maxClosedAtMs || closedSource.closedAtMs || Date.now(),
+                    closedAtMs: resolvedClosedAtMs,
                     closedBy: resolvedClosedByVal,
                     lastClosedAt:
                       resolvedClosedAtVal ||
@@ -3590,6 +3637,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         for (const cv of convMap.values()) {
           if (cv.status !== 'finalizada') continue;
+          // Never propagate defunct automatic end-of-day closures across duplicate conversations
+          if (isLegacyAutoCloseReason(cv.closingReason)) continue;
           const cvClosedMs = getEffectiveConvClosedAtMs(cv) || 1;
           const ct = contactMap.get(cv.contactId);
           const pk = phoneMatchKey(ct?.phone || ct?.whatsappJid || cv.contactId || '');
@@ -3619,13 +3668,15 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               (cv.contactId ? closedMetaByKey.get(`ct:${cv.contactId}`) : undefined) ||
               (pk ? closedMetaByKey.get(`ph:${pk}`) : undefined);
             if (!match) continue;
-            // Only an explicit manual attendant reopen/claim after closure keeps a duplicate open
+            // Keep open if reopened/claimed after closure OR if reopenedAtMs is newer than closure
+            const hasNewerReopenField =
+              typeof cv.reopenedAtMs === 'number' && cv.reopenedAtMs > match.closedAtMs;
             const hasManualReopen = (cv.messages || []).some((m) => {
               if (!isReopenLifecycleMessage(m) && !isClaimLifecycleMessage(m)) return false;
               const ts = getReliableMessageEpochMs(m);
               return ts > match.closedAtMs + 1000;
             });
-            if (hasManualReopen) continue;
+            if (hasNewerReopenField || hasManualReopen) continue;
             convMap.set(cidKey, {
               ...cv,
               status: 'finalizada',
@@ -4913,15 +4964,37 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       // A genuine brand-new real-time client message arriving AFTER closure MUST open
       // straight into the Inbox (TODAS / FILA) with the timer reset to zero — never buried in FECHADAS.
-      // History syncs, reconnect backfills (isHistorySync), fromMe echoes, and older messages NEVER reopen.
+      // History syncs, old reconnect backfills (isHistorySync), fromMe echoes, and older messages NEVER reopen.
+      const nowArrivalMs = Date.now();
+      const arrivalQueuedMs =
+        typeof msg.queuedAt === 'number' && msg.queuedAt > 946_684_800_000
+          ? msg.queuedAt
+          : nowArrivalMs;
+      const isExistingDefunctAutoClose = Boolean(
+        existingConvForCheck?.status === 'finalizada' &&
+          isLegacyAutoCloseReason(existingConvForCheck.closingReason)
+      );
+      const justManuallyClosedSecondsAgo = Boolean(
+        isClosedByRecentGuard &&
+          recentlyClosedForIncoming &&
+          !isLegacyAutoCloseReason(recentlyClosedForIncoming.closingReason) &&
+          nowArrivalMs - recentlyClosedForIncoming.closedAtMs < 5_000 &&
+          msg.timestamp <= recentlyClosedForIncoming.closedAtMs + 2_000
+      );
       const isGenuineNewClientArrival =
         !silentHistory &&
         !isFromMeMsg &&
         !isHistorySyncMsg &&
+        !justManuallyClosedSecondsAgo &&
         msg.timestamp > 946_684_800_000 &&
-        (fallbackLegacyCloseMs > 0
-          ? msg.timestamp > fallbackLegacyCloseMs + 15_000
-          : msg.timestamp >= Date.now() - 24 * 60 * 60 * 1000);
+        (isExistingDefunctAutoClose
+          ? Math.abs(nowArrivalMs - msg.timestamp) <= 24 * 60 * 60 * 1000
+          : fallbackLegacyCloseMs > 0
+          ? msg.timestamp > fallbackLegacyCloseMs + 2_000 ||
+            (arrivalQueuedMs > fallbackLegacyCloseMs + 2_000 &&
+              msg.timestamp >= fallbackLegacyCloseMs - 90_000 &&
+              Math.abs(nowArrivalMs - msg.timestamp) <= 15 * 60 * 1000)
+          : msg.timestamp >= nowArrivalMs - 24 * 60 * 60 * 1000);
 
       if (
         (existingConvForCheck?.status === 'finalizada' || isClosedByRecentGuard) &&
@@ -5240,7 +5313,7 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           conv.lastMessage = newestMsg.text || conv.lastMessage;
           conv.lastMessageTime = newestMsg.timestamp || conv.lastMessageTime;
         }
-        if (oldestMsg && oldestMsg.timestamp) {
+        if (oldestMsg && oldestMsg.timestamp && !conv.reopenedAtMs) {
           conv.startedAt = oldestMsg.timestamp;
         }
       }
@@ -6673,10 +6746,14 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ? getEffectiveConvClosedAtMs(existingConvBefore)
             : 0;
           const metaMsgTs = msg.timestamp || Date.now();
-          const isGenuineNewMetaArrival =
-            metaCloseMs > 0
-              ? metaMsgTs > metaCloseMs + 15_000
-              : Date.now() - metaMsgTs < 24 * 60 * 60 * 1000;
+          const isMetaDefunctAutoClose = Boolean(
+            wasFinishedMeta && isLegacyAutoCloseReason(existingConvBefore?.closingReason)
+          );
+          const isGenuineNewMetaArrival = isMetaDefunctAutoClose
+            ? Math.abs(Date.now() - metaMsgTs) <= 24 * 60 * 60 * 1000
+            : metaCloseMs > 0
+            ? metaMsgTs > metaCloseMs + 2_000
+            : Date.now() - metaMsgTs < 24 * 60 * 60 * 1000;
           const shouldReopenMeta = Boolean(wasFinishedMeta && isGenuineNewMetaArrival);
           const resolvedConvId =
             existingConvBefore?.id ||

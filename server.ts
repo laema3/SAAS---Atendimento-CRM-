@@ -3254,11 +3254,28 @@ async function startBaileysSession(forceFresh = false): Promise<void> {
     });
 
     socket.ev.on('messages.upsert', async ({ messages, type }) => {
-      // Only 'notify' represents genuine real-time arrivals; 'append' is history/reconnect sync.
-      // Both get monotonic queuedAt so nothing is skipped, while isHistorySync distinguishes live vs backfill.
-      const isHistoryUpsert = type !== 'notify';
+      // 'notify' is always a genuine real-time arrival.
+      // 'append' is usually reconnect/history sync, EXCEPT when WhatsApp flushes brand-new
+      // client messages sent within the last 15 minutes right after a reconnect/restart.
+      const nowMs = Date.now();
       for (const msg of messages) {
         try {
+          let isHistoryUpsert = type !== 'notify';
+          if (isHistoryUpsert && !msg.key?.fromMe) {
+            const rawTs = msg.messageTimestamp as any;
+            const tsSec =
+              typeof rawTs === 'number'
+                ? rawTs
+                : typeof rawTs === 'string'
+                ? Number(rawTs)
+                : rawTs && typeof rawTs === 'object' && typeof rawTs.low === 'number'
+                ? rawTs.low
+                : 0;
+            const msgMs = tsSec > 0 ? tsSec * 1000 : 0;
+            if (msgMs > 946_684_800_000 && Math.abs(nowMs - msgMs) <= 15 * 60 * 1000) {
+              isHistoryUpsert = false;
+            }
+          }
           await processAndQueueMessage(msg, socket, isHistoryUpsert);
         } catch (err) {
           console.error(`[Baileys][${paths.companyId}] Error processing incoming message:`, err);

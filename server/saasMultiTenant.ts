@@ -1014,6 +1014,27 @@ export async function saveCompanyWorkspaceRecord(
             .toLowerCase()
         : '';
 
+    const isLegacyAutoCloseReasonServer = (raw: unknown): boolean => {
+      const norm = normalizeServerMsgText(raw);
+      if (!norm) return false;
+      return (
+        norm.includes('encerrado automaticamente') ||
+        norm.includes('fim do dia') ||
+        norm.includes('autoclose')
+      );
+    };
+
+    const isServerAutoCloseMsg = (m: Record<string, unknown>): boolean => {
+      const mid = typeof m.id === 'string' ? m.id : '';
+      const mtxt = normalizeServerMsgText(m.text);
+      return (
+        mid.startsWith('sys-autoclose-') ||
+        mid.startsWith('msg-autoclose-') ||
+        mtxt.includes('encerrado automaticamente') ||
+        mtxt.includes('fim do dia')
+      );
+    };
+
     const isServerClosingMsg = (m: Record<string, unknown>): boolean => {
       const mid = typeof m.id === 'string' ? m.id : '';
       const mtxt = typeof m.text === 'string' ? m.text : '';
@@ -1150,13 +1171,22 @@ export async function saveCompanyWorkspaceRecord(
         continue;
       }
 
-      // Union messages by id, preserving deletions (tombstones) and latest edits
+      // Union messages by id, preserving deletions (tombstones) and latest edits.
+      // Reject defunct automatic end-of-day closures sent by outdated/unreloaded browser tabs.
       const existingMsgs = Array.isArray(ec.messages)
         ? (ec.messages as Record<string, unknown>[])
         : [];
-      const incomingMsgs = Array.isArray(ic.messages)
+      const rawIncomingMsgs = Array.isArray(ic.messages)
         ? (ic.messages as Record<string, unknown>[])
         : [];
+      const icIsDefunctAutoClose =
+        ic.status === 'finalizada' &&
+        ec.status !== 'finalizada' &&
+        (isLegacyAutoCloseReasonServer(ic.closingReason) ||
+          rawIncomingMsgs.some((m) => m && isServerAutoCloseMsg(m)));
+      const incomingMsgs = icIsDefunctAutoClose
+        ? rawIncomingMsgs.filter((m) => !m || !isServerAutoCloseMsg(m))
+        : rawIncomingMsgs;
       const msgIdxById = new Map<string, number>();
       const mergedMsgs: Record<string, unknown>[] = [];
       for (const m of [...existingMsgs, ...incomingMsgs]) {
@@ -1243,12 +1273,16 @@ export async function saveCompanyWorkspaceRecord(
         0
       );
       const maxClosedAtMs = Math.max(
-        typeof ic.closedAtMs === 'number' ? ic.closedAtMs : 0,
+        !icIsDefunctAutoClose && typeof ic.closedAtMs === 'number' ? ic.closedAtMs : 0,
         typeof ec.closedAtMs === 'number' ? ec.closedAtMs : 0,
         latestClosingMsgTs
       );
-      // ONLY an explicit manual attendant reopen or claim AFTER the closing timestamp
-      // may transition a finalized conversation back to open. Client messages NEVER reopen it.
+      const latestMsgEpochForLegacyClose = trimmedMsgs.reduce(
+        (acc, m) => Math.max(acc, extractMsgTs(m)),
+        0
+      );
+      // Explicit manual attendant reopen/claim OR validated live-client reopen marker AFTER closure
+      // transitions a finalized conversation back to open.
       const hasManualReopenAfterClose =
         trimmedMsgs.some((m) => {
           if (!isServerReopenOrClaimMsg(m)) return false;
@@ -1256,21 +1290,31 @@ export async function saveCompanyWorkspaceRecord(
           if (ts <= 0) return false;
           return maxClosedAtMs > 0 ? ts > maxClosedAtMs + 1000 : true;
         });
-      const eitherFinalized = ic.status === 'finalizada' || ec.status === 'finalizada';
+      const eitherFinalized =
+        (!icIsDefunctAutoClose && ic.status === 'finalizada') || ec.status === 'finalizada';
       const closedNow =
-        isLatestClosed(trimmedMsgs) ||
-        (eitherFinalized && !hasManualReopenAfterClose);
+        !icIsDefunctAutoClose &&
+        (isLatestClosed(trimmedMsgs) ||
+          (eitherFinalized && !hasManualReopenAfterClose));
       const closedSrc =
+        !icIsDefunctAutoClose &&
         ic.status === 'finalizada' &&
         (Number(ic.closedAtMs) || 0) >= (Number(ec.closedAtMs) || 0)
           ? ic
           : ec.status === 'finalizada'
           ? ec
-          : ic.status === 'finalizada'
+          : !icIsDefunctAutoClose && ic.status === 'finalizada'
           ? ic
           : baseConv;
       const mergedClosedAt = closedSrc.closedAt || lastMsg?.timestamp || baseConv.closedAt;
       const mergedClosedBy = closedSrc.closedBy || closedSrc.lastClosedBy || 'Atendente';
+      const resolvedClosedAtMs =
+        maxClosedAtMs ||
+        (typeof closedSrc.closedAtMs === 'number' && closedSrc.closedAtMs > 946_684_800_000
+          ? closedSrc.closedAtMs
+          : 0) ||
+        latestMsgEpochForLegacyClose ||
+        undefined;
 
       convById.set(
         ic.id,
@@ -1287,7 +1331,7 @@ export async function saveCompanyWorkspaceRecord(
               aiTriageStatus: undefined,
               aiTriageTurns: 0,
               closedAt: mergedClosedAt,
-              closedAtMs: maxClosedAtMs || closedSrc.closedAtMs || Date.now(),
+              closedAtMs: resolvedClosedAtMs,
               closedBy: mergedClosedBy,
               lastClosedAt:
                 mergedClosedAt ||
@@ -1373,6 +1417,8 @@ export async function saveCompanyWorkspaceRecord(
     >();
     for (const cv of convById.values()) {
       if (cv.status !== 'finalizada') continue;
+      // Never propagate defunct automatic end-of-day closures across duplicate conversations
+      if (isLegacyAutoCloseReasonServer(cv.closingReason)) continue;
       const cvMsgs = Array.isArray(cv.messages) ? (cv.messages as Record<string, unknown>[]) : [];
       const cvClosedMs =
         Math.max(
@@ -1407,13 +1453,15 @@ export async function saveCompanyWorkspaceRecord(
           (pk.length >= 8 ? closedByPhoneOrContact.get(`ph:${pk}`) : undefined);
         if (!match) continue;
         const cvMsgs = Array.isArray(cv.messages) ? (cv.messages as Record<string, unknown>[]) : [];
-        // Only an explicit manual attendant reopen/claim after closure keeps the duplicate open
+        // Keep open if reopened/claimed after closure OR if reopenedAtMs is newer than closure
+        const hasNewerReopenField =
+          typeof cv.reopenedAtMs === 'number' && cv.reopenedAtMs > match.closedAtMs;
         const hasNewerManualReopen = cvMsgs.some((m) => {
           if (!isServerReopenOrClaimMsg(m)) return false;
           const ts = extractMsgTs(m);
           return ts > match.closedAtMs + 1000;
         });
-        if (hasNewerManualReopen) continue;
+        if (hasNewerReopenField || hasNewerManualReopen) continue;
         const maxMsgTs = cvMsgs.reduce((acc, m) => Math.max(acc, extractMsgTs(m)), 0);
         const safeCloseTs = Math.max(match.closedAtMs, maxMsgTs + 1000);
         const closeSysId = `sys-close-${safeCloseTs}`;
