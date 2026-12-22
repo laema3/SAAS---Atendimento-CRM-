@@ -5056,13 +5056,16 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             .trim()
             .toLowerCase();
           const duplicateOutbound = conv.messages.some((m) => {
-            if (m.sender === 'client') return false;
             const existingNorm = (m.text || '')
               .replace(/\s+/g, ' ')
               .replace(/\*/g, '')
               .trim()
               .toLowerCase();
             if (!normOutboundTxt || existingNorm !== normOutboundTxt) return false;
+            if (m.sender === 'client' && (m.text || '').includes('Olá,') && (m.text || '').includes('Meu nome é')) {
+              return true; // Match locally added claim greeting message
+            }
+            if (m.sender === 'client') return false;
             const existingTs =
               typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
                 ? m.timestampMs
