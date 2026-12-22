@@ -1179,17 +1179,18 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
     }
   }
 
-  // Deduplicate conversations that refer to the same phone number so incoming messages never split across two threads
+  // Deduplicate conversations that refer to the same phone number or contactId so incoming messages never split across two threads
   const convByPhoneOrId = new Map<string, Conversation>();
   for (const conv of mappedConversations) {
     if (!conv || !conv.id) continue;
     const ct = baseContacts.find((c) => c.id === conv.contactId);
     const pKey = ct ? phoneMatchKey(ct.phone) : phoneMatchKey(conv.contactId || '');
-    const dedupeKey = pKey ? `phone:${pKey}` : `id:${conv.id}`;
+    const dedupeKey = pKey ? `phone:${pKey}` : conv.contactId ? `ct:${conv.contactId}` : `id:${conv.id}`;
 
-    const existing = convByPhoneOrId.get(dedupeKey);
+    const existing = convByPhoneOrId.get(dedupeKey) || (conv.contactId ? convByPhoneOrId.get(`ct:${conv.contactId}`) : undefined);
     if (!existing) {
       convByPhoneOrId.set(dedupeKey, conv);
+      if (conv.contactId) convByPhoneOrId.set(`ct:${conv.contactId}`, conv);
     } else {
       const combinedMessages = mergeMessages(existing.messages, conv.messages).sort(
         (a, b) => {
