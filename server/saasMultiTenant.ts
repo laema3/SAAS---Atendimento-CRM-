@@ -473,6 +473,493 @@ export function getCachedWorkspaceTimestamps(
   return workspaceTimestampCache.get(companyId) || null;
 }
 
+function serverExtractMsgEpochMs(m: Record<string, unknown>): number {
+  if (typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000) {
+    return m.timestampMs;
+  }
+  const id = typeof m.id === 'string' ? m.id : '';
+  const match = id.match(/(?:msg|sys|m|wa|claim|close|reopen)[^\d]*(\d{13})/);
+  if (match) {
+    const parsed = Number(match[1]);
+    if (parsed > 946_684_800_000) return parsed;
+  }
+  const tsStr = typeof m.timestamp === 'string' ? m.timestamp.trim() : '';
+  const brMatch = tsStr.match(
+    /(\d{2})\/(\d{2})\/(\d{4})(?:\D+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/
+  );
+  if (brMatch) {
+    const parsedUtc = Date.UTC(
+      Number(brMatch[3]),
+      Number(brMatch[2]) - 1,
+      Number(brMatch[1]),
+      (brMatch[4] ? Number(brMatch[4]) : 0) + 3,
+      brMatch[5] ? Number(brMatch[5]) : 0,
+      brMatch[6] ? Number(brMatch[6]) : 0,
+      0
+    );
+    if (Number.isFinite(parsedUtc) && parsedUtc > 946_684_800_000) {
+      return parsedUtc;
+    }
+  }
+  return 0;
+}
+
+function serverCanonicalPhoneKey(raw: unknown): string {
+  const str = typeof raw === 'string' ? raw : '';
+  if (!str || str.includes('@g.us') || str.includes('g.us')) return '';
+  const digits = str.replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('55') && digits.length === 13 && digits[4] === '9') {
+    return `${digits.slice(0, 4)}${digits.slice(5)}`;
+  }
+  if (digits.startsWith('55') && digits.length === 12) {
+    return digits;
+  }
+  if (digits.length === 11 && digits[2] === '9') {
+    return `55${digits.slice(0, 2)}${digits.slice(3)}`;
+  }
+  if (digits.length === 10) {
+    return `55${digits}`;
+  }
+  return digits.length >= 10 ? digits : '';
+}
+
+function serverGetWaStanzaId(m: Record<string, unknown>): string {
+  if (typeof m.waMessageId === 'string' && m.waMessageId.trim()) {
+    return m.waMessageId.trim().replace(/^wa-in-/, '');
+  }
+  if (typeof m.id === 'string' && m.id.startsWith('wa-in-')) {
+    return m.id.slice('wa-in-'.length).trim();
+  }
+  return '';
+}
+
+function serverParseAgentEchoHeader(txt: string): { headerName: string; cleanBody: string } {
+  const match = txt.match(/^\*([^*\n:]{1,60}):\*\s*\r?\n([\s\S]*)$/);
+  if (match) {
+    return { headerName: match[1].trim(), cleanBody: match[2] };
+  }
+  return { headerName: '', cleanBody: txt };
+}
+
+function serverNormCompareText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function serverMergeMessagePair(
+  prev: Record<string, unknown>,
+  next: Record<string, unknown>
+): Record<string, unknown> {
+  const prevId = typeof prev.id === 'string' ? prev.id : '';
+  const nextId = typeof next.id === 'string' ? next.id : '';
+  const prevIsEcho = prevId.startsWith('wa-in-');
+  const nextIsEcho = nextId.startsWith('wa-in-');
+  const isDeleted = Boolean(prev.deleted || next.deleted);
+
+  if (prev.sender === 'agent' && next.sender === 'agent' && prevIsEcho !== nextIsEcho) {
+    const crm = prevIsEcho ? next : prev;
+    const echo = prevIsEcho ? prev : next;
+    const echoParsed = serverParseAgentEchoHeader(
+      typeof echo.text === 'string' ? echo.text : ''
+    );
+    const stanzaId = serverGetWaStanzaId(crm) || serverGetWaStanzaId(echo);
+    if (isDeleted) {
+      return {
+        ...echo,
+        ...crm,
+        id: crm.id,
+        waMessageId: stanzaId || undefined,
+        deleted: true,
+        deletedAt:
+          Math.max(
+            typeof prev.deletedAt === 'number' ? prev.deletedAt : 0,
+            typeof next.deletedAt === 'number' ? next.deletedAt : 0
+          ) || Date.now(),
+        text: 'Mensagem apagada',
+        mediaUrl: undefined,
+        fileName: undefined,
+      };
+    }
+    return {
+      ...echo,
+      ...crm,
+      id: crm.id,
+      sender: 'agent',
+      senderName:
+        crm.senderName || echo.senderName || echoParsed.headerName || undefined,
+      text: crm.text ?? echoParsed.cleanBody,
+      waMessageId: stanzaId || undefined,
+      mediaUrl: crm.mediaUrl || echo.mediaUrl,
+      fileName: crm.fileName || echo.fileName,
+      replyTo: crm.replyTo || echo.replyTo,
+      timestamp: crm.timestamp || echo.timestamp,
+      timestampMs: crm.timestampMs || echo.timestampMs,
+    };
+  }
+
+  if (isDeleted) {
+    return {
+      ...prev,
+      ...next,
+      deleted: true,
+      deletedAt:
+        Math.max(
+          typeof prev.deletedAt === 'number' ? prev.deletedAt : 0,
+          typeof next.deletedAt === 'number' ? next.deletedAt : 0
+        ) || Date.now(),
+      text: 'Mensagem apagada',
+      mediaUrl: undefined,
+      fileName: undefined,
+    };
+  }
+
+  const prevEditedAt = typeof prev.editedAt === 'number' ? prev.editedAt : 0;
+  const nextEditedAt = typeof next.editedAt === 'number' ? next.editedAt : 0;
+  const usePrevEdit =
+    Boolean(prev.edited) && (!next.edited || prevEditedAt >= nextEditedAt);
+  const stanzaId = serverGetWaStanzaId(next) || serverGetWaStanzaId(prev);
+  return {
+    ...prev,
+    ...next,
+    senderName: prev.senderName || next.senderName,
+    text: usePrevEdit ? prev.text : next.text ?? prev.text,
+    edited: Boolean(prev.edited || next.edited) || undefined,
+    editedAt: Math.max(prevEditedAt, nextEditedAt) || undefined,
+    waMessageId: stanzaId || undefined,
+    mediaUrl: prev.mediaUrl || next.mediaUrl,
+    fileName: prev.fileName || next.fileName,
+    replyTo: prev.replyTo || next.replyTo,
+    audioTranscription: next.audioTranscription || prev.audioTranscription,
+    audioTranscribedAt: next.audioTranscribedAt || prev.audioTranscribedAt,
+  };
+}
+
+function deduplicateServerMessagesList(
+  rawMsgs: unknown[]
+): { messages: Record<string, unknown>[]; changed: boolean } {
+  const out: Record<string, unknown>[] = [];
+  const idxById = new Map<string, number>();
+  const idxByWaId = new Map<string, number>();
+  let changed = false;
+
+  for (const raw of rawMsgs) {
+    if (!raw || typeof raw !== 'object') {
+      changed = true;
+      continue;
+    }
+    const m = raw as Record<string, unknown>;
+    const mid = typeof m.id === 'string' ? m.id : '';
+    if (!mid) {
+      changed = true;
+      continue;
+    }
+
+    const existingById = idxById.get(mid);
+    if (existingById !== undefined) {
+      changed = true;
+      const merged = serverMergeMessagePair(out[existingById], m);
+      out[existingById] = merged;
+      const wId = serverGetWaStanzaId(merged);
+      if (wId) idxByWaId.set(wId, existingById);
+      continue;
+    }
+
+    const waId = serverGetWaStanzaId(m);
+    if (waId && idxByWaId.has(waId)) {
+      const existingByWa = idxByWaId.get(waId)!;
+      changed = true;
+      const merged = serverMergeMessagePair(out[existingByWa], m);
+      out[existingByWa] = merged;
+      idxById.set(mid, existingByWa);
+      if (typeof merged.id === 'string') idxById.set(merged.id, existingByWa);
+      continue;
+    }
+
+    if (m.sender === 'agent') {
+      const mIsEcho = mid.startsWith('wa-in-');
+      let matchedIdx = -1;
+      for (let i = out.length - 1; i >= 0; i -= 1) {
+        const cand = out[i];
+        if (cand.sender !== 'agent') continue;
+        const candId = typeof cand.id === 'string' ? cand.id : '';
+        const candIsEcho = candId.startsWith('wa-in-');
+        if (mIsEcho === candIsEcho) continue;
+
+        const crm = mIsEcho ? cand : m;
+        const echo = mIsEcho ? m : cand;
+        if (serverGetWaStanzaId(crm)) continue;
+
+        const crmBody = serverNormCompareText(crm.text);
+        const echoRaw = serverNormCompareText(echo.text);
+        const echoParsed = serverParseAgentEchoHeader(
+          typeof echo.text === 'string' ? echo.text : ''
+        );
+        const echoClean = serverNormCompareText(echoParsed.cleanBody);
+        const crmSender = serverNormCompareText(crm.senderName);
+        const echoHeader = serverNormCompareText(echoParsed.headerName);
+
+        const textMatch =
+          crmBody.length > 0 &&
+          (crmBody === echoRaw ||
+            (crmBody === echoClean &&
+              (!crmSender || !echoHeader || crmSender === echoHeader)));
+        const mediaMatch =
+          Boolean(crm.type && crm.type !== 'text') &&
+          crm.type === echo.type &&
+          serverNormCompareText(crm.fileName || crm.text) ===
+            serverNormCompareText(echo.fileName || echo.text);
+
+        if (!textMatch && !mediaMatch) continue;
+
+        const crmTsStr = typeof crm.timestamp === 'string' ? crm.timestamp.trim() : '';
+        const echoTsStr = typeof echo.timestamp === 'string' ? echo.timestamp.trim() : '';
+        const sameTsStr = Boolean(crmTsStr && crmTsStr === echoTsStr);
+        const crmEpoch = serverExtractMsgEpochMs(crm);
+        const echoEpoch = serverExtractMsgEpochMs(echo);
+        const closeEpoch =
+          crmEpoch > 0 && echoEpoch > 0 && Math.abs(crmEpoch - echoEpoch) <= 10 * 60_000;
+
+        if (sameTsStr || closeEpoch) {
+          matchedIdx = i;
+          break;
+        }
+      }
+
+      if (matchedIdx >= 0) {
+        changed = true;
+        const merged = serverMergeMessagePair(out[matchedIdx], m);
+        out[matchedIdx] = merged;
+        idxById.set(mid, matchedIdx);
+        if (typeof merged.id === 'string') idxById.set(merged.id, matchedIdx);
+        const mergedWa = serverGetWaStanzaId(merged);
+        if (mergedWa) idxByWaId.set(mergedWa, matchedIdx);
+        continue;
+      }
+    }
+
+    if (m.sender === 'system') {
+      const mtxt = typeof m.text === 'string' ? m.text : '';
+      const isClientReopen =
+        mid.startsWith('sys-reopen-client-') ||
+        mtxt.startsWith('Nova mensagem do cliente — conversa aberta');
+      if (isClientReopen) {
+        const waAnchor = mid.match(/(wa-in-.+)$/)?.[1] || '';
+        const mEpoch = serverExtractMsgEpochMs(m);
+        const mTsStr = typeof m.timestamp === 'string' ? m.timestamp.trim() : '';
+        const dupReopen = out.some((cand) => {
+          if (cand.sender !== 'system') return false;
+          const cid = typeof cand.id === 'string' ? cand.id : '';
+          const ctxt = typeof cand.text === 'string' ? cand.text : '';
+          if (
+            !cid.startsWith('sys-reopen-client-') &&
+            !ctxt.startsWith('Nova mensagem do cliente — conversa aberta')
+          ) {
+            return false;
+          }
+          if (waAnchor && cid.endsWith(waAnchor)) return true;
+          const cTsStr = typeof cand.timestamp === 'string' ? cand.timestamp.trim() : '';
+          if (mTsStr && mTsStr === cTsStr) return true;
+          const cEpoch = serverExtractMsgEpochMs(cand);
+          return mEpoch > 0 && cEpoch > 0 && Math.abs(mEpoch - cEpoch) <= 120_000;
+        });
+        if (dupReopen) {
+          changed = true;
+          continue;
+        }
+      }
+
+      const isClaimBanner =
+        mid.startsWith('sys-claim-') || mtxt.startsWith('Atendimento assumido por ');
+      if (isClaimBanner) {
+        const normClaim = serverNormCompareText(mtxt);
+        const mEpoch = serverExtractMsgEpochMs(m);
+        const mTsStr = typeof m.timestamp === 'string' ? m.timestamp.trim() : '';
+        const prevLast = out[out.length - 1];
+        if (prevLast && prevLast.sender === 'system') {
+          const pNorm = serverNormCompareText(prevLast.text);
+          const pTsStr =
+            typeof prevLast.timestamp === 'string' ? prevLast.timestamp.trim() : '';
+          const pEpoch = serverExtractMsgEpochMs(prevLast);
+          if (
+            normClaim &&
+            normClaim === pNorm &&
+            ((mTsStr && mTsStr === pTsStr) ||
+              (mEpoch > 0 && pEpoch > 0 && Math.abs(mEpoch - pEpoch) <= 60_000))
+          ) {
+            changed = true;
+            continue;
+          }
+        }
+      }
+    }
+
+    const newIdx = out.length;
+    out.push(m);
+    idxById.set(mid, newIdx);
+    if (waId) idxByWaId.set(waId, newIdx);
+  }
+
+  return { messages: out, changed };
+}
+
+function deduplicateServerWorkspaceRecords(
+  ws: Record<string, unknown> | null
+): { data: Record<string, unknown> | null; changed: boolean } {
+  if (!ws || typeof ws !== 'object' || !Array.isArray(ws.conversations)) {
+    return { data: ws, changed: false };
+  }
+
+  const rawContacts = Array.isArray(ws.contacts)
+    ? (ws.contacts as Record<string, unknown>[])
+    : [];
+  const contactById = new Map<string, Record<string, unknown>>();
+  for (const ct of rawContacts) {
+    if (ct && typeof ct === 'object' && typeof ct.id === 'string' && ct.id) {
+      contactById.set(ct.id, ct);
+    }
+  }
+
+  const rawConvs = ws.conversations as Record<string, unknown>[];
+  const dedupedConvs: Record<string, unknown>[] = [];
+  const idxById = new Map<string, number>();
+  const idxByLinePhone = new Map<string, number>();
+  const idxByLineContact = new Map<string, number>();
+  let changed = false;
+
+  const isPreferredConvId = (idA: string, idB: string): boolean => {
+    const aHas55 = /^conv-wa-(?:[^-]+-)?55\d{10,11}$/.test(idA);
+    const bHas55 = /^conv-wa-(?:[^-]+-)?55\d{10,11}$/.test(idB);
+    if (aHas55 !== bHas55) return aHas55;
+    return false;
+  };
+
+  for (const rawConv of rawConvs) {
+    if (!rawConv || typeof rawConv !== 'object' || typeof rawConv.id !== 'string' || !rawConv.id) {
+      changed = true;
+      continue;
+    }
+
+    const cid = rawConv.id;
+    const connId =
+      typeof rawConv.connectionId === 'string' && rawConv.connectionId.trim()
+        ? rawConv.connectionId.trim()
+        : 'default';
+    const contactId = typeof rawConv.contactId === 'string' ? rawConv.contactId : '';
+    const ct = contactId ? contactById.get(contactId) : undefined;
+    const isGroup = Boolean(
+      (typeof ct?.whatsappJid === 'string' && ct.whatsappJid.includes('@g.us')) ||
+        (typeof ct?.phone === 'string' && ct.phone.includes('g.us')) ||
+        contactId.includes('g.us')
+    );
+
+    const pKey = isGroup
+      ? ''
+      : serverCanonicalPhoneKey(ct?.phone) ||
+        serverCanonicalPhoneKey(ct?.whatsappJid) ||
+        serverCanonicalPhoneKey(contactId) ||
+        serverCanonicalPhoneKey(cid);
+
+    const linePhoneKey = pKey ? `${connId}:ph:${pKey}` : '';
+    const lineContactKey = contactId ? `${connId}:ct:${contactId}` : '';
+
+    const rawMsgs = Array.isArray(rawConv.messages) ? rawConv.messages : [];
+    const msgDedupe = deduplicateServerMessagesList(rawMsgs);
+    if (msgDedupe.changed) changed = true;
+
+    const existingIdx =
+      idxById.get(cid) ??
+      (linePhoneKey ? idxByLinePhone.get(linePhoneKey) : undefined) ??
+      (lineContactKey ? idxByLineContact.get(lineContactKey) : undefined);
+
+    if (existingIdx === undefined) {
+      const lastMsg = msgDedupe.messages[msgDedupe.messages.length - 1];
+      const cleanedConv: Record<string, unknown> = msgDedupe.changed
+        ? {
+            ...rawConv,
+            messages: msgDedupe.messages,
+            lastMessage:
+              (typeof lastMsg?.text === 'string' && lastMsg.text) || rawConv.lastMessage,
+            lastMessageTime:
+              (typeof lastMsg?.timestamp === 'string' && lastMsg.timestamp) ||
+              rawConv.lastMessageTime,
+          }
+        : rawConv;
+      const newIdx = dedupedConvs.length;
+      dedupedConvs.push(cleanedConv);
+      idxById.set(cid, newIdx);
+      if (linePhoneKey) idxByLinePhone.set(linePhoneKey, newIdx);
+      if (lineContactKey) idxByLineContact.set(lineContactKey, newIdx);
+    } else {
+      changed = true;
+      const prevConv = dedupedConvs[existingIdx];
+      const prevMsgs = Array.isArray(prevConv.messages)
+        ? (prevConv.messages as unknown[])
+        : [];
+      const combinedDedupe = deduplicateServerMessagesList([
+        ...prevMsgs,
+        ...msgDedupe.messages,
+      ]);
+      const sortedMsgs = combinedDedupe.messages
+        .sort((a, b) => serverExtractMsgEpochMs(a) - serverExtractMsgEpochMs(b))
+        .slice(-120);
+      const lastMsg = sortedMsgs[sortedMsgs.length - 1];
+
+      const prevClaimed = Boolean(prevConv.claimedByAssignee && prevConv.assigneeId);
+      const nextClaimed = Boolean(rawConv.claimedByAssignee && rawConv.assigneeId);
+      const preferNext =
+        (Number(rawConv.transfersCount) || 0) > (Number(prevConv.transfersCount) || 0) ||
+        (nextClaimed && !prevClaimed) ||
+        (rawConv.status === 'aberta' && prevConv.status === 'finalizada');
+      const primary = preferNext ? rawConv : prevConv;
+      const secondary = preferNext ? prevConv : rawConv;
+      const prevId = String(prevConv.id);
+      const canonicalId = isPreferredConvId(cid, prevId)
+        ? cid
+        : isPreferredConvId(prevId, cid)
+        ? prevId
+        : String(primary.id);
+
+      const mergedConv: Record<string, unknown> = {
+        ...secondary,
+        ...primary,
+        id: canonicalId,
+        contactId: primary.contactId || secondary.contactId,
+        transfersCount: Math.max(
+          Number(prevConv.transfersCount) || 0,
+          Number(rawConv.transfersCount) || 0
+        ),
+        messages: sortedMsgs,
+        lastMessage:
+          (typeof lastMsg?.text === 'string' && lastMsg.text) ||
+          primary.lastMessage ||
+          secondary.lastMessage,
+        lastMessageTime:
+          (typeof lastMsg?.timestamp === 'string' && lastMsg.timestamp) ||
+          primary.lastMessageTime ||
+          secondary.lastMessageTime,
+      };
+
+      dedupedConvs[existingIdx] = mergedConv;
+      idxById.set(cid, existingIdx);
+      idxById.set(canonicalId, existingIdx);
+      if (linePhoneKey) idxByLinePhone.set(linePhoneKey, existingIdx);
+      if (lineContactKey) idxByLineContact.set(lineContactKey, existingIdx);
+    }
+  }
+
+  return {
+    data: changed ? { ...ws, conversations: dedupedConvs } : ws,
+    changed,
+  };
+}
+
 export async function loadCompanyWorkspaceRecord(
   rawCompanyId: string,
   authBaseDir: string,
@@ -554,7 +1041,7 @@ export async function loadCompanyWorkspaceRecord(
           ? { ...cfgRec.payload, users: wsRec!.payload!.users }
           : cfgRec?.payload || {};
 
-      const wsMig = wsRec?.payload
+      const wsPassMig = wsRec?.payload
         ? migrateLaemaMasterPassword({
             ...wsRec.payload,
             ...cfgOverlay,
@@ -563,6 +1050,11 @@ export async function loadCompanyWorkspaceRecord(
         : cfgRec?.payload
         ? migrateLaemaMasterPassword({ ...cfgOverlay, id: paths.companyId })
         : { data: null, changed: false };
+      const wsDedupe = deduplicateServerWorkspaceRecords(wsPassMig.data);
+      const wsMig = {
+        data: wsDedupe.data,
+        changed: wsPassMig.changed || wsDedupe.changed,
+      };
       const cfgMig = migrateLaemaMasterPassword(cfgRec?.payload || null);
       const updatedAt = Math.max(wsRec?.updatedAt || 0, cfgRec?.updatedAt || 0);
       const configUpdatedAt = cfgRec?.updatedAt || updatedAt;
@@ -612,7 +1104,7 @@ export async function loadCompanyWorkspaceRecord(
           ? { ...parsed.config, users: parsed.workspace!.users }
           : parsed.config || {};
 
-      const wsMig = parsed.workspace
+      const wsPassMig = parsed.workspace
         ? migrateLaemaMasterPassword({
             ...parsed.workspace,
             ...cfgOverlay,
@@ -621,6 +1113,11 @@ export async function loadCompanyWorkspaceRecord(
         : parsed.config
         ? migrateLaemaMasterPassword({ ...cfgOverlay, id: paths.companyId })
         : { data: null, changed: false };
+      const wsDedupe = deduplicateServerWorkspaceRecords(wsPassMig.data);
+      const wsMig = {
+        data: wsDedupe.data,
+        changed: wsPassMig.changed || wsDedupe.changed,
+      };
       const cfgMig = migrateLaemaMasterPassword(parsed.config || null);
       let updatedAt = Number(parsed.updatedAt) || 0;
       let configUpdatedAt = Number(parsed.configUpdatedAt) || updatedAt;
@@ -1525,7 +2022,7 @@ export async function saveCompanyWorkspaceRecord(
       }
     }
 
-    return {
+    const mergedRawWorkspace: Record<string, unknown> = {
       ...incomingWorkspace,
       contacts: Array.from(contactById.values()),
       conversations: Array.from(convById.values()),
@@ -1533,6 +2030,7 @@ export async function saveCompanyWorkspaceRecord(
         (a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0)
       ),
     };
+    return deduplicateServerWorkspaceRecords(mergedRawWorkspace).data || mergedRawWorkspace;
   };
 
   const stripInlineVideosFromWorkspace = (

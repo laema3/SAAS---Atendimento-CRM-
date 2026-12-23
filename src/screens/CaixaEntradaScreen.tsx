@@ -45,7 +45,11 @@ import {
   Pencil,
   Trash2,
 } from 'lucide-react';
-import { useCrm } from '../context/CrmContext';
+import {
+  deduplicateConversationMessages,
+  phoneMatchKey,
+  useCrm,
+} from '../context/CrmContext';
 import { ContactAvatar } from '../components/ContactAvatar';
 import { NICHE_META } from '../data/seedData';
 import {
@@ -1613,9 +1617,10 @@ export const CaixaEntradaScreen: React.FC = () => {
     setLineFilter('todas');
   }, [activeCompany.id]);
 
-  // Filter inbox conversations by active module and vendor WhatsApp line portfolio
+  // Filter inbox conversations by active module and vendor WhatsApp line portfolio,
+  // with defensive uniqueness by (connectionId, phone/contact) so duplicate cards never render.
   const permittedConversations = useMemo(() => {
-    return activeCompany.conversations.filter((conv) =>
+    const visible = activeCompany.conversations.filter((conv) =>
       isConversationVisibleToUser(
         conv,
         activeUser,
@@ -1624,12 +1629,60 @@ export const CaixaEntradaScreen: React.FC = () => {
         activeCompany.whatsappConnections
       )
     );
+    const unique: Conversation[] = [];
+    const seenIds = new Set<string>();
+    const idxByThreadKey = new Map<string, number>();
+
+    for (const conv of visible) {
+      if (!conv?.id || seenIds.has(conv.id)) continue;
+      seenIds.add(conv.id);
+
+      const ct = resolveContact(conv.contactId);
+      const rawRef = ct?.whatsappJid || ct?.phone || conv.contactId || '';
+      const isGroup =
+        rawRef.includes('@g.us') ||
+        (ct?.phone || '').includes('g.us') ||
+        conv.contactId.includes('g.us');
+      const lineKey = conv.connectionId || 'default';
+      const pKey = !isGroup
+        ? phoneMatchKey(ct?.phone || ct?.whatsappJid || '')
+        : '';
+      const threadKey = isGroup
+        ? `${lineKey}:grp:${ct?.whatsappJid || conv.contactId}`
+        : pKey.length >= 8
+          ? `${lineKey}:ph:${pKey}`
+          : `${lineKey}:ct:${conv.contactId}`;
+
+      const existingIdx = idxByThreadKey.get(threadKey);
+      if (existingIdx === undefined) {
+        idxByThreadKey.set(threadKey, unique.length);
+        unique.push(conv);
+      } else {
+        const prev = unique[existingIdx];
+        const prevIsSelected = prev.id === selectedConversationId;
+        const currIsSelected = conv.id === selectedConversationId;
+        const prevScore =
+          (prevIsSelected ? 1_000_000 : 0) +
+          (prev.status !== 'finalizada' ? 10_000 : 0) +
+          (prev.messages?.length || 0);
+        const currScore =
+          (currIsSelected ? 1_000_000 : 0) +
+          (conv.status !== 'finalizada' ? 10_000 : 0) +
+          (conv.messages?.length || 0);
+        if (currScore > prevScore) {
+          unique[existingIdx] = conv;
+        }
+      }
+    }
+    return unique;
   }, [
     activeCompany.conversations,
     activeCompany.sectors,
     activeCompany.whatsappConnections,
     activeSectorId,
     activeUser,
+    contactsIndex,
+    selectedConversationId,
   ]);
 
   const filteredConversations = useMemo(() => {
@@ -1777,7 +1830,11 @@ export const CaixaEntradaScreen: React.FC = () => {
   const orderedActiveMessages = useMemo(() => {
     if (!activeConversation) return [];
     const fallbackDate = activeContact?.createdAt;
-    return activeConversation.messages
+    const cleanMessages = deduplicateConversationMessages(
+      activeConversation.messages,
+      fallbackDate
+    );
+    return cleanMessages
       .map((msg, originalIdx) => {
         const displayTs = ensureMessageTimestampWithDate(
           msg.timestamp,
@@ -3072,16 +3129,33 @@ export const CaixaEntradaScreen: React.FC = () => {
 
     // Dispatch real WhatsApp message to client
     if (activeContact.phone || activeContact.whatsappJid) {
+      const targetConvId = activeConversation.id;
+      const localNoticeId = clientNoticeMsg.id;
       void sendWhatsAppMessage(
         activeContact.phone || activeContact.whatsappJid || '',
         clientNoticeText,
         activeContact.whatsappJid,
-        undefined,
+        `transfer-${targetConvId}-${localNoticeId}`,
         undefined,
         undefined,
         activeConversation.connectionId
       ).then((res) => {
-        if (!res.ok) {
+        if (res.ok && res.messageId) {
+          const sentWaId = res.messageId;
+          updateActiveCompany((comp) => ({
+            ...comp,
+            conversations: comp.conversations.map((conv) =>
+              conv.id === targetConvId
+                ? {
+                    ...conv,
+                    messages: conv.messages.map((m) =>
+                      m.id === localNoticeId ? { ...m, waMessageId: sentWaId } : m
+                    ),
+                  }
+                : conv
+            ),
+          }));
+        } else if (!res.ok) {
           showToast(
             `Conversa transferida no CRM, mas o aviso no WhatsApp retornou: ${
               res.error || 'erro ao enviar'
@@ -3444,6 +3518,7 @@ export const CaixaEntradaScreen: React.FC = () => {
           closingTextToClient
         );
       } else if (activeContact.phone || activeContact.whatsappJid) {
+        const localCloseMsgId = clientClosingMsg?.id;
         void sendWhatsAppMessage(
           activeContact.phone || activeContact.whatsappJid || '',
           closingTextToClient,
@@ -3452,7 +3527,24 @@ export const CaixaEntradaScreen: React.FC = () => {
           undefined,
           undefined,
           activeConversation.connectionId
-        );
+        ).then((res) => {
+          if (res.ok && res.messageId && localCloseMsgId) {
+            const sentWaId = res.messageId;
+            updateActiveCompany((comp) => ({
+              ...comp,
+              conversations: comp.conversations.map((conv) =>
+                conv.id === finishedConvId
+                  ? {
+                      ...conv,
+                      messages: conv.messages.map((m) =>
+                        m.id === localCloseMsgId ? { ...m, waMessageId: sentWaId } : m
+                      ),
+                    }
+                  : conv
+              ),
+            }));
+          }
+        });
       }
     }
 
@@ -3679,6 +3771,8 @@ export const CaixaEntradaScreen: React.FC = () => {
           clientClaimNoticeText
         );
       } else if (activeContact.phone || activeContact.whatsappJid) {
+        const targetConvId = activeConversation.id;
+        const localClaimMsgId = clientClaimMsg?.id;
         void sendWhatsAppMessage(
           activeContact.phone || activeContact.whatsappJid || '',
           clientClaimNoticeText,
@@ -3687,7 +3781,24 @@ export const CaixaEntradaScreen: React.FC = () => {
           undefined,
           undefined,
           activeConversation.connectionId
-        );
+        ).then((res) => {
+          if (res.ok && res.messageId && localClaimMsgId) {
+            const sentWaId = res.messageId;
+            updateActiveCompany((comp) => ({
+              ...comp,
+              conversations: comp.conversations.map((conv) =>
+                conv.id === targetConvId
+                  ? {
+                      ...conv,
+                      messages: conv.messages.map((m) =>
+                        m.id === localClaimMsgId ? { ...m, waMessageId: sentWaId } : m
+                      ),
+                    }
+                  : conv
+              ),
+            }));
+          }
+        });
       }
     }
 

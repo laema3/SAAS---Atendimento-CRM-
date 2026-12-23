@@ -9,6 +9,7 @@ import makeWASocket, {
   Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  generateMessageIDV2,
   generateWAMessageFromContent,
   makeCacheableSignalKeyStore,
   proto,
@@ -296,6 +297,21 @@ function createWaTenantInstance(rawCompanyId: string) {
     }
   >();
   const rawMessagesStore = new Map<string, any>();
+  const crmSentMessageIds = new Set<string>();
+  const markCrmSentMessageId = (id?: string | null) => {
+    const clean = typeof id === 'string' ? id.replace(/^wa-in-/, '').trim() : '';
+    if (!clean) return;
+    crmSentMessageIds.add(clean);
+    if (crmSentMessageIds.size > 5000) {
+      const oldest = crmSentMessageIds.values().next().value;
+      if (oldest) crmSentMessageIds.delete(oldest);
+    }
+    for (let i = incomingQueue.length - 1; i >= 0; i -= 1) {
+      if (incomingQueue[i]?.id === clean) {
+        incomingQueue.splice(i, 1);
+      }
+    }
+  };
   const mediaDataUrlStore = new Map<
     string,
     { mediaUrl: string; fileName?: string; type?: string }
@@ -1086,7 +1102,13 @@ async function processDueFollowUps(): Promise<void> {
         }
 
         await simulateHumanTypingIfEnabled(sock, resolvedTarget.jid, false);
-        await sock.sendMessage(resolvedTarget.jid, { text: job.message });
+        const followUpMsgId = generateMessageIDV2(sock.user?.id);
+        markCrmSentMessageId(followUpMsgId);
+        await sock.sendMessage(
+          resolvedTarget.jid,
+          { text: job.message },
+          { messageId: followUpMsgId }
+        );
         recordAntiBanSend(resolvedTarget.jid, true);
 
         await upsertContactRecord({
@@ -2326,9 +2348,9 @@ async function processAndQueueMessage(
   }
 
   const isFromMe = Boolean(msg.key?.fromMe);
-  if (isFromMe && !isHistorySync) {
-    // Live outbound messages are already added locally by the CRM send flow;
-    // cache media silently in background without re-queuing as incoming.
+  if (isFromMe && (!isHistorySync || crmSentMessageIds.has(msgId))) {
+    // Outbound messages sent by the CRM (even when echoed by Baileys as 'append' or history sync)
+    // are already added locally by the CRM send flow; cache media silently without re-queuing.
     if (mediaInfo && !mediaDataUrlStore.has(msgId)) {
       void startBackgroundMediaDownload(msgId, msg, mediaInfo, socket);
     }
@@ -4015,8 +4037,10 @@ async function syncOldChatHistory(
     getRawMessageById(id: string) {
       return rawMessagesStore.get(id);
     },
+    markCrmSentMessageId,
     rememberRawMessage(id: string, rawMsg: any) {
       if (!id || !rawMsg) return;
+      markCrmSentMessageId(id);
       rawMessagesStore.set(id, rawMsg);
       if (rawMessagesStore.size > 800) {
         const oldestKey = rawMessagesStore.keys().next().value;
@@ -4791,7 +4815,9 @@ async function bootstrap(): Promise<void> {
       }
       const target = await tenant.resolveSendTargetJid(tenant.sock, phone);
       if (!target) return false;
-      await tenant.sock.sendMessage(target.jid, { text });
+      const autoMsgId = generateMessageIDV2(tenant.sock.user?.id);
+      tenant.markCrmSentMessageId(autoMsgId);
+      await tenant.sock.sendMessage(target.jid, { text }, { messageId: autoMsgId });
       tenant.state.messagesToday += 1;
       return true;
     },
@@ -5685,26 +5711,32 @@ async function bootstrap(): Promise<void> {
         );
       }
 
+      if (dedupeKey) {
+        const scopedDedupeKey = `${tenant.companyId}:send:${dedupeKey}`;
+        const now = Date.now();
+        const recentMap: Map<string, number> =
+          (globalThis as unknown as { __laemaSendDedupe?: Map<string, number> })
+            .__laemaSendDedupe || new Map<string, number>();
+        (globalThis as unknown as { __laemaSendDedupe?: Map<string, number> }).__laemaSendDedupe =
+          recentMap;
+        for (const [k, ts] of recentMap.entries()) {
+          const ttlMs = k.includes(':claim-') ? 15 * 60_000 : 120_000;
+          if (now - ts > ttlMs) recentMap.delete(k);
+        }
+        if (recentMap.has(scopedDedupeKey)) {
+          res.json({
+            ok: true,
+            deduplicated: true,
+            sentAt: now,
+            provider: tenant.getProvider(),
+          });
+          return;
+        }
+        recentMap.set(scopedDedupeKey, now);
+      }
+
       // Route to Official Meta WhatsApp Cloud API when active for this company
       if (tenant.getProvider() === 'meta_cloud') {
-        if (dedupeKey) {
-          const scopedDedupeKey = `${tenant.companyId}:meta:${dedupeKey}`;
-          const now = Date.now();
-          const recentMap: Map<string, number> =
-            (globalThis as unknown as { __laemaSendDedupe?: Map<string, number> })
-              .__laemaSendDedupe || new Map<string, number>();
-          (globalThis as unknown as { __laemaSendDedupe?: Map<string, number> }).__laemaSendDedupe =
-            recentMap;
-          for (const [k, ts] of recentMap.entries()) {
-            const ttlMs = k.includes(':claim-') ? 15 * 60_000 : 120_000;
-            if (now - ts > ttlMs) recentMap.delete(k);
-          }
-          if (recentMap.has(scopedDedupeKey)) {
-            res.json({ ok: true, deduplicated: true, sentAt: now, provider: 'meta_cloud' });
-            return;
-          }
-          recentMap.set(scopedDedupeKey, now);
-        }
 
         const metaResult = await sendMetaCloudMessage(tenant.metaCloudConfig, DATA_DIR, {
           phone: rawPhone,
@@ -5855,7 +5887,14 @@ async function bootstrap(): Promise<void> {
               },
             }
           : undefined;
-        const sendOptions = quotedWaMessage ? { quoted: quotedWaMessage } : undefined;
+        const buildOutboundOptions = () => {
+          const outboundId = generateMessageIDV2(tenant.sock?.user?.id);
+          tenant.markCrmSentMessageId(outboundId);
+          return {
+            ...(quotedWaMessage ? { quoted: quotedWaMessage } : {}),
+            messageId: outboundId,
+          };
+        };
 
         let sentResult: any;
         let pixModeUsed: string | undefined;
@@ -5874,7 +5913,7 @@ async function bootstrap(): Promise<void> {
                 image: buffer,
                 caption: rawText || undefined,
               },
-              sendOptions
+              buildOutboundOptions()
             );
           } else if (rawMediaType === 'video' || mime.startsWith('video/')) {
             sentResult = await tenant.sock.sendMessage(
@@ -5883,7 +5922,7 @@ async function bootstrap(): Promise<void> {
                 video: buffer,
                 caption: rawText || undefined,
               },
-              sendOptions
+              buildOutboundOptions()
             );
           } else if (rawMediaType === 'audio' || mime.startsWith('audio/')) {
             sentResult = await tenant.sock.sendMessage(
@@ -5892,7 +5931,7 @@ async function bootstrap(): Promise<void> {
                 audio: buffer,
                 mimetype: mime || 'audio/mp4',
               },
-              sendOptions
+              buildOutboundOptions()
             );
           } else {
             sentResult = await tenant.sock.sendMessage(
@@ -5903,7 +5942,7 @@ async function bootstrap(): Promise<void> {
                 fileName: rawFileName || 'arquivo.pdf',
                 caption: rawText || undefined,
               },
-              sendOptions
+              buildOutboundOptions()
             );
           }
           if (sentResult?.key?.id) {
@@ -5934,7 +5973,7 @@ async function bootstrap(): Promise<void> {
             sentResult = await tenant.sock.sendMessage(
               resolvedTarget.jid,
               { text: rawPixKey },
-              sendOptions
+              buildOutboundOptions()
             );
             pixModeUsed = 'clean_text';
           } else {
@@ -5972,6 +6011,7 @@ async function bootstrap(): Promise<void> {
                 }
               );
               if (pixInteractiveContent.message && pixInteractiveContent.key.id) {
+                tenant.markCrmSentMessageId(pixInteractiveContent.key.id);
                 await tenant.sock.relayMessage(
                   resolvedTarget.jid,
                   pixInteractiveContent.message,
@@ -6012,14 +6052,14 @@ async function bootstrap(): Promise<void> {
               sentResult = await tenant.sock.sendMessage(
                 resolvedTarget.jid,
                 { text: rawPixKey },
-                sendOptions
+                buildOutboundOptions()
               );
               pixModeUsed = 'clean_text_fallback';
             } else if (rawPixDeliveryMode === 'pix_button_and_text') {
               sentResult = await tenant.sock.sendMessage(
                 resolvedTarget.jid,
                 { text: rawPixKey },
-                sendOptions
+                buildOutboundOptions()
               );
             }
           }
@@ -6030,7 +6070,7 @@ async function bootstrap(): Promise<void> {
           sentResult = await tenant.sock.sendMessage(
             resolvedTarget.jid,
             { text: rawText },
-            sendOptions
+            buildOutboundOptions()
           );
           if (sentResult?.key?.id) {
             tenant.rememberRawMessage(sentResult.key.id, sentResult);

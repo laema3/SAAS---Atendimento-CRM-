@@ -143,7 +143,8 @@ import {
 import { requestAiTriageReply } from '../services/aiApi';
 import { syncDealForConversationEvent } from '../utils/funnelAutomation';
 
-function phoneMatchKey(rawPhone: string): string {
+export function phoneMatchKey(rawPhone: string): string {
+  if (!rawPhone || rawPhone.includes('@g.us') || rawPhone.includes('g.us')) return '';
   const digits = rawPhone.replace(/\D/g, '');
   if (!digits) return '';
   if (digits.startsWith('55') && digits.length === 13 && digits[4] === '9') {
@@ -245,12 +246,84 @@ function getEffectiveConvClosedAtMs(conv?: Partial<Conversation> | null): number
   return best;
 }
 
+function getCanonicalWaStanzaId(m?: Partial<ChatMessage> | null): string {
+  if (!m) return '';
+  if (typeof m.waMessageId === 'string' && m.waMessageId.trim()) {
+    return m.waMessageId.trim().replace(/^wa-in-/, '');
+  }
+  if (typeof m.id === 'string' && m.id.startsWith('wa-in-')) {
+    return m.id.slice('wa-in-'.length).trim();
+  }
+  return '';
+}
+
+function parseEmbeddedAgentHeader(rawText?: string): {
+  headerName: string;
+  cleanBody: string;
+} {
+  const txt = typeof rawText === 'string' ? rawText : '';
+  const match = txt.match(/^\*([^*\n:]{1,60}):\*\s*\r?\n([\s\S]*)$/);
+  if (match) {
+    return { headerName: match[1].trim(), cleanBody: match[2] };
+  }
+  return { headerName: '', cleanBody: txt };
+}
+
+function normalizeMsgCompareText(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 function mergeSingleMessagePair(prev: ChatMessage, incoming: ChatMessage): ChatMessage {
+  const prevIsEcho = Boolean(prev.id && prev.id.startsWith('wa-in-'));
+  const nextIsEcho = Boolean(incoming.id && incoming.id.startsWith('wa-in-'));
   const isDeleted = Boolean(prev.deleted || incoming.deleted);
+  const stanzaId = getCanonicalWaStanzaId(incoming) || getCanonicalWaStanzaId(prev);
+
+  if (prev.sender === 'agent' && incoming.sender === 'agent' && prevIsEcho !== nextIsEcho) {
+    const crm = prevIsEcho ? incoming : prev;
+    const echo = prevIsEcho ? prev : incoming;
+    const echoParsed = parseEmbeddedAgentHeader(echo.text);
+    if (isDeleted) {
+      return {
+        ...echo,
+        ...crm,
+        id: crm.id,
+        waMessageId: stanzaId || undefined,
+        deleted: true,
+        deletedAt: Math.max(prev.deletedAt || 0, incoming.deletedAt || 0) || Date.now(),
+        text: 'Mensagem apagada',
+        mediaUrl: undefined,
+        fileName: undefined,
+      };
+    }
+    return {
+      ...echo,
+      ...crm,
+      id: crm.id,
+      sender: 'agent',
+      senderName: crm.senderName || echo.senderName || echoParsed.headerName || undefined,
+      text: crm.text ?? echoParsed.cleanBody,
+      waMessageId: stanzaId || undefined,
+      mediaUrl: crm.mediaUrl || echo.mediaUrl,
+      fileName: crm.fileName || echo.fileName,
+      replyTo: crm.replyTo || echo.replyTo,
+      timestamp: crm.timestamp || echo.timestamp,
+      timestampMs: crm.timestampMs || echo.timestampMs,
+    };
+  }
+
   if (isDeleted) {
     return {
       ...prev,
       ...incoming,
+      waMessageId: stanzaId || undefined,
       deleted: true,
       deletedAt: Math.max(prev.deletedAt || 0, incoming.deletedAt || 0) || Date.now(),
       text: 'Mensagem apagada',
@@ -264,15 +337,430 @@ function mergeSingleMessagePair(prev: ChatMessage, incoming: ChatMessage): ChatM
   return {
     ...prev,
     ...incoming,
+    senderName: prev.senderName || incoming.senderName,
     text: usePrevEdit ? prev.text : incoming.text ?? prev.text,
     edited: Boolean(prev.edited || incoming.edited) || undefined,
     editedAt: Math.max(prevEditedAt, nextEditedAt) || undefined,
-    waMessageId: incoming.waMessageId || prev.waMessageId,
+    waMessageId: stanzaId || undefined,
     mediaUrl: prev.mediaUrl || incoming.mediaUrl,
     fileName: prev.fileName || incoming.fileName,
+    replyTo: prev.replyTo || incoming.replyTo,
     audioTranscription: incoming.audioTranscription || prev.audioTranscription,
     audioTranscribedAt: incoming.audioTranscribedAt || prev.audioTranscribedAt,
   };
+}
+
+export function deduplicateConversationMessages(
+  messages: ChatMessage[] = [],
+  fallbackCreatedAt?: string
+): ChatMessage[] {
+  if (!Array.isArray(messages) || messages.length <= 1) {
+    return Array.isArray(messages) ? messages.filter((m) => Boolean(m && m.id)) : [];
+  }
+
+  const out: ChatMessage[] = [];
+  const idxById = new Map<string, number>();
+  const idxByWaId = new Map<string, number>();
+
+  const getMsgEpoch = (m: ChatMessage): number => {
+    const reliable = getReliableMessageEpochMs(m);
+    if (reliable > 0) return reliable;
+    return parseMessageTimestampMs(m.timestamp, m.id, fallbackCreatedAt);
+  };
+
+  for (const m of messages) {
+    if (!m || !m.id) continue;
+
+    const existingById = idxById.get(m.id);
+    if (existingById !== undefined) {
+      const merged = mergeSingleMessagePair(out[existingById], m);
+      out[existingById] = merged;
+      const wId = getCanonicalWaStanzaId(merged);
+      if (wId) idxByWaId.set(wId, existingById);
+      continue;
+    }
+
+    const waId = getCanonicalWaStanzaId(m);
+    if (waId && idxByWaId.has(waId)) {
+      const existingByWa = idxByWaId.get(waId)!;
+      const merged = mergeSingleMessagePair(out[existingByWa], m);
+      out[existingByWa] = merged;
+      idxById.set(m.id, existingByWa);
+      idxById.set(merged.id, existingByWa);
+      continue;
+    }
+
+    if (m.sender === 'agent') {
+      const mIsEcho = m.id.startsWith('wa-in-');
+      let matchedIdx = -1;
+      for (let i = out.length - 1; i >= 0; i -= 1) {
+        const cand = out[i];
+        if (cand.sender !== 'agent') continue;
+        const candIsEcho = cand.id.startsWith('wa-in-');
+        if (mIsEcho === candIsEcho) continue;
+
+        const crm = mIsEcho ? cand : m;
+        const echo = mIsEcho ? m : cand;
+        if (getCanonicalWaStanzaId(crm)) continue;
+
+        const crmBody = normalizeMsgCompareText(crm.text);
+        const echoRaw = normalizeMsgCompareText(echo.text);
+        const echoParsed = parseEmbeddedAgentHeader(echo.text);
+        const echoClean = normalizeMsgCompareText(echoParsed.cleanBody);
+        const crmSender = normalizeMsgCompareText(crm.senderName);
+        const echoHeader = normalizeMsgCompareText(echoParsed.headerName);
+
+        const textMatch =
+          crmBody.length > 0 &&
+          (crmBody === echoRaw ||
+            (crmBody === echoClean &&
+              (!crmSender || !echoHeader || crmSender === echoHeader)));
+        const mediaMatch =
+          Boolean(crm.type && crm.type !== 'text') &&
+          crm.type === echo.type &&
+          normalizeMsgCompareText(crm.fileName || crm.text) ===
+            normalizeMsgCompareText(echo.fileName || echo.text);
+
+        if (!textMatch && !mediaMatch) continue;
+
+        const crmTsStr = (crm.timestamp || '').trim();
+        const echoTsStr = (echo.timestamp || '').trim();
+        const sameTsStr = Boolean(crmTsStr && crmTsStr === echoTsStr);
+        const crmEpoch = getMsgEpoch(crm);
+        const echoEpoch = getMsgEpoch(echo);
+        const closeEpoch =
+          crmEpoch > 0 && echoEpoch > 0 && Math.abs(crmEpoch - echoEpoch) <= 10 * 60_000;
+
+        if (sameTsStr || closeEpoch) {
+          matchedIdx = i;
+          break;
+        }
+      }
+
+      if (matchedIdx >= 0) {
+        const merged = mergeSingleMessagePair(out[matchedIdx], m);
+        out[matchedIdx] = merged;
+        idxById.set(m.id, matchedIdx);
+        idxById.set(merged.id, matchedIdx);
+        const mergedWa = getCanonicalWaStanzaId(merged);
+        if (mergedWa) idxByWaId.set(mergedWa, matchedIdx);
+        continue;
+      }
+    }
+
+    if (m.sender === 'system') {
+      const mtxt = m.text || '';
+      const isClientReopen =
+        m.id.startsWith('sys-reopen-client-') ||
+        mtxt.startsWith('Nova mensagem do cliente — conversa aberta');
+      if (isClientReopen) {
+        const waAnchor = m.id.match(/(wa-in-.+)$/)?.[1] || '';
+        const mEpoch = getMsgEpoch(m);
+        const mTsStr = (m.timestamp || '').trim();
+        const dupReopen = out.some((cand) => {
+          if (cand.sender !== 'system') return false;
+          const ctxt = cand.text || '';
+          if (
+            !cand.id.startsWith('sys-reopen-client-') &&
+            !ctxt.startsWith('Nova mensagem do cliente — conversa aberta')
+          ) {
+            return false;
+          }
+          if (waAnchor && cand.id.endsWith(waAnchor)) return true;
+          const cTsStr = (cand.timestamp || '').trim();
+          if (mTsStr && mTsStr === cTsStr) return true;
+          const cEpoch = getMsgEpoch(cand);
+          return mEpoch > 0 && cEpoch > 0 && Math.abs(mEpoch - cEpoch) <= 120_000;
+        });
+        if (dupReopen) continue;
+      }
+
+      const isClaimBanner =
+        m.id.startsWith('sys-claim-') || mtxt.startsWith('Atendimento assumido por ');
+      if (isClaimBanner) {
+        const normClaim = normalizeMsgCompareText(mtxt);
+        const mEpoch = getMsgEpoch(m);
+        const mTsStr = (m.timestamp || '').trim();
+        const prevLast = out[out.length - 1];
+        if (prevLast && prevLast.sender === 'system') {
+          const pNorm = normalizeMsgCompareText(prevLast.text);
+          const pTsStr = (prevLast.timestamp || '').trim();
+          const pEpoch = getMsgEpoch(prevLast);
+          if (
+            normClaim &&
+            normClaim === pNorm &&
+            ((mTsStr && mTsStr === pTsStr) ||
+              (mEpoch > 0 && pEpoch > 0 && Math.abs(mEpoch - pEpoch) <= 60_000))
+          ) {
+            continue;
+          }
+        }
+      }
+    }
+
+    const newIdx = out.length;
+    out.push(m);
+    idxById.set(m.id, newIdx);
+    if (waId) idxByWaId.set(waId, newIdx);
+  }
+
+  return out;
+}
+
+export function deduplicateConversationsAndMessages(
+  conversations: Conversation[] = [],
+  contacts: Contact[] = []
+): Conversation[] {
+  if (!Array.isArray(conversations) || conversations.length === 0) return [];
+
+  const contactById = new Map<string, Contact>();
+  for (const ct of contacts) {
+    if (ct && ct.id) contactById.set(ct.id, ct);
+  }
+
+  const deduped: Conversation[] = [];
+  const idxById = new Map<string, number>();
+  const idxByLinePhone = new Map<string, number>();
+  const idxByLineContact = new Map<string, number>();
+
+  const getSafeMsgSortTs = (
+    m: ChatMessage,
+    fallbackCreatedAt?: string
+  ): number => {
+    if (typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000) {
+      return m.timestampMs;
+    }
+    const raw = (m.timestamp || '').trim().toLowerCase();
+    if (raw === 'agora' || raw === 'hoje') {
+      const ep = (m.id || '').match(/(?:^|-)(\d{13})(?:-|$)/);
+      return ep ? Number(ep[1]) : 0;
+    }
+    return parseMessageTimestampMs(m.timestamp, m.id, fallbackCreatedAt);
+  };
+
+  const isPreferredConvId = (idA: string, idB: string): boolean => {
+    const aHas55 = /^conv-wa-(?:[^-]+-)?55\d{10,11}$/.test(idA);
+    const bHas55 = /^conv-wa-(?:[^-]+-)?55\d{10,11}$/.test(idB);
+    if (aHas55 !== bHas55) return aHas55;
+    return false;
+  };
+
+  for (const conv of conversations) {
+    if (!conv || !conv.id) continue;
+    const connId = (conv.connectionId || 'default').trim() || 'default';
+    const ct = conv.contactId ? contactById.get(conv.contactId) : undefined;
+    const isGroup = Boolean(
+      ct?.whatsappJid?.includes('@g.us') ||
+        ct?.phone?.includes('g.us') ||
+        conv.contactId?.includes('g.us')
+    );
+    const pKey = isGroup
+      ? ''
+      : phoneMatchKey(ct?.phone || '') ||
+        phoneMatchKey(ct?.whatsappJid || '') ||
+        phoneMatchKey(conv.contactId || '') ||
+        phoneMatchKey(conv.id || '');
+    const validPhoneKey = pKey.length >= 10 ? `${connId}:ph:${pKey}` : '';
+    const validContactKey = conv.contactId ? `${connId}:ct:${conv.contactId}` : '';
+
+    const cleanedMsgs = deduplicateConversationMessages(conv.messages, ct?.createdAt);
+    const existingIdx =
+      idxById.get(conv.id) ??
+      (validPhoneKey ? idxByLinePhone.get(validPhoneKey) : undefined) ??
+      (validContactKey ? idxByLineContact.get(validContactKey) : undefined);
+
+    if (existingIdx === undefined) {
+      const lastMsg = cleanedMsgs[cleanedMsgs.length - 1];
+      const nextConv: Conversation =
+        cleanedMsgs.length !== (conv.messages || []).length
+          ? {
+              ...conv,
+              messages: cleanedMsgs,
+              lastMessage: lastMsg?.text || conv.lastMessage,
+              lastMessageTime: lastMsg?.timestamp || conv.lastMessageTime,
+            }
+          : conv;
+      const newIdx = deduped.length;
+      deduped.push(nextConv);
+      idxById.set(nextConv.id, newIdx);
+      if (validPhoneKey) idxByLinePhone.set(validPhoneKey, newIdx);
+      if (validContactKey) idxByLineContact.set(validContactKey, newIdx);
+      continue;
+    }
+
+    const existing = deduped[existingIdx];
+    const combinedMessages = deduplicateConversationMessages(
+      [...(existing.messages || []), ...cleanedMsgs],
+      ct?.createdAt
+    ).sort((a, b) => getSafeMsgSortTs(a, ct?.createdAt) - getSafeMsgSortTs(b, ct?.createdAt));
+    const lastMsgObj = combinedMessages[combinedMessages.length - 1];
+
+    const existingClaimed = Boolean(existing.claimedByAssignee && existing.assigneeId);
+    const convClaimed = Boolean(conv.claimedByAssignee && conv.assigneeId);
+    const preferNew =
+      (conv.transfersCount || 0) > (existing.transfersCount || 0) ||
+      ((conv.transfersCount || 0) === (existing.transfersCount || 0) &&
+        ((convClaimed && !existingClaimed) ||
+          (convClaimed &&
+            existingClaimed &&
+            (conv.claimedAt || 0) > (existing.claimedAt || 0)) ||
+          (conv.status === 'aberta' && existing.status === 'finalizada') ||
+          (Boolean(conv.assigneeId) && !existing.assigneeId)));
+    const primary = preferNew ? conv : existing;
+    const secondary = preferNew ? existing : conv;
+    const canonicalId = isPreferredConvId(conv.id, existing.id)
+      ? conv.id
+      : isPreferredConvId(existing.id, conv.id)
+      ? existing.id
+      : primary.id;
+
+    const maxClosedAtMs = Math.max(
+      getEffectiveConvClosedAtMs(existing),
+      getEffectiveConvClosedAtMs(conv)
+    );
+    const maxReopenedAtMs = Math.max(
+      existing.reopenedAtMs || 0,
+      conv.reopenedAtMs || 0
+    );
+    const hasReopenAfterClose =
+      (maxReopenedAtMs > 0 && maxReopenedAtMs > maxClosedAtMs) ||
+      combinedMessages.some((m) => {
+        if (!m) return false;
+        if (!isReopenLifecycleMessage(m) && !isClaimLifecycleMessage(m)) return false;
+        const ts = getReliableMessageEpochMs(m);
+        if (ts <= 0) return false;
+        return maxClosedAtMs > 0 ? ts > maxClosedAtMs + 1000 : true;
+      });
+    const shouldStayClosed =
+      isConversationLatestLifecycleClosed(combinedMessages) ||
+      ((existing.status === 'finalizada' || conv.status === 'finalizada') &&
+        !hasReopenAfterClose &&
+        !(existing.status === 'aberta' && conv.status === 'aberta'));
+    const closedSrc =
+      conv.status === 'finalizada' && (conv.closedAtMs || 0) >= (existing.closedAtMs || 0)
+        ? conv
+        : existing.status === 'finalizada'
+        ? existing
+        : primary;
+
+    const mergedConv: Conversation = shouldStayClosed
+      ? {
+          ...secondary,
+          ...primary,
+          id: canonicalId,
+          contactId: primary.contactId || secondary.contactId,
+          status: 'finalizada',
+          assigneeId: primary.assigneeId || secondary.assigneeId || '',
+          claimedByAssignee: false,
+          claimedAt: undefined,
+          claimReleasedAt:
+            Math.max(
+              existing.claimReleasedAt || 0,
+              conv.claimReleasedAt || 0,
+              maxClosedAtMs
+            ) || undefined,
+          sectorId: primary.assigneeId
+            ? primary.sectorId
+            : secondary.sectorId || primary.sectorId,
+          transfersCount: Math.max(
+            existing.transfersCount || 0,
+            conv.transfersCount || 0
+          ),
+          unreadCount: 0,
+          unanswered: false,
+          closedAt: closedSrc.closedAt || primary.closedAt || secondary.closedAt,
+          closedAtMs: maxClosedAtMs || undefined,
+          closedBy: closedSrc.closedBy || primary.closedBy || secondary.closedBy,
+          lastClosedAt:
+            closedSrc.closedAt ||
+            closedSrc.lastClosedAt ||
+            primary.lastClosedAt ||
+            secondary.lastClosedAt,
+          lastClosedBy:
+            closedSrc.closedBy ||
+            closedSrc.lastClosedBy ||
+            primary.lastClosedBy ||
+            secondary.lastClosedBy,
+          closingReason:
+            closedSrc.closingReason ||
+            primary.closingReason ||
+            secondary.closingReason,
+          closingNote:
+            closedSrc.closingNote || primary.closingNote || secondary.closingNote,
+          reopenedAt: undefined,
+          reopenedAtMs: undefined,
+          reopenedBy: undefined,
+          lastMessage:
+            lastMsgObj?.text || primary.lastMessage || secondary.lastMessage,
+          lastMessageTime:
+            lastMsgObj?.timestamp ||
+            primary.lastMessageTime ||
+            secondary.lastMessageTime,
+          messages: combinedMessages,
+        }
+      : {
+          ...secondary,
+          ...primary,
+          id: canonicalId,
+          contactId: primary.contactId || secondary.contactId,
+          status: 'aberta',
+          closedAt: undefined,
+          closedAtMs: undefined,
+          closedBy: undefined,
+          closingReason: undefined,
+          closingNote: undefined,
+          assigneeId: primary.assigneeId || secondary.assigneeId || '',
+          claimedByAssignee:
+            primary.claimedByAssignee ?? secondary.claimedByAssignee,
+          claimedAt:
+            Math.max(existing.claimedAt || 0, conv.claimedAt || 0) || undefined,
+          claimReleasedAt:
+            Math.max(
+              existing.claimReleasedAt || 0,
+              conv.claimReleasedAt || 0
+            ) || undefined,
+          sectorId: primary.assigneeId
+            ? primary.sectorId
+            : secondary.sectorId || primary.sectorId,
+          transfersCount: Math.max(
+            existing.transfersCount || 0,
+            conv.transfersCount || 0
+          ),
+          unreadCount: Math.max(
+            existing.unreadCount || 0,
+            conv.unreadCount || 0
+          ),
+          unanswered: existing.unanswered || conv.unanswered,
+          lastClosedAt:
+            primary.lastClosedAt ||
+            secondary.lastClosedAt ||
+            existing.closedAt ||
+            conv.closedAt,
+          lastClosedBy:
+            primary.lastClosedBy ||
+            secondary.lastClosedBy ||
+            existing.closedBy ||
+            conv.closedBy,
+          reopenedAt: primary.reopenedAt || secondary.reopenedAt,
+          reopenedAtMs: maxReopenedAtMs || undefined,
+          reopenedBy: primary.reopenedBy || secondary.reopenedBy,
+          lastMessage:
+            lastMsgObj?.text || primary.lastMessage || secondary.lastMessage,
+          lastMessageTime:
+            lastMsgObj?.timestamp ||
+            primary.lastMessageTime ||
+            secondary.lastMessageTime,
+          messages: combinedMessages,
+        };
+
+    deduped[existingIdx] = mergedConv;
+    idxById.set(conv.id, existingIdx);
+    idxById.set(canonicalId, existingIdx);
+    if (validPhoneKey) idxByLinePhone.set(validPhoneKey, existingIdx);
+    if (validContactKey) idxByLineContact.set(validContactKey, existingIdx);
+  }
+
+  return deduped;
 }
 
 function mergeWhatsAppContactsIntoList(
@@ -817,7 +1305,10 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
       sectors: laemaSectors,
       users: sortUsersAlphabetically(mergedLaemaUsers),
       contacts: Array.isArray(rawComp.contacts) ? rawComp.contacts : [],
-      conversations: Array.isArray(rawComp.conversations) ? rawComp.conversations : [],
+      conversations: deduplicateConversationsAndMessages(
+        Array.isArray(rawComp.conversations) ? rawComp.conversations : [],
+        Array.isArray(rawComp.contacts) ? rawComp.contacts : []
+      ),
       followups: Array.isArray(rawComp.followups) ? rawComp.followups : [],
       deals: Array.isArray(rawComp.deals) ? rawComp.deals : [],
       invoices: Array.isArray(rawComp.invoices) ? rawComp.invoices : [],
@@ -918,7 +1409,10 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
       sectors: clientSectors,
       users: sortUsersAlphabetically(clientUsers),
       contacts: Array.isArray(rawComp.contacts) ? rawComp.contacts : [],
-      conversations: Array.isArray(rawComp.conversations) ? rawComp.conversations : [],
+      conversations: deduplicateConversationsAndMessages(
+        Array.isArray(rawComp.conversations) ? rawComp.conversations : [],
+        Array.isArray(rawComp.contacts) ? rawComp.contacts : []
+      ),
       followups: Array.isArray(rawComp.followups) ? rawComp.followups : [],
       deals: Array.isArray(rawComp.deals) ? rawComp.deals : [],
       invoices: Array.isArray(rawComp.invoices) ? rawComp.invoices : [],
@@ -1179,165 +1673,11 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
     }
   }
 
-  // Deduplicate conversations that refer to the same phone number or contactId so incoming messages never split across two threads
-  const convByPhoneOrId = new Map<string, Conversation>();
-  for (const conv of mappedConversations) {
-    if (!conv || !conv.id) continue;
-    const ct = baseContacts.find((c) => c.id === conv.contactId);
-    const pKey = ct ? phoneMatchKey(ct.phone) : phoneMatchKey(conv.contactId || '');
-    const dedupeKey = pKey ? `phone:${pKey}` : conv.contactId ? `ct:${conv.contactId}` : `id:${conv.id}`;
-
-    const existing = convByPhoneOrId.get(dedupeKey) || (conv.contactId ? convByPhoneOrId.get(`ct:${conv.contactId}`) : undefined);
-    if (!existing) {
-      convByPhoneOrId.set(dedupeKey, conv);
-      if (conv.contactId) convByPhoneOrId.set(`ct:${conv.contactId}`, conv);
-    } else {
-      const combinedMessages = mergeMessages(existing.messages, conv.messages).sort(
-        (a, b) => {
-          const getSafeTs = (m: Conversation['messages'][number]): number => {
-            if (typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000) {
-              return m.timestampMs;
-            }
-            const raw = (m.timestamp || '').trim().toLowerCase();
-            if (raw === 'agora' || raw === 'hoje') {
-              const ep = (m.id || '').match(/(?:^|-)(\d{13})(?:-|$)/);
-              return ep ? Number(ep[1]) : 0;
-            }
-            return parseMessageTimestampMs(m.timestamp, m.id);
-          };
-          return getSafeTs(a) - getSafeTs(b);
-        }
-      );
-      const lastMsgObj = combinedMessages[combinedMessages.length - 1];
-      const existingClaimed = Boolean(existing.claimedByAssignee && existing.assigneeId);
-      const convClaimed = Boolean(conv.claimedByAssignee && conv.assigneeId);
-      const preferNew =
-        (conv.transfersCount || 0) > (existing.transfersCount || 0) ||
-        ((conv.transfersCount || 0) === (existing.transfersCount || 0) &&
-          ((convClaimed && !existingClaimed) ||
-            (convClaimed &&
-              existingClaimed &&
-              (conv.claimedAt || 0) > (existing.claimedAt || 0)) ||
-            (Boolean(conv.assigneeId) && !existing.assigneeId)));
-      const primary = preferNew ? conv : existing;
-      const secondary = preferNew ? existing : conv;
-
-      const maxClosedAtMs = Math.max(
-        getEffectiveConvClosedAtMs(existing),
-        getEffectiveConvClosedAtMs(conv)
-      );
-      // ONLY explicit manual attendant reopen/claim after closure may reopen a finalized chat
-      const hasManualReopenAfterClose = combinedMessages.some((m) => {
-        if (!m) return false;
-        if (!isReopenLifecycleMessage(m) && !isClaimLifecycleMessage(m)) return false;
-        const ts = getReliableMessageEpochMs(m);
-        if (ts <= 0) return false;
-        return maxClosedAtMs > 0 ? ts > maxClosedAtMs + 1000 : true;
-      });
-      const shouldStayClosed =
-        (existing.status === 'finalizada' || conv.status === 'finalizada') &&
-        !hasManualReopenAfterClose;
-      const closedSrc =
-        conv.status === 'finalizada' &&
-        (conv.closedAtMs || 0) >= (existing.closedAtMs || 0)
-          ? conv
-          : existing.status === 'finalizada'
-          ? existing
-          : primary;
-
-      convByPhoneOrId.set(
-        dedupeKey,
-        shouldStayClosed
-          ? {
-              ...secondary,
-              ...primary,
-              status: 'finalizada',
-              assigneeId: primary.assigneeId || secondary.assigneeId || '',
-              claimedByAssignee: false,
-              claimedAt: undefined,
-              claimReleasedAt:
-                Math.max(
-                  existing.claimReleasedAt || 0,
-                  conv.claimReleasedAt || 0,
-                  maxClosedAtMs
-                ) || undefined,
-              sectorId: primary.assigneeId
-                ? primary.sectorId
-                : secondary.sectorId || primary.sectorId,
-              transfersCount: Math.max(
-                existing.transfersCount || 0,
-                conv.transfersCount || 0
-              ),
-              unreadCount: 0,
-              unanswered: false,
-              closedAt: closedSrc.closedAt || primary.closedAt || secondary.closedAt,
-              closedAtMs: maxClosedAtMs || undefined,
-              closedBy: closedSrc.closedBy || primary.closedBy || secondary.closedBy,
-              lastClosedAt:
-                closedSrc.closedAt ||
-                closedSrc.lastClosedAt ||
-                primary.lastClosedAt ||
-                secondary.lastClosedAt,
-              lastClosedBy:
-                closedSrc.closedBy ||
-                closedSrc.lastClosedBy ||
-                primary.lastClosedBy ||
-                secondary.lastClosedBy,
-              closingReason:
-                closedSrc.closingReason ||
-                primary.closingReason ||
-                secondary.closingReason,
-              closingNote:
-                closedSrc.closingNote || primary.closingNote || secondary.closingNote,
-              reopenedAt: undefined,
-              reopenedAtMs: undefined,
-              reopenedBy: undefined,
-              lastMessage:
-                lastMsgObj?.text || primary.lastMessage || secondary.lastMessage,
-              lastMessageTime:
-                lastMsgObj?.timestamp ||
-                primary.lastMessageTime ||
-                secondary.lastMessageTime,
-              messages: combinedMessages,
-            }
-          : {
-              ...secondary,
-              ...primary,
-              assigneeId: primary.assigneeId || secondary.assigneeId || '',
-              claimedByAssignee:
-                primary.claimedByAssignee ?? secondary.claimedByAssignee,
-              claimedAt:
-                Math.max(existing.claimedAt || 0, conv.claimedAt || 0) || undefined,
-              claimReleasedAt:
-                Math.max(
-                  existing.claimReleasedAt || 0,
-                  conv.claimReleasedAt || 0
-                ) || undefined,
-              sectorId: primary.assigneeId
-                ? primary.sectorId
-                : secondary.sectorId || primary.sectorId,
-              transfersCount: Math.max(
-                existing.transfersCount || 0,
-                conv.transfersCount || 0
-              ),
-              unreadCount: Math.max(
-                existing.unreadCount || 0,
-                conv.unreadCount || 0
-              ),
-              unanswered: existing.unanswered || conv.unanswered,
-              lastMessage:
-                lastMsgObj?.text || primary.lastMessage || secondary.lastMessage,
-              lastMessageTime:
-                lastMsgObj?.timestamp ||
-                primary.lastMessageTime ||
-                secondary.lastMessageTime,
-              messages: combinedMessages,
-            }
-      );
-    }
-  }
-
-  const normalizedConversations = Array.from(convByPhoneOrId.values());
+  // Deduplicate conversations by line + phone/contactId and clean duplicate message echoes
+  const normalizedConversations = deduplicateConversationsAndMessages(
+    mappedConversations,
+    baseContacts
+  );
 
   const isLegacyName =
     !rawComp.name ||
@@ -2928,29 +3268,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         convMap.set(lc.id, lc);
         restoredFromLocal = true;
       } else {
-        const msgIndexById = new Map<string, number>();
-        const mergedMsgs: Conversation['messages'] = [];
-        for (const m of [...(lc.messages || []), ...(rc.messages || [])]) {
-          if (!m || !m.id) continue;
-          const existingIdx = msgIndexById.get(m.id);
-          if (existingIdx !== undefined) {
-            const prevMsg = mergedMsgs[existingIdx];
-            if (
-              (!prevMsg.mediaUrl && m.mediaUrl) ||
-              (!prevMsg.fileName && m.fileName)
-            ) {
-              mergedMsgs[existingIdx] = {
-                ...prevMsg,
-                mediaUrl: prevMsg.mediaUrl || m.mediaUrl,
-                fileName: prevMsg.fileName || m.fileName,
-              };
-            }
-            continue;
-          }
-          msgIndexById.set(m.id, mergedMsgs.length);
-          mergedMsgs.push(m);
-        }
-        if (mergedMsgs.length > (rc.messages || []).length) {
+        const rcDeduped = deduplicateConversationMessages(rc.messages || []);
+        const mergedMsgs = deduplicateConversationMessages([
+          ...(lc.messages || []),
+          ...rcDeduped,
+        ]);
+        if (mergedMsgs.length > rcDeduped.length) {
           restoredFromLocal = true;
         }
         const getSafeMergeMsgTs = (m: Conversation['messages'][number]): number => {
@@ -3168,7 +3491,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const mergedContacts = Array.from(contactMap.values());
-    const mergedConversations = Array.from(convMap.values()).sort((a, b) => {
+    const mergedConversations = deduplicateConversationsAndMessages(
+      Array.from(convMap.values()),
+      mergedContacts
+    ).sort((a, b) => {
       const ca = contactMap.get(a.contactId)?.createdAt;
       const cb = contactMap.get(b.contactId)?.createdAt;
       return (
@@ -3354,19 +3680,12 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (!lc) {
             convMap.set(rc.id, rc);
           } else {
-            const msgIndexById = new Map<string, number>();
-            const mergedMsgs: Conversation['messages'] = [];
-            for (const m of [...(lc.messages || []), ...(rc.messages || [])]) {
-              if (!m || !m.id) continue;
-              const existingIdx = msgIndexById.get(m.id);
-              if (existingIdx !== undefined) {
-                mergedMsgs[existingIdx] = mergeSingleMessagePair(mergedMsgs[existingIdx], m);
-                continue;
-              }
-              msgIndexById.set(m.id, mergedMsgs.length);
-              mergedMsgs.push(m);
-            }
-            if (mergedMsgs.length > (rc.messages || []).length) {
+            const rcDeduped = deduplicateConversationMessages(rc.messages || []);
+            const mergedMsgs = deduplicateConversationMessages([
+              ...(lc.messages || []),
+              ...rcDeduped,
+            ]);
+            if (mergedMsgs.length > rcDeduped.length) {
               anyLocalOperationalPreserved = true;
             }
             const getSafeRemoteMergeMsgTs = (
@@ -3701,7 +4020,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
         }
 
-        finalConversations = Array.from(convMap.values()).sort((a, b) => {
+        finalConversations = deduplicateConversationsAndMessages(
+          Array.from(convMap.values()),
+          finalContacts
+        ).sort((a, b) => {
           const ca = contactMap.get(a.contactId)?.createdAt;
           const cb = contactMap.get(b.contactId)?.createdAt;
           return (
@@ -4805,6 +5127,10 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const msgs = nextConversations[cIdx].messages;
         for (let j = 0; j < msgs.length; j += 1) {
           map.set(msgs[j].id, j);
+          const stanzaId = getCanonicalWaStanzaId(msgs[j]);
+          if (stanzaId) {
+            map.set(`wa-in-${stanzaId}`, j);
+          }
         }
         msgIdxMapByConvIdx.set(cIdx, map);
       }
@@ -4874,7 +5200,18 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           nextContacts[existingIdx] = resolvedContact;
           if (replyJid) contactIdxByJid.set(replyJid, existingIdx);
           const repairedPk = phoneMatchKey(resolvedContact.phone);
-          if (repairedPk) contactIdxByPhoneKey.set(repairedPk, existingIdx);
+          if (repairedPk) {
+            contactIdxByPhoneKey.set(repairedPk, existingIdx);
+            const existingConvForCt = convIdxByContactId.get(resolvedContact.id);
+            if (existingConvForCt !== undefined) {
+              if (!convIdxByPhoneKey.has(repairedPk)) {
+                convIdxByPhoneKey.set(repairedPk, existingConvForCt);
+              }
+              if (!convIdxByAnyPhoneKey.has(repairedPk)) {
+                convIdxByAnyPhoneKey.set(repairedPk, existingConvForCt);
+              }
+            }
+          }
         } else {
           resolvedContact = cur;
         }
@@ -5051,29 +5388,63 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           continue;
         }
         if (isFromMeMsg) {
-          const normOutboundTxt = (msg.text || '')
-            .replace(/\s+/g, ' ')
-            .replace(/\*/g, '')
-            .trim()
-            .toLowerCase();
-          const duplicateOutbound = conv.messages.some((m) => {
-            const existingNorm = (m.text || '')
-              .replace(/\s+/g, ' ')
-              .replace(/\*/g, '')
-              .trim()
-              .toLowerCase();
-            if (!normOutboundTxt || existingNorm !== normOutboundTxt) return false;
-            if (m.sender === 'client' && (m.text || '').includes('Olá,') && (m.text || '').includes('Meu nome é')) {
-              return true; // Match locally added claim greeting message
+          const rawEchoParsed = parseEmbeddedAgentHeader(msg.text || '');
+          const normOutboundRaw = normalizeMsgCompareText(msg.text);
+          const normOutboundClean = normalizeMsgCompareText(rawEchoParsed.cleanBody);
+          const normOutboundHeader = normalizeMsgCompareText(rawEchoParsed.headerName);
+
+          let matchedOutboundIdx = -1;
+          for (let j = conv.messages.length - 1; j >= 0; j -= 1) {
+            const m = conv.messages[j];
+            if (m.sender === 'client') continue;
+            if (m.waMessageId && m.waMessageId.replace(/^wa-in-/, '') === msg.id) {
+              matchedOutboundIdx = j;
+              break;
             }
-            if (m.sender === 'client') return false;
+            const existingBody = normalizeMsgCompareText(m.text);
+            const existingSender = normalizeMsgCompareText(m.senderName);
+            const textMatches =
+              Boolean(existingBody) &&
+              (existingBody === normOutboundRaw ||
+                (existingBody === normOutboundClean &&
+                  (!existingSender ||
+                    !normOutboundHeader ||
+                    existingSender === normOutboundHeader)));
+            const mediaMatches =
+              Boolean(msg.type && msg.type !== 'text') &&
+              m.type === msg.type &&
+              normalizeMsgCompareText(m.fileName || m.text) ===
+                normalizeMsgCompareText(msg.fileName || msg.text);
+
+            if (!textMatches && !mediaMatches) continue;
+
             const existingTs =
               typeof m.timestampMs === 'number' && m.timestampMs > 946_684_800_000
                 ? m.timestampMs
                 : parseMessageTimestampMs(m.timestamp, m.id, resolvedContact.createdAt);
-            return Math.abs(existingTs - msg.timestamp) <= 600_000;
-          });
-          if (duplicateOutbound) continue;
+            const sameFormattedMinute =
+              Boolean(m.timestamp && timeStr) && m.timestamp.trim() === timeStr.trim();
+            if (sameFormattedMinute || Math.abs(existingTs - msg.timestamp) <= 600_000) {
+              matchedOutboundIdx = j;
+              break;
+            }
+          }
+
+          if (matchedOutboundIdx >= 0) {
+            const prevLocalMsg = conv.messages[matchedOutboundIdx];
+            if (!prevLocalMsg.waMessageId) {
+              conv.messages[matchedOutboundIdx] = {
+                ...prevLocalMsg,
+                waMessageId: msg.id,
+                mediaUrl: prevLocalMsg.mediaUrl || chatMsg.mediaUrl,
+                fileName: prevLocalMsg.fileName || chatMsg.fileName,
+              };
+              msgMap.set(expectedMsgId, matchedOutboundIdx);
+              touchedConvIdxs.add(convIdx);
+            }
+            continue;
+          }
+          const normOutboundTxt = normOutboundRaw;
           // If this conversation is already finalized and WhatsApp echoes back a closing notice
           // or an old automated bot message, skip appending it as a human attendant message
           if (
@@ -5111,8 +5482,21 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 resolvedContact.createdAt
               ) || conv.lastClosedAt;
           const prevClosedBy = conv.closedBy || conv.lastClosedBy;
-          const reopenMarkerId = `sys-reopen-client-${reopenNowMs}-${expectedMsgId}`;
-          if (!msgMap.has(reopenMarkerId)) {
+          const reopenMarkerId = `sys-reopen-client-${expectedMsgId}`;
+          const hasRecentClientReopenBanner = conv.messages.some((m) => {
+            if (m.sender !== 'system') return false;
+            const mtxt = m.text || '';
+            if (
+              !m.id.startsWith('sys-reopen-client-') &&
+              !mtxt.startsWith('Nova mensagem do cliente — conversa aberta')
+            ) {
+              return false;
+            }
+            if (m.id === reopenMarkerId || m.id.endsWith(expectedMsgId)) return true;
+            const ts = getReliableMessageEpochMs(m);
+            return ts > 0 && Math.abs(reopenNowMs - ts) <= 120_000;
+          });
+          if (!msgMap.has(reopenMarkerId) && !hasRecentClientReopenBanner) {
             msgMap.set(reopenMarkerId, conv.messages.length);
             conv.messages.push({
               id: reopenMarkerId,
