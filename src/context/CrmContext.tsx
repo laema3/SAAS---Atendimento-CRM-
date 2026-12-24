@@ -8311,6 +8311,47 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       (c) => c.contactId === contactId
     );
     if (existingConv) {
+      if (existingConv.status === 'finalizada') {
+        const nowMs = Date.now();
+        const nowTime = formatDateTimeNow();
+        updateActiveCompany(
+          (comp) => ({
+            ...comp,
+            conversations: comp.conversations.map((c) =>
+              c.id === existingConv.id
+                ? {
+                    ...c,
+                    status: 'aberta' as const,
+                    claimedByAssignee: true,
+                    assigneeId: activeUser.id,
+                    claimedAt: nowMs,
+                    claimReleasedAt: undefined,
+                    unanswered: false,
+                    unreadCount: 0,
+                    closedAt: undefined,
+                    closedAtMs: undefined,
+                    closedBy: undefined,
+                    reopenedAt: nowTime,
+                    reopenedAtMs: nowMs,
+                    reopenedBy: activeUser.name,
+                    messages: [
+                      ...c.messages,
+                      {
+                        id: `sys-${nowMs}`,
+                        sender: 'system' as const,
+                        type: 'system' as const,
+                        text: `Conversa reaberta por ${activeUser.name}.`,
+                        timestamp: nowTime,
+                        timestampMs: nowMs,
+                      },
+                    ],
+                  }
+                : c
+            ),
+          }),
+          { immediate: true }
+        );
+      }
       setSelectedConversationId(existingConv.id);
     } else {
       const contact = activeCompany.contacts.find((c) => c.id === contactId);

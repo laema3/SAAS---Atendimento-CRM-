@@ -2094,19 +2094,72 @@ export const CaixaEntradaScreen: React.FC = () => {
     const targetConnId = targetLine?.id || 'default';
     const targetConnLabel = targetLine?.label || 'Linha Principal';
 
-    const cleanPhoneDigits = contactPhone.replace(/\D/g, '');
-    const existingContact = activeCompany.contacts.find(
-      (c) =>
-        c.phone.replace(/\D/g, '') === cleanPhoneDigits &&
-        (companyLines.length <= 1 || (c.connectionId || 'default') === targetConnId)
-    );
+    let digits = contactPhone.replace(/\D/g, '');
+    if (
+      digits.startsWith('55') &&
+      digits.length === 12 &&
+      /^[6-9]$/.test(digits[4])
+    ) {
+      digits = `${digits.slice(0, 4)}9${digits.slice(4)}`;
+    } else if (digits.length === 10 && /^[6-9]$/.test(digits[2])) {
+      digits = `55${digits.slice(0, 2)}9${digits.slice(2)}`;
+    } else if (digits.length === 11 && digits[2] === '9') {
+      digits = `55${digits}`;
+    }
+    const formattedPhone =
+      digits.startsWith('55') && digits.length === 13
+        ? `+55 ${digits.slice(2, 4)} ${digits.slice(4, 9)}-${digits.slice(9)}`
+        : digits.startsWith('55') && digits.length === 12
+        ? `+55 ${digits.slice(2, 4)} ${digits.slice(4, 8)}-${digits.slice(8)}`
+        : digits.length === 11
+        ? `+55 ${digits.slice(0, 2)} ${digits.slice(2, 7)}-${digits.slice(7)}`
+        : digits.length === 10
+        ? `+55 ${digits.slice(0, 2)} 9${digits.slice(2, 6)}-${digits.slice(6)}`
+        : contactPhone;
+    const whatsappJid = digits
+      ? `${digits.startsWith('55') ? digits : '55' + digits}@s.whatsapp.net`
+      : undefined;
+
+    const inputPhoneKey = phoneMatchKey(contactPhone);
+
+    const existingContact = activeCompany.contacts.find((c) => {
+      const cKey = phoneMatchKey(c.phone || c.whatsappJid || '');
+      const samePhone =
+        inputPhoneKey.length >= 8 && cKey.length >= 8 && cKey === inputPhoneKey;
+      if (!samePhone) return false;
+      return (
+        companyLines.length <= 1 || (c.connectionId || 'default') === targetConnId
+      );
+    });
+
     const contactId = existingContact ? existingContact.id : `ct-${Date.now()}`;
-    const foundConv = activeCompany.conversations.find(
-      (c) =>
-        c.contactId === contactId &&
-        (companyLines.length <= 1 || (c.connectionId || 'default') === targetConnId)
-    );
-    const convId = foundConv ? foundConv.id : `conv-${Date.now()}`;
+
+    const existingConv = activeCompany.conversations.find((c) => {
+      if (existingContact && c.contactId === existingContact.id) {
+        return (
+          companyLines.length <= 1 || (c.connectionId || 'default') === targetConnId
+        );
+      }
+      const ct = resolveContact(c.contactId);
+      const cKey = phoneMatchKey(ct?.phone || ct?.whatsappJid || '');
+      const samePhone =
+        inputPhoneKey.length >= 8 && cKey.length >= 8 && cKey === inputPhoneKey;
+      if (!samePhone) return false;
+      return (
+        companyLines.length <= 1 || (c.connectionId || 'default') === targetConnId
+      );
+    });
+
+    const convId = existingConv ? existingConv.id : `conv-${Date.now()}`;
+    const resolvedSectorId =
+      newCallSectorId ||
+      existingConv?.sectorId ||
+      targetLine?.sectorId ||
+      activeCompany.sectors[0]?.id ||
+      'sec-fiscal';
+
+    const nowTime = formatCurrentTime();
+    const nowMs = Date.now();
 
     updateActiveCompany((comp) => {
       let nextContacts = [...comp.contacts];
@@ -2114,58 +2167,101 @@ export const CaixaEntradaScreen: React.FC = () => {
         nextContacts.unshift({
           id: contactId,
           name: contactName,
-          phone: contactPhone,
+          phone: formattedPhone,
           address: 'Não informado',
-          nicheValue: 'Chamada manual',
+          nicheValue: 'Atendimento manual',
           propertyType: 'Geral',
-          tags: ['Orçamento'],
+          tags: ['Novo Contato'],
           assigneeId: activeUser.id,
           connectionId: targetConnId,
-          notes: 'Criado via CRIAR CHAMADA',
+          notes: 'Iniciado via Nova Conversa',
           createdAt: new Date().toLocaleDateString('pt-BR'),
           channel: newCallChannel,
+          whatsappJid,
         });
+      } else {
+        nextContacts = nextContacts.map((ct) =>
+          ct.id === existingContact.id
+            ? {
+                ...ct,
+                name: ct.name && !ct.name.startsWith('+') ? ct.name : contactName,
+                phone: formattedPhone,
+                whatsappJid: whatsappJid || ct.whatsappJid,
+                assigneeId: activeUser.id,
+              }
+            : ct
+        );
       }
 
-      const existingConv = comp.conversations.find(
-        (c) =>
-          c.contactId === contactId &&
-          (companyLines.length <= 1 || (c.connectionId || 'default') === targetConnId)
-      );
       let nextConversations = [...comp.conversations];
-      if (!existingConv) {
+      if (existingConv) {
+        nextConversations = nextConversations.map((c) => {
+          if (c.id !== existingConv.id) return c;
+          const isReopening = c.status === 'finalizada';
+          return {
+            ...c,
+            sectorId: resolvedSectorId,
+            assigneeId: activeUser.id,
+            claimedByAssignee: true,
+            claimedAt: nowMs,
+            claimReleasedAt: undefined,
+            status: 'aberta' as const,
+            unanswered: false,
+            unreadCount: 0,
+            closedAt: undefined,
+            closedAtMs: undefined,
+            closedBy: undefined,
+            reopenedAt: isReopening ? nowTime : c.reopenedAt,
+            reopenedAtMs: isReopening ? nowMs : c.reopenedAtMs,
+            reopenedBy: isReopening ? activeUser.name : c.reopenedBy,
+            channel: newCallChannel,
+            lastMessage: `Conversa iniciada por ${activeUser.name}`,
+            lastMessageTime: nowTime,
+            messages: [
+              ...c.messages,
+              {
+                id: `sys-start-${nowMs}`,
+                sender: 'system' as const,
+                type: 'system' as const,
+                text: `Conversa iniciada por ${activeUser.name}${
+                  companyLines.length > 1 ? ` · Linha: ${targetConnLabel}` : ''
+                }.`,
+                timestamp: nowTime,
+                timestampMs: nowMs,
+              },
+            ],
+          };
+        });
+      } else {
         nextConversations.unshift({
           id: convId,
           contactId,
-          sectorId:
-            newCallSectorId ||
-            targetLine?.sectorId ||
-            comp.sectors[0]?.id ||
-            'sec-comercial',
+          sectorId: resolvedSectorId,
           assigneeId: activeUser.id,
           claimedByAssignee: true,
-          claimedAt: Date.now(),
+          claimedAt: nowMs,
           connectionId: targetConnId,
           connectionLabel: targetConnLabel,
           status: 'aberta',
           unreadCount: 0,
           unanswered: false,
-          lastMessage: 'Chamada iniciada manualmente',
-          lastMessageTime: formatCurrentTime(),
-          startedAt: formatCurrentTime(),
+          lastMessage: 'Conversa iniciada',
+          lastMessageTime: nowTime,
+          startedAt: nowTime,
           durationMinutes: 0,
           firstResponseMinutes: 0,
           transfersCount: 0,
           channel: newCallChannel,
           messages: [
             {
-              id: `m-${Date.now()}`,
+              id: `sys-start-${nowMs}`,
               sender: 'system',
               type: 'system',
-              text: `Conversa/chamada iniciada manualmente por ${activeUser.name}${
+              text: `Conversa iniciada manualmente por ${activeUser.name}${
                 companyLines.length > 1 ? ` · Linha: ${targetConnLabel}` : ''
               }`,
-              timestamp: formatCurrentTime(),
+              timestamp: nowTime,
+              timestampMs: nowMs,
             },
           ],
         });
@@ -2176,15 +2272,19 @@ export const CaixaEntradaScreen: React.FC = () => {
         contacts: nextContacts,
         conversations: nextConversations,
       };
-    });
+    }, { immediate: true });
+
+    if (filterTab === 'fechadas') {
+      setFilterTab('todas');
+    }
 
     setSelectedConversationId(convId);
     setCreateCallModalOpen(false);
     setNewCallName('');
     setNewCallPhone('');
     setMobileView('chat');
-    showToast(`Chamada iniciada com ${contactName}.`, 'success');
-    logAudit(`Iniciou chamada manual para ${contactName}`, activeCompany.name);
+    showToast(`Conversa iniciada com ${contactName}.`, 'success');
+    logAudit(`Iniciou conversa com ${contactName}`, activeCompany.name);
   };
 
   useEffect(() => {
@@ -4437,10 +4537,10 @@ export const CaixaEntradaScreen: React.FC = () => {
                 setCreateCallModalOpen(true);
               }}
               className="px-2.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold whitespace-nowrap flex items-center gap-1 shadow-2xs transition-colors shrink-0"
-              title="Criar chamada"
+              title="Nova conversa"
             >
               <Plus className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Criar chamada</span>
+              <span className="hidden sm:inline">Nova conversa</span>
             </button>
           </div>
 
@@ -4585,7 +4685,7 @@ export const CaixaEntradaScreen: React.FC = () => {
             <div className="p-6 text-center text-xs text-slate-500 space-y-1">
               <p className="font-semibold text-slate-700">Nenhuma conversa ativa</p>
               <p className="text-[11px] text-slate-400">
-                Aguardando novas mensagens no WhatsApp ou use o botão &ldquo;Criar chamada&rdquo;.
+                Aguardando novas mensagens no WhatsApp ou use o botão &ldquo;Nova conversa&rdquo;.
               </p>
             </div>
           ) : (
@@ -4824,7 +4924,7 @@ export const CaixaEntradaScreen: React.FC = () => {
               <p className="text-xs text-slate-500 max-w-sm mt-1 leading-relaxed">
                 {filteredConversations.length > 0
                   ? 'Clique em uma conversa na lista ao lado para visualizar as mensagens. Pressione ESC para ocultá-la ou clique em Assumir conversa para mantê-la fixa na tela.'
-                  : 'Assim que receber mensagens no WhatsApp ou iniciar uma chamada, elas aparecerão na lista ao lado.'}
+                  : 'Assim que receber mensagens no WhatsApp ou iniciar uma nova conversa, elas aparecerão na lista ao lado.'}
               </p>
             </div>
           ) : (
@@ -7349,14 +7449,19 @@ export const CaixaEntradaScreen: React.FC = () => {
         </div>
       )}
 
-      {/* Modal: Criar Chamada / Nova Conversa */}
+      {/* Modal: Iniciar Nova Conversa */}
       {createCallModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="bg-white rounded-[12px] border border-slate-200 shadow-xl w-full max-w-md overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
-              <h3 className="font-display font-bold text-base text-slate-900">
-                Criar Nova Chamada / Conversa
-              </h3>
+              <div>
+                <h3 className="font-display font-bold text-base text-slate-900">
+                  Iniciar Nova Conversa no WhatsApp
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Inicie o atendimento preenchendo o nome e o número de WhatsApp do cliente.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setCreateCallModalOpen(false)}
@@ -7381,7 +7486,7 @@ export const CaixaEntradaScreen: React.FC = () => {
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Telefone / WhatsApp
+                  Telefone / WhatsApp (com DDD)
                 </label>
                 <input
                   type="text"
