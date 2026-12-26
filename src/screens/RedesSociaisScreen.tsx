@@ -120,8 +120,12 @@ export const RedesSociaisScreen: React.FC = () => {
     saveSaasCompany,
     toggleSaasCompanyStatus,
     deleteSaasCompany,
+    recoverableLocalCompanies,
+    restoreCompanyFromLocalCache,
     switchActiveCompanyById,
   } = useCrm();
+
+  const [restoringLocalCompanyId, setRestoringLocalCompanyId] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<'empresas_saas' | 'meta_integracao'>('empresas_saas');
 
@@ -1065,6 +1069,61 @@ export const RedesSociaisScreen: React.FC = () => {
               </button>
             </div>
           </div>
+
+          {/* Recoverable Companies from Browser Cache Banner */}
+          {recoverableLocalCompanies.length > 0 && (
+            <div className="space-y-2">
+              {recoverableLocalCompanies.map((rec) => (
+                <div
+                  key={rec.id}
+                  className="bg-amber-50/90 border border-amber-300 rounded-[14px] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs"
+                >
+                  <div className="flex items-start gap-3">
+                    <div className="p-2 bg-amber-100 rounded-lg text-amber-800 shrink-0 mt-0.5">
+                      <Sparkles className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-slate-900 text-sm">
+                          {rec.name}
+                        </span>
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-200 text-amber-900">
+                          Detectada no cache do seu navegador
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Identificamos os dados salvos desta empresa com{' '}
+                        <strong>{rec.usersCount} usuário(s)</strong> e{' '}
+                        <strong>{rec.sectorsCount} setor(es)</strong> configurados antes da exclusão.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={restoringLocalCompanyId === rec.id}
+                    onClick={async () => {
+                      setRestoringLocalCompanyId(rec.id);
+                      await restoreCompanyFromLocalCache(rec.id);
+                      setRestoringLocalCompanyId(null);
+                    }}
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold whitespace-nowrap shadow-sm transition-colors shrink-0 disabled:opacity-50 cursor-pointer"
+                  >
+                    {restoringLocalCompanyId === rec.id ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Restaurando empresa...
+                      </>
+                    ) : (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Restaurar Empresa Agora
+                      </>
+                    )}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
 
           {/* Companies List */}
           <div className="space-y-3">

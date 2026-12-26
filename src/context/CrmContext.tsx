@@ -1081,6 +1081,16 @@ interface CrmContextValue {
     nextStatus: SaasCompanyStatus
   ) => Promise<{ ok: boolean; error?: string }>;
   deleteSaasCompany: (companyId: string) => Promise<{ ok: boolean; error?: string }>;
+  recoverableLocalCompanies: Array<{
+    id: string;
+    name: string;
+    usersCount: number;
+    sectorsCount: number;
+    raw: CompanyWorkspace;
+  }>;
+  restoreCompanyFromLocalCache: (
+    companyId: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   switchActiveCompanyById: (companyId: string) => Promise<boolean>;
   homeCompanyId: string | null;
   accessibleLinkedCompanies: SaasCompanySummary[];
@@ -2808,6 +2818,106 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { ok: true };
     } catch {
       return { ok: false, error: 'Erro ao excluir empresa no servidor.' };
+    }
+  };
+
+  const recoverableLocalCompanies = useMemo(() => {
+    const list: Array<{
+      id: string;
+      name: string;
+      usersCount: number;
+      sectorsCount: number;
+      raw: CompanyWorkspace;
+    }> = [];
+    try {
+      const existingIds = new Set(saasCompanies.map((c) => c.id));
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i);
+        if (!key) continue;
+        if (key.startsWith(COMPANY_CACHE_STORAGE_PREFIX)) {
+          const rawStr = localStorage.getItem(key);
+          if (!rawStr) continue;
+          try {
+            const parsed = JSON.parse(rawStr) as { company?: CompanyWorkspace };
+            const comp = parsed?.company;
+            if (comp && comp.id && comp.id !== 'laema' && !existingIds.has(comp.id)) {
+              list.push({
+                id: comp.id,
+                name: comp.name || comp.id,
+                usersCount: Array.isArray(comp.users) ? comp.users.length : 0,
+                sectorsCount: Array.isArray(comp.sectors) ? comp.sectors.length : 0,
+                raw: comp,
+              });
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+    return list;
+  }, [saasCompanies]);
+
+  const restoreCompanyFromLocalCache = async (
+    targetCompanyId: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const match = recoverableLocalCompanies.find((c) => c.id === targetCompanyId);
+      if (!match) {
+        return { ok: false, error: 'Empresa não encontrada no cache do navegador.' };
+      }
+      const rawWs = match.raw;
+      const targetCid = (rawWs.id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '') || 'laema';
+
+      const wsRes = await fetch(
+        `/api/workspace?companyId=${encodeURIComponent(targetCid)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Company-Id': targetCid,
+            'X-Requested-With': 'LaemaCRM',
+          },
+          body: JSON.stringify({
+            workspace: rawWs,
+            config: extractCompanyConfig(rawWs),
+          }),
+        }
+      );
+      if (!wsRes.ok) {
+        return { ok: false, error: 'Falha ao salvar workspace da empresa no servidor.' };
+      }
+
+      const masterUser = Array.isArray(rawWs.users)
+        ? rawWs.users.find((u) => u.role === 'master') || rawWs.users[0]
+        : undefined;
+
+      const saveRes = await saveSaasCompany({
+        id: targetCid,
+        name: rawWs.name || 'Empresa Restaurada',
+        cnpj: rawWs.cnpj || '',
+        niche: rawWs.niche || 'outro',
+        hasScheduling: rawWs.enabledFeatures?.scheduling ?? rawWs.hasScheduling ?? true,
+        enabledFeatures: rawWs.enabledFeatures,
+        status: 'ativo',
+        plan: 'profissional',
+        monthlyPrice: 297,
+        maxUsers: Math.max(15, (rawWs.users?.length || 1) + 5),
+        masterName: masterUser?.name || 'Administrador',
+        masterEmail: masterUser?.email || `admin@${targetCid}.com.br`,
+        masterPassword: masterUser?.password || '123456',
+      });
+
+      if (!saveRes.ok) {
+        return { ok: false, error: saveRes.error || 'Erro ao registrar empresa no SaaS.' };
+      }
+
+      await refreshSaasCompanies();
+      showToast(
+        `Empresa "${rawWs.name}" restaurada com sucesso com todos os usuários e setores!`,
+        'success'
+      );
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Erro ao restaurar empresa do cache.' };
     }
   };
 
@@ -9379,6 +9489,8 @@ export const CrmProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saveSaasCompany,
         toggleSaasCompanyStatus,
         deleteSaasCompany,
+        recoverableLocalCompanies,
+        restoreCompanyFromLocalCache,
         switchActiveCompanyById,
         homeCompanyId: homeSession?.homeCompanyId || activeCompany.id,
         accessibleLinkedCompanies,

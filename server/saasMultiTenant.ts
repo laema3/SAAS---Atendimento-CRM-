@@ -3815,6 +3815,13 @@ export function registerSaasRoutes(
         const paths = getCompanyStoragePaths(companyId, authBaseDir, dataBaseDir);
         try {
           if (fs.existsSync(paths.workspaceFile)) {
+            const backupFile = paths.workspaceFile.replace(
+              /\.json$/,
+              `.deleted_${Date.now()}.bak`
+            );
+            try {
+              fs.copyFileSync(paths.workspaceFile, backupFile);
+            } catch {}
             fs.rmSync(paths.workspaceFile, { force: true });
           }
         } catch {}
