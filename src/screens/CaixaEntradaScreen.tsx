@@ -3211,6 +3211,10 @@ export const CaixaEntradaScreen: React.FC = () => {
                   unreadCount:
                     c.status === 'finalizada' ? 0 : Math.max(c.unreadCount || 0, 1),
                   sectorId: resolvedSectorId,
+                  connectionId:
+                    (activeCompany.whatsappConnections || []).find(
+                      (conn) => conn.sectorId === resolvedSectorId
+                    )?.id || c.connectionId,
                   assigneeId: transferAssigneeId,
                   claimedByAssignee: false,
                   claimReleasedAt: Date.now(),
