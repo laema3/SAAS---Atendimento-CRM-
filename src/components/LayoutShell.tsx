@@ -788,9 +788,9 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               onClick={() => void handleManualUpdateCheck()}
               disabled={appUpdate.isChecking}
               className="text-[10px] font-semibold text-[#6D28D9] bg-purple-50 hover:bg-purple-100 border border-purple-200/70 px-1.5 py-0.5 rounded-md tabular-nums leading-none shrink-0 cursor-pointer transition-colors"
-              title={`Versão do sistema v${APP_VERSION} • Atualizado em ${APP_RELEASE_DATE} • Clique para verificar atualizações`}
+              title={`Versão ${APP_VERSION} (${APP_RELEASE_DATE})`}
             >
-              v{APP_VERSION} · {APP_RELEASE_DATE}
+              v{APP_VERSION}
             </button>
           </div>
           <div className="relative">
@@ -1424,7 +1424,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             >
               <Cloud className="w-4 h-4 shrink-0" />
               <span className="hidden xl:inline">
-                {cloudSyncStatus === 'syncing' ? 'Sincronizando...' : 'Sincronizado'}
+                Sincronização: {cloudSyncStatus === 'syncing' ? 'Sincronizando...' : 'Sincronizado'}
               </span>
             </button>
 

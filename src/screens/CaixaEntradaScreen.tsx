@@ -4549,7 +4549,7 @@ export const CaixaEntradaScreen: React.FC = () => {
           {/* Inbox Filter Tabs */}
           <div className="flex flex-wrap items-center gap-1 pt-1 pb-0.5 text-[11px]">
             {[
-              { id: 'todas', label: 'TODAS' },
+              { id: 'todas', label: 'ABERTAS' },
               { id: 'minhas', label: 'MEUS' },
               { id: 'fila', label: 'FILA' },
               {
