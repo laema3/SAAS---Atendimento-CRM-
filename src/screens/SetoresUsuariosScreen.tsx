@@ -273,7 +273,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
               }
             : s
         ),
-      }));
+      }), { immediate: true });
       logAudit(`Editou setor: ${secName.trim()}`, activeCompany.name);
       showToast('Setor atualizado com sucesso.', 'success');
     } else {
@@ -289,7 +289,7 @@ export const SetoresUsuariosScreen: React.FC = () => {
             hours: secHours.trim() || 'Seg a Sex, 08:00 – 18:00',
           },
         ],
-      }));
+      }), { immediate: true });
       logAudit(`Criou setor: ${secName.trim()}`, activeCompany.name);
       showToast('Setor criado com sucesso.', 'success');
     }
