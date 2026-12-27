@@ -2772,10 +2772,20 @@ export async function loadSaasRegistry(
   }
 
   // Migrate any legacy test-brand company ID to 'ls_guarato' and deduplicate
-  if (items.some((c) => /^dedet/i.test(c.id || '') || /dedet/i.test(c.name || ''))) {
+  if (items.some((c) => /ls_?guarato/i.test(c.id || '') || /ls guarato/i.test(c.name || ''))) {
     const migrated: SaasCompanySummary[] = [];
     const seenIds = new Set<string>();
+    
+    // Find the main LS Guarato record
+    const mainLsGuarato = items.find((c) => c.id === LS_GUARATO_COMPANY_ID);
+    
     for (const c of items) {
+      // If it looks like LS Guarato but isn't the main one, we skip it (merging it)
+      if (/ls_?guarato/i.test(c.id || '') && c.id !== LS_GUARATO_COMPANY_ID) {
+        needsSave = true;
+        continue;
+      }
+      
       const nextId = /^dedet/i.test(c.id || '') ? LS_GUARATO_COMPANY_ID : c.id;
       if (seenIds.has(nextId)) {
         needsSave = true;
