@@ -1470,9 +1470,14 @@ function upgradeToLSGuaratoWorkspace(rawComp: Partial<CompanyWorkspace>): Compan
         id: 'sec-fiscal',
         name: 'FISCAL',
       };
-    } else {
-      // Map any test/legacy sector (sec-comercial, sec-tecnico, etc.) to sec-fiscal
+    } else if (s.id === 'sec-comercial' || s.id === 'sec-tecnico' || s.id === 'sec-financeiro') {
+      // Apenas setores antigos do template padrão são mapeados para fiscal
       sectorIdRemap.set(s.id, 'sec-fiscal');
+    } else {
+      // Setores reais criados pelo usuário (RH, E-commerce, etc.) são preservados integralmente
+      if (!baseSectors.some((b) => b.id === s.id)) {
+        baseSectors.push(s);
+      }
     }
   }
 
